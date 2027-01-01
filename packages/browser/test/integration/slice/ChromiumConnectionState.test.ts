@@ -2,7 +2,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser } from "@usestrider/browser"
+import { Browser, Deadline } from "@usestrider/browser"
 import { Debugger, Runtime, Target } from "@usestrider/browser/cdp"
 import { Chromium } from "@usestrider/browser/chromium"
 import { CdpConnection, Protocol, Transport } from "@usestrider/browser/protocol"
@@ -30,6 +30,8 @@ connectionState(
 
 const dedicatedWorkerFixture = (url: string, port: number): string | undefined => {
   switch (url) {
+    case "/clock-worker":
+      return "<script>new Worker('/inner.js').onmessage = () => { document.title = 'ready' }</script>"
     case "/nested-workers":
       return "<script>new Worker('/outer.js').onmessage = () => { document.title = 'ready' }</script>"
     case "/outer.js":
@@ -616,6 +618,25 @@ describe("connecting to a Chromium that has a service worker", () => {
   }
 })
 
+/** Opens a page with no client attached, then connects once its workers have run. */
+const connectedTo = Effect.fnUntraced(function*(path: string) {
+  const origin = yield* serve
+  const { endpoint } = yield* startable.start
+  const targets = yield* Effect.promise(async () => {
+    await fetch(`${endpoint}/json/new?${encodeURIComponent(origin + path)}`, { method: "PUT" })
+    for (;;) {
+      const targets = await fetch(`${endpoint}/json/list`).then((response) => response.json())
+      if (targets.some((target: { title: string }) => target.title === "ready")) {
+        return targets as ReadonlyArray<{ type: string }>
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+  }).pipe(Effect.timeout("10 seconds"))
+  const attached = Chromium.layerConnect(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
+  const browser = Context.get(yield* Layer.build(attached).pipe(Effect.timeout("3 seconds")), Browser.Browser)
+  return { context: yield* browser.defaultContext.control, targets }
+})
+
 describe("connecting to a Chromium that has a dedicated worker", () => {
   // Pages opened with no other client attached, whose workers are running before Strider connects
   for (
@@ -628,26 +649,12 @@ describe("connecting to a Chromium that has a dedicated worker", () => {
       title,
       () =>
         Effect.gen(function*() {
-          const origin = yield* serve
-          const { endpoint } = yield* startable.start
-          const targets = yield* Effect.promise(async () => {
-            await fetch(`${endpoint}/json/new?${encodeURIComponent(origin + path)}`, { method: "PUT" })
-            for (;;) {
-              const targets = await fetch(`${endpoint}/json/list`).then((response) => response.json())
-              if (targets.some((target: { title: string }) => target.title === "ready")) {
-                return targets as ReadonlyArray<{ type: string }>
-              }
-              await new Promise((resolve) => setTimeout(resolve, 20))
-            }
-          }).pipe(Effect.timeout("10 seconds"))
+          const { context, targets } = yield* connectedTo(path)
           assert.strictEqual(
             targets.some((target) => target.type === "iframe"),
             path === "/cross-site-frame-worker",
             "a cross-site iframe has a process of its own"
           )
-          const attached = Chromium.layerConnect(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
-          const browser = Context.get(yield* Layer.build(attached).pipe(Effect.timeout("3 seconds")), Browser.Browser)
-          const context = yield* browser.defaultContext.control
           // Nothing between connecting and this read waits for a page, as reading its URL would
           const workers = yield* Effect.forEach(yield* context.pages, (page) => page.workers)
           assert.deepStrictEqual(
@@ -658,4 +665,19 @@ describe("connecting to a Chromium that has a dedicated worker", () => {
       60_000
     )
   }
+
+  it.live(
+    "a clock installed at once reaches the worker a page already had",
+    () =>
+      Effect.gen(function*() {
+        const { context } = yield* connectedTo("/clock-worker")
+        yield* context.clock.install({ mode: "fixed", at: "2020-01-01T00:00:00Z" }, { workers: true })
+        const pages = yield* Effect.forEach(yield* context.pages, (page) => page.control)
+        const worker = yield* Effect.raceAll(
+          pages.map((page) => page.workers.waitFor((workers) => workers.length === 1))
+        ).pipe(Effect.map((workers) => workers[0]!), Deadline.within("3 seconds"))
+        assert.strictEqual(yield* worker.evaluate(() => new Date().getUTCFullYear()), 2020)
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    60_000
+  )
 })
