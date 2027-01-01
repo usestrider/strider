@@ -17,6 +17,7 @@ import * as BidiAdapter from "../../../src/internal/bidiAdapter.ts"
 import * as BidiWire from "../../../src/internal/bidiWire.ts"
 import * as BrowserImpl from "../../../src/internal/browser.ts"
 import * as FirefoxLauncher from "../../../src/internal/firefoxLauncher.ts"
+import { pngRegion } from "../../pngRegion.ts"
 import { site } from "../adapter/harness.ts"
 import { firefox } from "../browsers.ts"
 import { fixtures, record } from "../record.ts"
@@ -150,6 +151,47 @@ describe("Firefox capture during document replacement", () => {
               "privacy.fingerprintingProtection.overrides": "+CanvasRandomization,-EfficientCanvasRandomization"
             }))
           ),
+        timeout
+      )
+
+      it.effect(
+        "keeps a clip at its size with the pixels Firefox sees when the document resizes before capture",
+        () =>
+          Effect.gen(function*() {
+            let pause: Effect.Effect<void> = Effect.void
+            const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+              const { transport } = yield* FirefoxLauncher.launch({ executablePath: firefox.executable })
+              return yield* BidiAdapter.connect({
+                ...transport,
+                send: (message: string) =>
+                  message.includes("browsingContext.captureScreenshot")
+                    ? pause.pipe(Effect.andThen(transport.send(message)))
+                    : transport.send(message)
+              }, { sink, ownership: "launched" })
+            }))
+            yield* Effect.gen(function*() {
+              const page = yield* Browser.newPage({ emulation: { viewport: { width: 400, height: 300 } } })
+              const sizes = []
+              for (const [height, end] of [[40, 570], [100, 700]] as const) {
+                yield* page.setContent(square)
+                // Change the document after the size read, before Firefox receives the screenshot command.
+                const held = yield* Deferred.make<void>()
+                const release = yield* Deferred.make<void>()
+                pause = Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release)))
+                const capture = yield* Effect.forkChild(page.screenshot({ area: { clip: rect(10, 550, 10, height) } }))
+                yield* Deferred.await(held)
+                yield* page.evaluateInMainWorld((end: number) => {
+                  document.querySelector("div")!.style.height = end + "px"
+                }, end)
+                yield* Deferred.succeed(release, undefined)
+                const image = yield* Fiber.join(capture)
+                const rows = new DataView(image.buffer, image.byteOffset, image.byteLength).getUint32(20)
+                const column = pngRegion(image, { x: 0, y: 0, width: 1, height: rows })
+                sizes.push({ rows, painted: column.filter((pixel) => pixel[3] === 255).length })
+              }
+              assert.deepStrictEqual(sizes, [{ rows: 40, painted: 20 }, { rows: 100, painted: 100 }])
+            }).pipe(Effect.scoped, Effect.provide(backend))
+          }),
         timeout
       )
 

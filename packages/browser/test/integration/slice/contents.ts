@@ -6261,6 +6261,15 @@ register(function (self, n) {
                 "rounded as a clip Firefox takes whole"
               )
 
+              // Only the left edge is off the page. Rounding its offset and truncating the part independently
+              // can leave an extra transparent column on the right.
+              yield* page.evaluateInMainWorld(() =>
+                scrollTo(0, 100)
+              )
+              const left = yield* clip(-1.5, 220, 6, 8)
+              assert.deepStrictEqual(pngSize(left), { width: 9, height: 12 })
+              assert.deepStrictEqual(pngRegion(left, { x: 8, y: 1, width: 1, height: 1 }), [[20, 70, 180, 255]])
+
               // Past the side Firefox takes, and within it but past what a canvas holds
               for (const [width, height] of [[70_000, 10], [40_000, 40_000]] as const) {
                 const error = yield* Effect.flip(clip(-10, 0, width, height))
@@ -7035,9 +7044,7 @@ register(function (self, n) {
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
             yield* Effect.addFinalizer(() =>
-              Effect.sync(() =>
-                hook.mockRestore()
-              )
+              Effect.sync(() => hook.mockRestore())
             )
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
