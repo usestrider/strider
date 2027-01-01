@@ -1821,7 +1821,11 @@ export const configureWorker = (
   ]
 }
 
-/** What a new page or frame gets before its scripts run: the declarations in force for its page. */
+/**
+ * What a new page or frame gets before its scripts run: the declarations in force for its page. The bundles are
+ * written last. In a new page's blank document each runs as it is added (`writeScripts`), so everything a script
+ * can set off, such as a request a route is to see, has to be in force by then.
+ */
 export const configureTarget = Effect.fnUntraced(
   function*(state: State, target: TargetEntry, page: PageEntry, setup?: Setup) {
     if (setup === undefined) {
@@ -1915,13 +1919,8 @@ export const configureTarget = Effect.fnUntraced(
         })
       ], { concurrency: "unbounded", discard: true })
     }
-    // A page target is configured once, here, so this is its first write of scripts
-    const runImmediately = target.kind === "page"
-    if (setup === undefined) yield* applyScripts(state, target, page, runImmediately)
-    else {
-      yield* scriptLock(target).takeScoped(1)
-      yield* writeScripts(state, target, page, setup, runImmediately)
-    }
+    // Taken here and written under last, so a script declared from here on waits for the gate to end
+    if (setup !== undefined) yield* scriptLock(target).takeScoped(1)
     yield* eitherSession(applyIntercepts(state, target, page, setup?.send))
     if (setup === undefined) yield* keepBodies(state, target, placement(page))
     else {
@@ -1939,6 +1938,10 @@ export const configureTarget = Effect.fnUntraced(
       const command = Page.setInterceptFileChooserDialog({ enabled: true })
       yield* setup === undefined ? liveRenderer(target)(command) : setup.send(command)
     }
+    // A page target is configured once, here, so this is its first write of scripts
+    const runImmediately = target.kind === "page"
+    if (setup === undefined) yield* applyScripts(state, target, page, runImmediately)
+    else yield* writeScripts(state, target, page, setup, runImmediately)
     if (setup === undefined) target.configured = true
   }
 )
