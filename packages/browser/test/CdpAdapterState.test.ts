@@ -26316,6 +26316,47 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("evaluates in the page's session once an iframe that moved out as it was restored is back", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const back = `${url}back`
+        h.trees.held = true
+        h.trees.current = tree()
+        // The new session lists the iframe before the page's commit, which removes that frame with the old document's
+        h.attaching.held = ["child Page.getFrameTree"]
+        yield* h.leaveAndReturn
+        yield* movedTo(h)
+        yield* h.settle
+        yield* h.restore
+        yield* h.settle
+        // Its own read of its frames adds it again
+        yield* h.browser.receive({
+          id: yield* h.pendingRead,
+          sessionId: "child",
+          result: { frameTree: node("child", next) }
+        })
+        yield* h.settle
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "child", targetId: "child" })
+        yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "L3", back), parentId: "T1" },
+          type: "Navigation"
+        })
+        yield* h.settle
+        yield* h.answerTree
+        const document = h.facts.flatMap((fact) =>
+          fact._tag === "DocumentCommitted" && fact.url === back ? [fact.document] : []
+        )[0]!
+        const since = h.sent.length
+        yield* h.adapter.realm(document, { _tag: "Isolated", name: "utility" }).pipe(Effect.exit, Effect.forkChild)
+        yield* h.settle
+        assert.deepStrictEqual(
+          h.sent.slice(since).flatMap((each) => each.method === "Page.createIsolatedWorld" ? [each.sessionId] : []),
+          ["P"]
+        )
+      })
+    ))
+
   it.live("reports one load where a restored frame's commit comes ahead of its page's", () =>
     run((h) =>
       Effect.gen(function*() {
