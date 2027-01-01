@@ -21429,7 +21429,9 @@ const navigatedByPage = Effect.fnUntraced(function*(
   } as unknown as ProtocolClient.Session
   const world = yield* withPage({}, {}, root)
   const { facts, page, state } = world
-  const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+  const handlers = Network.register(
+    Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+  )
   const settle = Effect.gen(function*() {
     for (let turn = 0; turn < 50; turn++) {
       yield* state.buffer.flush
@@ -21442,6 +21444,12 @@ const navigatedByPage = Effect.fnUntraced(function*(
       return settle
     })
   const navigation = (id: string, url: string) => ({ context: page.bidi, navigation: id, url, timestamp: 1000 })
+  const documentRequest = (id: string, url: string) => ({
+    ...navigation(id, url),
+    redirectCount: 0,
+    isBlocked: false,
+    request: { request: id, url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+  })
   return {
     ...world,
     asked,
@@ -21449,6 +21457,9 @@ const navigatedByPage = Effect.fnUntraced(function*(
     settle,
     start: (id: string, url: string) => event("browsingContext.navigationStarted", navigation(id, url)),
     commit: (id: string, url: string) => event("browsingContext.navigationCommitted", navigation(id, url)),
+    request: (id: string, url: string) => event("network.beforeRequestSent", documentRequest(id, url)),
+    drop: (id: string, url: string) =>
+      event("network.fetchError", { ...documentRequest(id, url), errorText: "NS_BINDING_ABORTED" }),
     realmCreated: (realm: string) =>
       event("script.realmCreated", { realm, context: page.bidi, type: "window", origin: "null" }),
     realmDestroyed: (realm: string) => event("script.realmDestroyed", { realm }),
@@ -21541,6 +21552,41 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
       assert.strictEqual(world.page.document!.url, "http://past.example/")
       yield* Fiber.interrupt(navigate)
     }))
+
+  // The page, dropping its request, is asked whether anything replaced the navigation, and answers before the
+  // restored realm says what it is
+  const dropped = Effect.fnUntraced(function*(realms: "replaced" | "kept" | "added") {
+    const world = yield* navigatedByPage(["http://past.example/", "complete"])
+    const url = "http://next.example/"
+    yield* world.start("N1", url)
+    yield* world.request("N1", url)
+    if (realms === "replaced") yield* world.realmDestroyed("R1")
+    if (realms !== "kept") yield* world.realmCreated("R2")
+    yield* world.drop("N1", url)
+    return world
+  })
+
+  it.effect("waits for the restored realm before failing a navigation whose request was dropped", () =>
+    Effect.gen(function*() {
+      const world = yield* dropped("replaced")
+      assert.deepStrictEqual(world.outcomes(), [])
+      yield* world.release
+      assert.deepStrictEqual(world.outcomes(), ["Superseded", "Restored"])
+      assert.strictEqual(world.page.document!.url, "http://past.example/")
+    }))
+
+  for (
+    const [name, realms] of [
+      ["with no new realm", "kept"],
+      ["without waiting for a new realm given to a window that keeps its old one", "added"]
+    ] as const
+  ) {
+    it.effect(`fails a navigation whose request was dropped ${name}`, () =>
+      Effect.gen(function*() {
+        const world = yield* dropped(realms)
+        assert.deepStrictEqual(world.outcomes(), ["Failed"])
+      }))
+  }
 
   it.effect("does not take a window's new realm after a download for a restore", () =>
     Effect.gen(function*() {

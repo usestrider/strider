@@ -1,7 +1,8 @@
 /** `history.back()` and `history.forward()` a page calls itself, restoring documents from the back/forward cache. */
 import { assert } from "@effect/vitest"
 import type { Page } from "@usestrider/browser"
-import { Deadline, PageNavigation } from "@usestrider/browser"
+import { Deadline, Dialog, PageNavigation } from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import { site } from "../adapter/harness.ts"
 import { leaveFromPage } from "./leaveFromPage.ts"
@@ -153,6 +154,38 @@ export const pageTraversal = <R>(
         assert.strictEqual((yield* restored)._tag, "Restored")
         assert.strictEqual(yield* page.url, first)
         assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.textContent), "first")
+      })),
+    timeout
+  )
+
+  it.effect(
+    "follows the page's own history.back() that overtook a goto which reached its deadline at an alert",
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* newPage
+        const first = new URL(fixtureUrl(
+          origin,
+          "<p>first</p><script>addEventListener('pageshow', (event) => { if (event.persisted) alert('back') })</script>"
+        )).href
+        yield* page.goto(first, { waitUntil: "load" })
+        yield* leaveFromPage(page, fixtureUrl(origin, "<p>second</p>"))
+        const asked = yield* Deferred.make<void>()
+        const accept = yield* Deferred.make<void>()
+        yield* Dialog.handle(page, (dialog) =>
+          Deferred.succeed(asked, undefined).pipe(
+            Effect.andThen(Deferred.await(accept)),
+            Effect.andThen(Dialog.acceptAll(dialog))
+          ))
+        yield* page.evaluateInMainWorld(() => {
+          setTimeout(() => history.back(), 500)
+        })
+        const failed = yield* Effect.flip(page.goto(`${origin}/stalled?alerted`).pipe(Deadline.within("3 seconds")))
+        assert(failed._tag === "Timeout", String(failed))
+        yield* Deferred.await(asked)
+        yield* Deferred.succeed(accept, undefined)
+        yield* page.url.waitFor((url) => url === first).pipe(Deadline.within("5 seconds"))
+        assert.strictEqual(yield* page.evaluate(() => location.href), first)
       })),
     timeout
   )
