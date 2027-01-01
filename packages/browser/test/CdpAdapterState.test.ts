@@ -27537,6 +27537,69 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     const create = (h: Harness, contextId: number, frameId: string) =>
       h.emit("Runtime.executionContextCreated", context(contextId, frameId))
 
+    it.live(`reports the ${method} of a second iframe using a held context id`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.trees.held = true
+          h.trees.current = tree(node("same", undefined, { frame: frameInfo("nested", "L2", next) }))
+          yield* h.leaveAndReturn
+          yield* create(h, 1, "removed")
+          yield* h.emit("Runtime.executionContextDestroyed", {
+            executionContextId: 1,
+            executionContextUniqueId: "unique-1"
+          })
+          yield* h.emit("Page.frameDetached", { frameId: "removed", reason: "remove" })
+          yield* h.emit("Runtime.executionContextCreated", {
+            context: { ...context(1, "nested").context, uniqueId: "unique-nested" }
+          })
+          yield* say(h, "nested", 1, 1)
+          yield* h.restore
+          yield* h.emit("Runtime.executionContextDestroyed", {
+            executionContextId: 1,
+            executionContextUniqueId: "unique-nested"
+          })
+          yield* h.emit("Page.frameNavigated", { frame: { ...frameInfo("nested", "L2", next), parentId: "same" } })
+          yield* h.settle
+          yield* h.answerTree
+          assert.deepStrictEqual(saidByFrame(h), [["nested", of(next), false]])
+        })
+      ))
+
+    it.live(`reports the old ${method} without a realm when an iframe moves out and back before the tree arrives`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.trees.held = true
+          h.trees.current = tree({ frame: frameInfo("child", "L2", next) })
+          yield* h.leaveAndReturn
+          yield* create(h, 1, "child")
+          yield* say(h, "old", 1, 1)
+          yield* h.restore
+          yield* h.settle
+          yield* h.emit("Page.frameDetached", { frameId: "child", reason: "swap" })
+          yield* movedTo(h)
+          yield* h.settle
+          yield* h.emit("Runtime.executionContextDestroyed", {
+            executionContextId: 1,
+            executionContextUniqueId: "unique-1"
+          })
+          yield* h.emit("Target.detachedFromTarget", { sessionId: "child", targetId: "child" })
+          yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+          yield* h.emit("Page.frameNavigated", {
+            frame: { ...frameInfo("child", "L2", next), parentId: "T1" },
+            type: "Navigation"
+          })
+          yield* create(h, 2, "child")
+          yield* say(h, "back", 2, 2)
+          yield* h.settle
+          yield* h.answerTree
+          assert.deepStrictEqual(saidByFrame(h), [
+            ["old", of(child, next), false],
+            ["back", of(child, next), true]
+          ])
+          assert.strictEqual(h.realms(), 1)
+        })
+      ))
+
     it.live(`reports the ${method} of a nested iframe whose next document the frame tree names`, () =>
       run((h) =>
         Effect.gen(function*() {
