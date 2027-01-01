@@ -497,8 +497,25 @@ const askPage = (state: State, navigable: NavigableEntry) =>
     Effect.tap(() => Effect.suspend(() => state.root().drainObserved))
   )
 
-/** Ends an interrupted navigation now: superseded by the one that started after it, or else failed. */
-const endInterrupted = (state: State, navigation: NavigationEntry, evidence: string) =>
+/** Whether the tab's document has lost its main realm, as one the tab has left does. */
+const mainLeft = (navigable: NavigableEntry) =>
+  !Array.from(navigable.document?.realms ?? []).some((each) => each.world._tag === "Main" && !each.ended)
+
+/**
+ * Ends an interrupted navigation: superseded by the one that started after it, or else failed. With the old main realm
+ * gone, a restore the page started may be what overtook it, and the page answers an evaluation before the restored
+ * realm says so, so a restore check under way for the navigation is waited for first (`watchForRestore`). With the
+ * old realm alive nothing is waited for: a window given a new realm, as after a download, keeps it.
+ */
+const endInterrupted = (state: State, navigation: NavigationEntry, evidence: string): void => {
+  const { navigable } = navigation
+  const restoring = navigable.restoring
+  if (
+    restoring?.navigation === navigation.id && mainLeft(navigable) &&
+    restoring.afterAnswer?.(() => {
+        if (!navigable.removed && !navigation.ended) endInterrupted(state, navigation, evidence)
+      }) === true
+  ) return
   endNavigation(
     state,
     navigation,
@@ -507,6 +524,7 @@ const endInterrupted = (state: State, navigation: NavigationEntry, evidence: str
       : { _tag: "Failed", error: navigation.interrupted?.error ?? "navigation failed", errorDocument: Option.none() },
     evidence
   )
+}
 
 /**
  * Ends a navigation whose document request Firefox dropped, once no command of its own is unanswered: nothing more
@@ -979,13 +997,6 @@ const commandSettled = (state: State, navigable: NavigableEntry, id: PageNavigat
   const navigation = [...navigable.navigations.values()].find((entry) => entry.id === id)
   if (navigation === undefined || navigation.ended) return
   navigation.commandError ??= error
-  // A traversal the page made while the command was in flight drops the command's request, and Firefox replies as
-  // the restored realm comes. Only the realm's answer says whether the command's navigation failed or was overtaken
-  const restoring = navigable.restoring
-  if (
-    restoring?.navigation === id &&
-    restoring.afterAnswer?.(() => commandSettled(state, navigable, id, error)) === true
-  ) return
   const failure = navigation.fetchFailed ??
     (navigation.documentDropped !== undefined && navigation.committedOthersErrorPage ? error : undefined)
   if (failure === undefined) return settleDropped(state, navigation)
@@ -1319,8 +1330,6 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
   const valid = (realm: RealmEntry) =>
     navigable.restoring === restoration && !navigable.removed && !realm.ended &&
     navigable.pendingRealms.includes(realm) && inFlight() !== undefined
-  const mainLeft = () =>
-    !Array.from(navigable.document?.realms ?? []).some((each) => each.world._tag === "Main" && !each.ended)
   /** When the window's document was made, asked in Strider's world: a page clock replaces the page's own time. */
   const timeOrigin = (realm: RealmEntry) =>
     state.send(Script.evaluate({
@@ -1360,7 +1369,7 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
     const restored = () => {
       const entry = inFlight()
       // A window given a new realm, as after a download, keeps its old one
-      if (!valid(realm) || entry === undefined || !mainLeft()) return undefined
+      if (!valid(realm) || entry === undefined || !mainLeft(navigable)) return undefined
       if (url !== "about:blank") return entry
       const older = origin !== undefined && origin < Math.min(...entry.starts.values()) - 50
       return older && Kit.normalize(entry.url) === url ? entry : undefined
@@ -1368,7 +1377,7 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
     // The reply bypasses the fold worker: a commit received before it is folded first
     yield* state.root().drainObserved
     // The old document's realm can end after the new one has answered
-    yield* state.buffer.waitFor(() => !valid(realm) || mainLeft() ? true : undefined)
+    yield* state.buffer.waitFor(() => !valid(realm) || mainLeft(navigable) ? true : undefined)
     let found = false
     yield* state.buffer.run(() => {
       found = restored() !== undefined
