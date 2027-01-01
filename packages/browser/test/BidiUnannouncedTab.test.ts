@@ -2,15 +2,12 @@
  * Firefox 158 can run a context's preload scripts in a new tab's first document, and answer a change to them, before
  * it sends `browsingContext.contextCreated` for that tab, though `browsingContext.getTree` already lists it. What a
  * context adds to or removes from its documents must reach such a tab too. A tab it never announces holds a change
- * up once, within a bound, and one that ends first, or is another context's, not at all. Played over a fake transport.
+ * up once and briefly, and one that ends first, or is another context's, not at all. Played over a fake transport.
  */
 import { assert, describe, it } from "@effect/vitest"
 import { Browser, type UserContext } from "@usestrider/browser"
-import * as Deadline from "@usestrider/browser/Deadline"
-import * as Protocol from "@usestrider/browser/protocol/Protocol"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
-import * as Exit from "effect/Exit"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import * as BidiAdapter from "../src/internal/bidiAdapter.ts"
@@ -28,6 +25,10 @@ const firefox = Effect.gen(function*() {
   /** The functions sent to each realm, in order. */
   const calls: Array<{ readonly realm: string; readonly source: string }> = []
   const tabs: Array<string> = []
+  /** Each tab's user context. */
+  const userContexts = new Map<string, string>()
+  /** How long the creation of a blank tab, which keeps a closing page's window, takes to be answered. */
+  let blankTakes = 0
   let late: "none" | "waiting" | "due" | "announced" = "none"
   /** What becomes of the late tab once a tree has listed it, and the user context it is in. */
   let fate: "announced" | "never" | "closed" = "announced"
@@ -40,7 +41,7 @@ const firefox = Effect.gen(function*() {
 
   const info = (context: string) => ({
     context,
-    userContext: context === "late" ? owner : "U1",
+    userContext: context === "late" ? owner : userContexts.get(context) ?? "U1",
     originalOpener: null,
     parent: null,
     children: [],
@@ -90,8 +91,12 @@ const firefox = Effect.gen(function*() {
       case "browsingContext.create": {
         const context = `tab-${tabs.length + 1}`
         tabs.push(context)
-        yield* announce(context)
-        return yield* reply({ context })
+        userContexts.set(context, params.userContext)
+        const create = Effect.andThen(announce(context), reply({ context }))
+        // Only a blank tab is opened behind the others
+        if (params.background !== true) return yield* create
+        yield* Effect.sleep(`${blankTakes} millis`).pipe(Effect.andThen(create), Effect.forkDetach)
+        return
       }
       case "browsingContext.getTree": {
         const all = [...tabs, ...(late === "none" ? [] : ["late"])]
@@ -111,6 +116,11 @@ const firefox = Effect.gen(function*() {
           }
         }
         return
+      }
+      case "browsingContext.close": {
+        tabs.splice(tabs.indexOf(params.context), 1)
+        yield* event("browsingContext.contextDestroyed", info(params.context))
+        return yield* reply({})
       }
       case "script.getRealms":
         return yield* reply({ realms: [] })
@@ -163,6 +173,7 @@ const firefox = Effect.gen(function*() {
         owner = options?.userContext ?? "U1"
         ran = [...registered.values()]
       }),
+    slowBlankTabs: (millis: number) => Effect.sync(() => void (blankTakes = millis)),
     /** The trees asked for while the late tab was open and unannounced. */
     trees: () => trees,
     announceLate,
@@ -294,50 +305,60 @@ const changesBeside = Effect.fnUntraced(
       const added = yield* timed(expose)
       const removed = yield* timed(added.value.remove)
       return { added: added.millis, removed: removed.millis, trees: fake.trees() }
-    }).pipe(Effect.scoped, Effect.provide(fake.layer), Protocol.withCommandTimeout("500 millis"))
+    }).pipe(Effect.scoped, Effect.provide(fake.layer))
   },
   Effect.scoped
 )
 
 describe("a tab Firefox lists and doesn't announce", () => {
-  it.live("is waited for up to the command timeout, and only once", () =>
+  it.live("holds a change up briefly, and only once", () =>
     Effect.gen(function*() {
       const { added, removed, trees } = yield* changesBeside({ fate: "never" })
-      assert.isAtLeast(added, 450)
-      assert.isBelow(removed, 450)
-      assert.strictEqual(trees, 2)
+      assert.isAtLeast(added, 150)
+      assert.isBelow(added, 900)
+      assert.isBelow(removed, 150)
+      // The first tree, the one more before giving up, and the removal's
+      assert.strictEqual(trees, 3)
     }))
 
-  it.live("is given up on at an operation's sooner deadline, and not waited for after", () =>
+  it.live("is waited for past that once announced, while a blank tab's creation holds it back", () =>
     Effect.gen(function*() {
       const fake = yield* firefox
-      yield* Effect.gen(function*() {
+      const sent = yield* Effect.gen(function*() {
         const browser = yield* Browser.Browser
-        const context = yield* browser.newContext()
+        const context = yield* browser.defaultContext.control
         yield* context.newPage
-        yield* fake.openLateTab({ fate: "never" })
-        const expose = context.exposeBinding(
-          "late",
-          { arguments: Schema.Tuple([]), result: Schema.Void },
-          () => Effect.void
+        const other = yield* browser.newContext()
+        const closing = yield* other.newPage
+        yield* fake.slowBlankTabs(600)
+        yield* Effect.forkScoped(closing.close())
+        yield* Effect.sleep("50 millis")
+        // Announced while the creation is unanswered, it may be the blank tab, so it is held back
+        yield* fake.openLateTab({ userContext: "default" })
+        yield* fake.announceLate
+        const [took] = yield* Effect.timed(
+          context.exposeBinding("late", { arguments: Schema.Tuple([]), result: Schema.Void }, () => Effect.void)
         )
-        const first = yield* Effect.exit(expose.pipe(Deadline.within("500 millis")))
-        assert.isTrue(Exit.isFailure(first))
-        const [took] = yield* Effect.timed(expose)
-        assert.isBelow(Duration.toMillis(took), 450)
+        assert.isAtLeast(Duration.toMillis(took), 400)
+        return fake.sentToLateTab()
       }).pipe(Effect.scoped, Effect.provide(fake.layer))
+      assert.isTrue(
+        sent.some((source) => source.includes("\"late\"")),
+        `the held tab was not sent the binding: ${sent}`
+      )
     }).pipe(Effect.scoped))
 
   it.live("ends the wait as it closes", () =>
     Effect.gen(function*() {
-      const { added } = yield* changesBeside({ fate: "closed" })
-      assert.isBelow(added, 450)
+      const { added, trees } = yield* changesBeside({ fate: "closed" })
+      assert.isBelow(added, 150)
+      assert.strictEqual(trees, 1)
     }))
 
   it.live("is not waited for in another context", () =>
     Effect.gen(function*() {
       const { added, removed } = yield* changesBeside({ fate: "never", userContext: "U2" })
-      assert.isBelow(added, 450)
-      assert.isBelow(removed, 450)
+      assert.isBelow(added, 150)
+      assert.isBelow(removed, 150)
     }))
 })
