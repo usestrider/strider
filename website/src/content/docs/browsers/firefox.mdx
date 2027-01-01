@@ -259,7 +259,7 @@ its [`UncaughtException`](/docs/events/console#where-a-message-came-from)'s `loc
 `exceptions.location` is `partial` here.
 
 **A rejected promise's error can have no `stack`.** Its name and message are still there in
-[`EvaluationThrown`](/docs/errors). Firefox can leave the stack out for a promise that rejects in
+[`EvaluationThrown`](/docs/api/browser/Reason#EvaluationThrown). Firefox can leave the stack out for a promise that rejects in
 `evaluateInMainWorld` once a page with an [init script](/docs/events/init-scripts) or a binding has navigated, for one
 the page made before the first evaluation, and for one a browser API such as `fetch` returns to `evaluate` before
 anything was evaluated in the page's own world.
