@@ -6270,6 +6270,15 @@ register(function (self, n) {
               assert.deepStrictEqual(pngSize(left), { width: 9, height: 12 })
               assert.deepStrictEqual(pngRegion(left, { x: 8, y: 1, width: 1, height: 1 }), [[20, 70, 180, 255]])
 
+              // At CSS scale the same clip shows the same gap, and no column after the part
+              const cssLeft = yield* page.screenshot({
+                area: { clip: cssRect({ x: -1.25, y: 220, width: 6, height: 8 }) },
+                scale: "css"
+              })
+              assert.deepStrictEqual(pngSize(cssLeft), { width: 6, height: 8 })
+              assert.deepStrictEqual(pngRegion(cssLeft, { x: 0, y: 1, width: 1, height: 1 }), [[0, 0, 0, 0]])
+              assert.deepStrictEqual(pngRegion(cssLeft, { x: 5, y: 1, width: 1, height: 1 }), [[20, 70, 180, 255]])
+
               // Past the side Firefox takes, and within it but past what a canvas holds
               for (const [width, height] of [[70_000, 10], [40_000, 40_000]] as const) {
                 const error = yield* Effect.flip(clip(-10, 0, width, height))

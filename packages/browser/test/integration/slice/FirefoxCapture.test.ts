@@ -13,6 +13,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Stream from "effect/Stream"
+import * as Adapter from "../../../src/internal/adapter.ts"
 import * as BidiAdapter from "../../../src/internal/bidiAdapter.ts"
 import * as BidiWire from "../../../src/internal/bidiWire.ts"
 import * as BrowserImpl from "../../../src/internal/browser.ts"
@@ -155,55 +156,22 @@ describe("Firefox capture during document replacement", () => {
       )
 
       it.effect(
-        "keeps a clip at its size with the pixels Firefox sees when the document resizes before capture",
+        "completes what the document cuts as it resizes, and invalidates a capture replaced while completing",
         () =>
           Effect.gen(function*() {
-            let pause: Effect.Effect<void> = Effect.void
-            const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              const { transport } = yield* FirefoxLauncher.launch({ executablePath: firefox.executable })
-              return yield* BidiAdapter.connect({
-                ...transport,
-                send: (message: string) =>
-                  message.includes("browsingContext.captureScreenshot")
-                    ? pause.pipe(Effect.andThen(transport.send(message)))
-                    : transport.send(message)
-              }, { sink, ownership: "launched" })
-            }))
-            yield* Effect.gen(function*() {
-              const page = yield* Browser.newPage({ emulation: { viewport: { width: 400, height: 300 } } })
-              const sizes = []
-              for (const [height, end] of [[40, 570], [100, 700]] as const) {
-                yield* page.setContent(square)
-                // Change the document after the size read, before Firefox receives the screenshot command.
-                const held = yield* Deferred.make<void>()
-                const release = yield* Deferred.make<void>()
-                pause = Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release)))
-                const capture = yield* Effect.forkChild(page.screenshot({ area: { clip: rect(10, 550, 10, height) } }))
-                yield* Deferred.await(held)
-                yield* page.evaluateInMainWorld((end: number) => {
-                  document.querySelector("div")!.style.height = end + "px"
-                }, end)
-                yield* Deferred.succeed(release, undefined)
-                const image = yield* Fiber.join(capture)
-                const rows = new DataView(image.buffer, image.byteOffset, image.byteLength).getUint32(20)
-                const column = pngRegion(image, { x: 0, y: 0, width: 1, height: rows })
-                sizes.push({ rows, painted: column.filter((pixel) => pixel[3] === 255).length })
+            // Holds back the next command with this text, once
+            let pause: { text: string; hold: Effect.Effect<void> } | undefined
+            const holdNext = Effect.fnUntraced(function*(text: string) {
+              const held = yield* Deferred.make<void>()
+              const release = yield* Deferred.make<void>()
+              pause = {
+                text,
+                hold: Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release)))
               }
-              assert.deepStrictEqual(sizes, [{ rows: 40, painted: 20 }, { rows: 100, painted: 100 }])
-            }).pipe(Effect.scoped, Effect.provide(backend))
-          }),
-        timeout
-      )
-
-      it.effect(
-        "invalidates a capture whose document is replaced while its image is completed",
-        () =>
-          Effect.gen(function*() {
-            let hold = false
-            const held = yield* Deferred.make<void>()
-            const release = yield* Deferred.make<void>()
+              return { held: Deferred.await(held), release: Deferred.succeed(release, undefined) }
+            })
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              // Fingerprinting protection on its own alters no canvas, so such a capture still completes
+              // Fingerprinting protection on its own alters no canvas, so a capture still completes
               const { transport } = yield* FirefoxLauncher.launch({
                 executablePath: firefox.executable,
                 prefs: { "privacy.fingerprintingProtection": true }
@@ -211,26 +179,63 @@ describe("Firefox capture during document replacement", () => {
               return yield* BidiAdapter.connect({
                 ...transport,
                 send: (message: string) =>
-                  hold && message.includes("createImageBitmap")
-                    ? Deferred.succeed(held, undefined).pipe(
-                      Effect.andThen(Deferred.await(release)),
-                      Effect.andThen(transport.send(message))
-                    )
-                    : transport.send(message)
+                  Effect.suspend(() => {
+                    if (pause === undefined || !message.includes(pause.text)) return transport.send(message)
+                    const { hold } = pause
+                    pause = undefined
+                    return hold.pipe(Effect.andThen(transport.send(message)))
+                  })
               }, { sink, ownership: "launched" })
             }))
             yield* Effect.gen(function*() {
-              const page = yield* Browser.newPage()
+              const page = yield* Browser.newPage({ emulation: { viewport: { width: 400, height: 300 } } })
+              const resize = (end: number) =>
+                page.evaluateInMainWorld((end: number) => {
+                  document.querySelector("div")!.style.height = end + "px"
+                }, end)
+              // Change the document after the size read, before Firefox receives the screenshot command
+              const resized = Effect.fnUntraced(function*(
+                end: number,
+                height: number,
+                format: "png" | "jpeg"
+              ) {
+                yield* page.setContent(square)
+                const command = yield* holdNext("browsingContext.captureScreenshot")
+                const area = { clip: rect(10, 550, 10, height) }
+                const capture = yield* Effect.forkChild(
+                  format === "png" ? page.screenshot({ area }) : page.screenshot({ area, format, quality: 90 })
+                )
+                yield* command.held
+                yield* resize(end)
+                yield* command.release
+                return yield* Fiber.join(capture)
+              })
+              const painted = (image: Uint8Array) => {
+                const rows = new DataView(image.buffer, image.byteOffset, image.byteLength).getUint32(20)
+                const column = pngRegion(image, { x: 0, y: 0, width: 1, height: rows })
+                return { rows, painted: column.filter((pixel) => pixel[3] === 255).length }
+              }
+              assert.deepStrictEqual(painted(yield* resized(570, 40, "png")), { rows: 40, painted: 20 })
+              assert.deepStrictEqual(painted(yield* resized(700, 100, "png")), { rows: 100, painted: 100 })
+              // Shrunk to above the clip, Firefox refuses it, as it misses the document
+              assert.deepStrictEqual(painted(yield* resized(500, 40, "png")), { rows: 40, painted: 0 })
+              const jpeg = yield* resized(570, 40, "jpeg")
+              assert.deepStrictEqual(Adapter.jpegSize(jpeg), { width: 10, height: 40 })
+
+              // The completion of a capture that came back short is the capture's last reply
               yield* page.setContent(square)
-              yield* page.screenshot({ area: { clip: rect(-10, 0, 20, 10) } })
-              hold = true
+              const command = yield* holdNext("browsingContext.captureScreenshot")
               const capture = yield* Effect.forkChild(
-                Effect.flip(page.screenshot({ area: { clip: rect(-10, 0, 20, 10) } }))
+                Effect.flip(page.screenshot({ area: { clip: rect(10, 550, 10, 40) } }))
               )
-              yield* Deferred.await(held)
+              yield* command.held
+              yield* resize(570)
+              const completion = yield* holdNext("createImageBitmap")
+              yield* command.release
+              yield* completion.held
               const { origin } = yield* site
               yield* page.goto(`${origin}/fixture?html=next`)
-              yield* Deferred.succeed(release, undefined)
+              yield* completion.release
               const error = yield* Fiber.join(capture)
               assert(Page.isPageError(error))
               assert.strictEqual(error.reason._tag, "CaptureInvalidated")
