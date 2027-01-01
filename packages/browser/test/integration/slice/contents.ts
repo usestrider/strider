@@ -8445,20 +8445,24 @@ document.getElementById("form").addEventListener("submit", (event) => {
                     : tree.children[0]?.url === moved
                 )
                 const id = move === "reload" ? tree.children[0]!.children[0]!.id : tree.children[0]!.id
-                // Its next document answers once all that the restored one said has been heard
-                const frame = yield* page.frameById(id)
-                yield* frame.evaluate(
-                  () => [
-                    location.href,
+                if (move === "reload") {
+                  // Its next document answers once all that the restored one said has been heard
+                  const frame = yield* page.frameById(id)
+                  yield* frame.evaluate(() =>
                     (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming).type
-                  ]
-                )
-                  .pipe(
+                  )
+                    .pipe(
+                      Effect.repeat({ until: (type) => type === "reload", schedule: Schedule.spaced("10 millis") })
+                    )
+                } else {
+                  // An evaluation in a frame that has moved to another site can wait for the load that took it there
+                  yield* reported(page).pipe(
                     Effect.repeat({
-                      until: ([href, type]) => move === "reload" ? type === "reload" : href === moved,
+                      until: (all) => all.console.length > 0 && all.exceptions.length > 0,
                       schedule: Schedule.spaced("10 millis")
                     })
                   )
+                }
                 assert.deepStrictEqual(
                   (yield* ConsoleMessage.history(page)).entries.map((each) => [
                     each.text,
