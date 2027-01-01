@@ -477,6 +477,7 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
     }),
   ended: (_session, reason) =>
     Effect.suspend(() => {
+      state.sessionEnded = true
       Preloads.clear(state)
       if (reason.why === "connectionLost") {
         State.releaseProxy(state)
