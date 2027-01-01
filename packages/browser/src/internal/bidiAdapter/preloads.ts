@@ -341,6 +341,10 @@ const owner = (preloads: Preloads, params: unknown): Held | undefined => {
   return undefined
 }
 
+/** Folds a realm's announcement past the guard, as one read for a page the model holds. */
+export const announce = (state: State, realm: Script.RealmInfo, received: number | undefined) =>
+  folded(of(state), () => apply(state, "script.realmCreated", realm, received))
+
 /** Folds events as the guard's own, which it passes to the handlers. */
 const folded = (preloads: Preloads, fold: () => void) => {
   preloads.folding = true

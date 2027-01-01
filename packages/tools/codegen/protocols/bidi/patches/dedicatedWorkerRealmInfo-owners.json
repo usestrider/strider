@@ -1,0 +1,18 @@
+{
+  "spec": "script.DedicatedWorkerRealmInfo's owners is a list of exactly one script.Realm.",
+  "wire": "Firefox announces a dedicated worker with `owners: []` where it doesn't know the owner yet, and names it in a later script.getRealms.",
+  "evidence": "Firefox 158.0, headless: going back to a page that left a dedicated worker running, restored from the back/forward cache, sends script.realmCreated for the worker with `owners: []` just before the window's script.realmCreated; script.getRealms for the context then names the window's realm as its owner.",
+  "operations": [
+    {
+      "op": "replace",
+      "path": "/shapes/script#DedicatedWorkerRealmInfo/members/owners/type",
+      "value": {
+        "_tag": "List",
+        "items": {
+          "_tag": "Ref",
+          "shape": "script#Realm"
+        }
+      }
+    }
+  ]
+}

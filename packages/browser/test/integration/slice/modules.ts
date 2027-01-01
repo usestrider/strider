@@ -68,6 +68,7 @@ import {
   status,
   supports
 } from "./capabilities.ts"
+import { leaveFromPage } from "./leaveFromPage.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -3854,7 +3855,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         )
       }
 
-      if (name === "Chromium") {
+      if (name === "Chromium" || name === "Firefox") {
         it.effect(
           "lists the dedicated worker of a page restored from the back/forward cache",
           () =>
@@ -3880,22 +3881,37 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               })
               assert.strictEqual(count, 42)
               const intervening = yield* BrowserWorker.next(page)
-              yield* page.goto(
-                fixtureUrl(origin, "<script>window.other = new Worker('/worker.js')</script>")
+              const replyUrl = `/script?js=${encodeURIComponent("self.onmessage = () => self.postMessage(0)")}`
+              yield* leaveFromPage(
+                page,
+                fixtureUrl(origin, `<script>window.other = new Worker(${JSON.stringify(replyUrl)})</script>`)
               )
               const other = yield* intervening
               const closed = yield* worker.closed
+              // Firefox may not keep a page left while its worker is still loading, which the page going forward needs
+              yield* page.evaluateInMainWorld(() => {
+                const other = Reflect.get(window, "other") as Worker
+                return new Promise<number>((resolve) => {
+                  other.addEventListener("message", (event: MessageEvent<number>) => resolve(event.data), {
+                    once: true
+                  })
+                  other.postMessage(0)
+                })
+              })
 
               const back = yield* page.back()
               assert.strictEqual(Option.getOrThrow(back)._tag, "Restored")
               const workers = yield* page.workers
               assert.lengthOf(workers, 1, "the restored page lists only its dedicated worker")
               assert.deepStrictEqual(yield* worker.closed, closed)
-              const gone = yield* Effect.flip(worker.evaluate(() => Reflect.get(self, "count")))
-              assert.strictEqual(gone._tag, "TargetGone", String(gone))
               const restored = workers[0]!
+              assert.strictEqual(restored.url, worker.url)
               assert.notStrictEqual(restored.realm, worker.realm)
-              assert.strictEqual(yield* restored.evaluate(() => Reflect.get(self, "count")), 42)
+              if (yield* supports("workers.evaluate")) {
+                const gone = yield* Effect.flip(worker.evaluate(() => Reflect.get(self, "count")))
+                assert.strictEqual(gone._tag, "TargetGone", String(gone))
+                assert.strictEqual(yield* restored.evaluate(() => Reflect.get(self, "count")), 42)
+              }
               assert.strictEqual((yield* other.closed)._tag, "RealmDestroyed")
               const forward = yield* page.forward()
               assert.strictEqual(Option.getOrThrow(forward)._tag, "Restored")
@@ -3905,7 +3921,9 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             }),
           timeout
         )
+      }
 
+      if (name === "Chromium") {
         it.effect(
           "restores a cross-site frame's dedicated worker and the worker it started",
           () =>

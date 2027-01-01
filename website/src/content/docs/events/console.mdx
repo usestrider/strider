@@ -113,6 +113,27 @@ const loggedBySave = Effect.fn("loggedBySave")(function*(page: Page.Page) {
 [Uncaught exceptions](/docs/api/browser/UncaughtException) have the same `sinceNavigation` setting and
 `clearHistory`.
 
+## What `pagehide` logs
+
+A message logged or an exception thrown from a `pagehide` handler, which runs as a document goes away, isn't always
+reported. Console messages are missed:
+
+- when the page closes, all of them on Firefox and WebKit, and those of its iframes on Chromium
+- when the page navigates, all of them on Chromium, unless [`page.back`](/docs/api/browser/Page#Page.back) restores the
+  page
+- when the page reloads, all of them on Chromium, and those of its cross-site iframes on Firefox
+- when an iframe navigates, those of a cross-site iframe on Chromium
+- when an iframe is removed, those of a cross-site iframe on Firefox.
+
+Uncaught exceptions are missed:
+
+- when the page closes, all of them on Firefox and WebKit, and those of its iframes on Chromium
+- when the page navigates, all of them on Chromium and Firefox, unless `page.back` restores the page: Chromium then
+  reports them, and Firefox only the page's own
+- when the page reloads, all of them on Chromium, and all but a same-site iframe's on Firefox
+- when an iframe navigates, all of them on Firefox, and those of a cross-site iframe on Chromium
+- when an iframe is removed, all of them on Firefox.
+
 ## Where a message came from
 
 A message's `stackTrace` is the stack the page wrote it from, the innermost
@@ -143,7 +164,8 @@ Code run by `eval` that names no source URL has no URL, so its frames' `url` is 
 A line or column is `0` where the browser doesn't know it, as for the native `eval` frame WebKit reports. A worker's
 message has no `frame`, and on WebKit no message has one, since WebKit names no frame for a console message.
 Firefox sends a dedicated worker's messages as if its frame wrote them, so while a frame has a worker running, its
-messages have no `frame` there either, nor do a replaced document's late messages if it had one (`console.frame`).
+messages have no `frame` there either, nor do a page's while it is restored with one until the worker's owner is known,
+nor a replaced document's late messages if it had one (`console.frame`).
 
 On Chromium, a message Strider first hears of after the document that wrote it is gone, as when its frame was
 removed, or loaded another document, before Strider connected, has no `frame` and no arguments. Chromium keeps it

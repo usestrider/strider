@@ -26680,6 +26680,337 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("applies only the move's start where the tree arrives between the iframe's attach and commit", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        const said = (method: string, params: object) => h.emit(method, params, "kept-child")
+        const start = (loaderId: string, to: string) =>
+          said("Page.frameStartedNavigating", {
+            frameId: "child",
+            loaderId,
+            url: to,
+            navigationType: "differentDocument"
+          })
+        // The next load replaced this one and committed before the move even started.
+        yield* start("replaced", `${child}replaced`)
+        yield* said("Network.loadingFailed", {
+          requestId: "replaced",
+          type: "Document",
+          timestamp: 1,
+          errorText: "net::ERR_ABORTED"
+        })
+        yield* start("earlier", `${child}earlier`)
+        yield* said("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "earlier", `${child}earlier`), parentId: "T1" },
+          type: "Navigation"
+        })
+        yield* said("Page.navigatedWithinDocument", {
+          frameId: "child",
+          url: `${child}pushed`,
+          navigationType: "historyApi"
+        })
+        yield* said("Page.documentOpened", {
+          frame: { ...frameInfo("child", "earlier", `${child}opened`), parentId: "T1" }
+        })
+        yield* said("Page.frameStartedNavigating", {
+          frameId: "child",
+          loaderId: "earlier",
+          url: `${child}within`,
+          navigationType: "sameDocument"
+        })
+        // A request blocked by the document's policy ended without a commit.
+        yield* start("blocked", `${child}blocked`)
+        yield* said("Network.loadingFailed", {
+          requestId: "blocked",
+          type: "Document",
+          timestamp: 2,
+          errorText: "",
+          blockedReason: "csp"
+        })
+        yield* said("Page.frameStoppedLoading", { frameId: "child" })
+        yield* start("moved", moved)
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
+        yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+        h.trees.current = tree()
+        yield* h.answerTree
+        const facts = h.facts.slice(since)
+        // What the facts say of the iframe, the traversal of the page apart
+        const shown = facts.flatMap((fact) => {
+          if (fact._tag === "DocumentOpened") return ["opened"]
+          if (fact._tag !== "NavigationStarted" && fact._tag !== "DocumentUrlChanged") return []
+          return fact.url === moved || fact.url.startsWith(child) ? [`${fact._tag} ${fact.url}`] : []
+        })
+        assert.deepStrictEqual(shown, [`NavigationStarted ${moved}`])
+      })
+    ))
+
+  it.live("keeps the move pending when the tree arrives between the iframe's attach and commit", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "child",
+          loaderId: "moved",
+          url: moved,
+          navigationType: "differentDocument"
+        }, "kept-child")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
+        // The page has reported the frame, but its only document so far is the initial about:blank.
+        yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+        h.trees.current = tree()
+        yield* h.answerTree
+        const start = h.facts.slice(since).find((fact) => fact._tag === "NavigationStarted" && fact.url === moved)
+        if (start?._tag !== "NavigationStarted") return assert.fail("no pending navigation for the move")
+        const ended = () =>
+          h.facts.slice(since).filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === start.navigation)
+        assert.strictEqual(ended().length, 0)
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "moved", moved), parentId: "T1" },
+          type: "Navigation"
+        })
+        yield* h.settle
+        assert.strictEqual(ended().length, 1)
+      })
+    ))
+
+  /**
+   * Restores the page, and while its frame tree is unanswered moves the iframe to the page's renderer: what the kept
+   * session said is held, that session ends, and the page's session reports the new document.
+   */
+  const movedDuringRestore = Effect.fnUntraced(function*(h: Harness, moved: string, parentFrameId: string) {
+    const said = (method: string, params: object) => h.emit(method, params, "kept-child")
+    yield* said("Page.frameStartedNavigating", {
+      frameId: "child",
+      loaderId: "moved",
+      url: moved,
+      navigationType: "differentDocument"
+    })
+    yield* said("Page.frameNavigated", {
+      frame: { ...frameInfo("child", "earlier", `${child}earlier`), parentId: parentFrameId },
+      type: "Navigation"
+    })
+    yield* said("Page.navigatedWithinDocument", {
+      frameId: "child",
+      url: `${child}pushed`,
+      navigationType: "historyApi"
+    })
+    yield* said("Page.documentOpened", {
+      frame: { ...frameInfo("child", "earlier", `${child}opened`), parentId: parentFrameId }
+    })
+    yield* said("Page.frameAttached", { frameId: "added", parentFrameId: "child" })
+    yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
+    yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId })
+    yield* h.emit("Page.frameNavigated", {
+      frame: { ...frameInfo("child", "moved", moved), parentId: parentFrameId },
+      type: "Navigation"
+    })
+  })
+
+  /** The facts report the move alone, and a command to the frame goes to the page's session. */
+  const assertOnlyMoved = Effect.fnUntraced(function*(h: Harness, since: number, moved: string) {
+    const facts = h.facts.slice(since)
+    const started = facts.flatMap((fact) =>
+      fact._tag === "NavigationStarted" && fact.url.startsWith(child) ? [fact.url] : []
+    )
+    assert.deepStrictEqual(started, [])
+    const navigations = facts.filter((fact) => fact._tag === "NavigationStarted" && fact.url === moved)
+    assert.strictEqual(navigations.length, 1)
+    const ends = facts.filter((fact) =>
+      fact._tag === "NavigationEnded" &&
+      navigations[0]?._tag === "NavigationStarted" && fact.navigation === navigations[0].navigation
+    )
+    assert.strictEqual(ends.length, 1)
+    // Apart from the page's own, and the empty one a frame is attached with
+    const commits = facts.filter((fact) =>
+      fact._tag === "DocumentCommitted" && fact.url !== url && fact.url !== "about:blank"
+    )
+    assert.deepStrictEqual(commits.map((fact) => fact._tag === "DocumentCommitted" ? String(fact.url) : ""), [moved])
+    assert.isFalse(facts.some((fact) => fact._tag === "DocumentOpened" || fact._tag === "DocumentUrlChanged"))
+    const added = facts.filter((fact) => fact._tag === "FrameAdded")
+    const commit = commits[0]
+    assert.strictEqual(commit?._tag, "DocumentCommitted")
+    if (commit?._tag !== "DocumentCommitted") return
+    // Nothing is listed inside the moved frame
+    assert.isFalse(added.some((fact) => fact._tag === "FrameAdded" && fact.parent === commit.navigable))
+    const options = { referrer: Option.none(), referrerPolicy: Option.none() }
+    yield* Effect.forkChild(Effect.ignore(h.adapter.navigate(commit.navigable, `${url}on`, options)))
+    yield* h.settle
+    assert.strictEqual(h.sent.findLast((each) => each.method === "Page.navigate")?.sessionId, "P")
+  })
+
+  it.live("drops what a kept iframe said once it has committed in its parent's renderer", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        yield* movedDuringRestore(h, moved, "T1")
+        h.trees.current = tree(node("child", moved))
+        yield* h.answerTree
+        yield* assertOnlyMoved(h, since, moved)
+      })
+    ))
+
+  it.live("drops what a kept iframe said where its commit in its parent's renderer is held too", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        // Its parent is a same-site frame of the page's, which isn't listed until the tree is answered
+        yield* movedDuringRestore(h, moved, "between")
+        h.trees.current = tree(node("between", url, node("child", moved)))
+        yield* h.answerTree
+        yield* assertOnlyMoved(h, since, moved)
+      })
+    ))
+
+  it.live("drops what an iframe inside a moved kept iframe said", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* route(h)
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* h.attachIframe("inner", "child", "child")
+        yield* h.settle
+        yield* leave(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "inner",
+          loaderId: "inner-started",
+          url: `${child}inner`,
+          navigationType: "differentDocument"
+        }, "kept-inner")
+        yield* h.emit("Page.frameAttached", { frameId: "deeper", parentFrameId: "inner" }, "kept-inner")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-inner", targetId: "inner" })
+        yield* movedDuringRestore(h, moved, "T1")
+        h.trees.current = tree(node("child", moved))
+        yield* h.answerTree
+        assert.isFalse(
+          h.facts.slice(since).some((fact) => fact._tag === "NavigationStarted" && fact.url === `${child}inner`)
+        )
+        assert.strictEqual(h.facts.slice(since).filter((fact) => fact._tag === "FrameAdded").length, 1)
+        yield* assertOnlyMoved(h, since, moved)
+      })
+    ))
+
+  it.live("drops a document an iframe inside a moved kept iframe loaded before the move", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* route(h)
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* h.attachIframe("inner", "child", "child")
+        yield* h.settle
+        yield* leave(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("inner", "inner-loaded", `${child}inner`), parentId: "child" },
+          type: "Navigation"
+        }, "kept-inner")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-inner", targetId: "inner" })
+        yield* movedDuringRestore(h, moved, "T1")
+        h.trees.current = tree(node("child", moved))
+        yield* h.answerTree
+        yield* assertOnlyMoved(h, since, moved)
+      })
+    ))
+
+  it.live("lists no document of an ended kept session where the tree is answered before the iframe attaches again", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "earlier", `${child}earlier`), parentId: "T1" },
+          type: "Navigation"
+        }, "kept-child")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
+        h.trees.current = tree()
+        yield* h.answerTree
+        yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "moved", moved), parentId: "T1" },
+          type: "Navigation"
+        })
+        yield* h.settle
+        yield* assertOnlyMoved(h, since, moved)
+      })
+    ))
+
+  it.live("drops a document an ended kept session loaded where its iframe joined its parent iframe's renderer", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* route(h)
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* h.attachIframe("inner", "child", "child")
+        yield* h.settle
+        yield* leave(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${child}moved`
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("inner", "inner-loaded", `${child}inner`), parentId: "child" },
+          type: "Navigation"
+        }, "kept-inner")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-inner", targetId: "inner" })
+        yield* h.emit("Page.frameAttached", { frameId: "inner", parentFrameId: "child" }, "kept-child")
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("inner", "moved", moved), parentId: "child" },
+          type: "Navigation"
+        }, "kept-child")
+        yield* h.answerTree
+        const facts = h.facts.slice(since)
+        const commits = facts.filter((fact) => fact._tag === "DocumentCommitted")
+        const last = commits.findLast((fact) => fact._tag === "DocumentCommitted" && fact.url === moved)
+        if (last?._tag !== "DocumentCommitted") return assert.fail("no commit of the moved document")
+        const options = { referrer: Option.none(), referrerPolicy: Option.none() }
+        yield* Effect.forkChild(Effect.ignore(h.adapter.navigate(last.navigable, `${url}on`, options)))
+        yield* h.settle
+        assert.strictEqual(h.sent.findLast((each) => each.method === "Page.navigate")?.sessionId, "kept-child")
+        assert.isFalse(commits.some((fact) => fact._tag === "DocumentCommitted" && fact.url === `${child}inner`))
+      })
+    ))
+
+  it.live("lists no frame an ended kept iframe had added where its new document hasn't committed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "child" }, "kept-child")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
+        h.trees.current = tree(node("child", child))
+        yield* h.answerTree
+        assert.strictEqual(h.facts.slice(since).filter((fact) => fact._tag === "FrameAdded").length, 1)
+      })
+    ))
+
   it.live("gives a frame added by a kept iframe during pageshow its realm, and its message once", () =>
     run((h) =>
       Effect.gen(function*() {

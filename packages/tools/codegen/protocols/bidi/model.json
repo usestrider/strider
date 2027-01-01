@@ -10052,13 +10052,11 @@
         },
         "owners": {
           "type": {
-            "_tag": "Tuple",
-            "items": [
-              {
-                "_tag": "Ref",
-                "shape": "script#Realm"
-              }
-            ]
+            "_tag": "List",
+            "items": {
+              "_tag": "Ref",
+              "shape": "script#Realm"
+            }
           },
           "optional": false,
           "traits": {

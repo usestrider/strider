@@ -365,8 +365,9 @@ export type Source = typeof Source.Type
  * stack, the line of the document the browser names; it is `none` where that script has no URL. `frame` is the id
  * of the frame whose document wrote the message, which compares with `Frame.id` and is the page's own id for its
  * main frame, and `none` for a worker's message. It is always `none` on stock WebKit, which names no frame for a
- * console message, and `none` on Firefox for a frame's messages while it has a dedicated worker running, and for a
- * replaced document's late messages if it had one, since Firefox sends the worker's messages as the frame's. It is
+ * console message, and `none` on Firefox for a frame's messages while it has a dedicated worker running, for a page's
+ * while it is restored with one until the worker's owner is known, and for a replaced document's late messages if it
+ * had one, since Firefox sends the worker's messages as the frame's. It is
  * `none` on Chromium for a message Strider first hears of after the document that wrote it is gone, as when its frame
  * was removed, or loaded another document, before Strider connected. Chromium keeps such a message as one string,
  * so its `text` is Chromium's own, which can differ from how the same call reads otherwise: an object reads
@@ -387,6 +388,14 @@ export type Source = typeof Source.Type
  * it with `…`; when Chromium cuts it partway through a line that starts with four spaces and `at `, that line can be
  * lost, as it can't be told from a cut stack frame: `console.log([new Error("boom\n    at " + "x".repeat(200))])` reads
  * `[Error: boom]`.
+ *
+ * Some messages logged from a `pagehide` handler aren't reported:
+ *
+ * - when the page closes, all of them on Firefox and WebKit, and those of its iframes on Chromium
+ * - when the page navigates, all of them on Chromium, unless `page.back()` restores the page
+ * - when the page reloads, all of them on Chromium, and those of its cross-site iframes on Firefox
+ * - when an iframe navigates, those of a cross-site iframe on Chromium
+ * - when an iframe is removed, those of a cross-site iframe on Firefox.
  *
  * **Example** (How long after navigating a page logged an error)
  *
