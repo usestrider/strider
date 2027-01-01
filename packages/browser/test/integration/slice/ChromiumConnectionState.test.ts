@@ -866,4 +866,47 @@ describe("connecting to a Chromium that has a dedicated worker", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     60_000
   )
+
+  /** Control of just the page on a second connection, with a worker in the back/forward cache. */
+  const pageWithCachedWorker = Effect.gen(function*() {
+    const origin = yield* serve
+    const { endpoint } = yield* startable.start
+    const first = yield* client(endpoint)
+    const opened = yield* (yield* first.defaultContext.control).newPage
+    yield* opened.goto(origin + "/clock-worker", { waitUntil: "load" })
+    yield* opened.evaluateInMainWorld(() =>
+      new Promise<void>((resolve) => {
+        Reflect.set(window, "marked", true)
+        const ready = () => document.title === "ready" ? resolve() : setTimeout(ready, 10)
+        ready()
+      })
+    )
+    yield* opened.goto(origin + "/plain", { waitUntil: "load" })
+
+    const second = yield* client(endpoint)
+    const pages = yield* second.defaultContext.pages
+    const urls = yield* Effect.forEach(pages, (page) => page.url)
+    const page = yield* pages[urls.findIndex((url) => String(url) === origin + "/plain")]!.control
+    return { page, origin }
+  })
+
+  it.live(
+    "a clock installed with control of just the page reaches its workers when going back",
+    () =>
+      Effect.gen(function*() {
+        const { page } = yield* pageWithCachedWorker
+        const year = page.evaluateInMainWorld(() => new Date().getUTCFullYear())
+        yield* page.clock.install({ mode: "fixed", at: "2020-01-01T00:00:00Z" }, { workers: true })
+        assert.strictEqual(yield* year, 2020)
+        yield* page.back()
+        assert.isTrue(yield* page.evaluateInMainWorld(() => Reflect.get(window, "marked") === true))
+        const workers = yield* page.workers
+        assert.lengthOf(workers, 1)
+        assert.deepStrictEqual([yield* year, yield* workers[0]!.evaluate(() => new Date().getUTCFullYear())], [
+          2020,
+          2020
+        ])
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    60_000
+  )
 })
