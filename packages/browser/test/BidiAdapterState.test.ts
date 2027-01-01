@@ -568,6 +568,30 @@ describe("BidiAdapter state", () => {
       assert.isFalse(restore.realmsAsked.includes("C1"))
     }))
 
+  it.effect("keeps the frame of a console message on another page while a restored worker waits for its owner", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring({ workers: { W1: "R2" } })
+      yield* restore.asked
+      const other = Tree.addNavigable(restore.state, {
+        context: "C2" as BrowsingContext.BrowsingContext,
+        userContext: "default",
+        originalOpener: null,
+        url: "about:blank"
+      }, false)!
+      yield* restore.event(
+        "script.realmCreated",
+        { type: "window", context: other.bidi, realm: "R3", origin: "null" },
+        5
+      )
+      yield* restore.event("log.entryAdded", logEntry("R3", other.bidi, ["console", "other", 6]), 6)
+      yield* restore.answer([])
+      yield* restore.restored
+      assert.deepStrictEqual(
+        restore.facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact.message.frame] : []),
+        [Option.some(other.id)]
+      )
+    }))
+
   it.effect("puts no frame on a restored page's console messages while its worker runs", () =>
     Effect.gen(function*() {
       const restore = yield* restoring({ workers: { W1: "R2" } })
