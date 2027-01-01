@@ -21373,7 +21373,7 @@ describe("BiDi requests of a removed navigable", () => {
  * A page whose navigations the page starts itself. Firefox restores one from its back/forward cache with a new main
  * realm and no commit; `answer` is what that realm says of its document once `release` lets it.
  */
-const navigatedByPage = Effect.fnUntraced(function*(answer: readonly [href: string, state: string, origin: number]) {
+const navigatedByPage = Effect.fnUntraced(function*(answer: readonly [href: string, state: string]) {
   const answered = yield* Deferred.make<void>()
   const asked: Array<string> = []
   const root = {
@@ -21388,8 +21388,7 @@ const navigatedByPage = Effect.fnUntraced(function*(answer: readonly [href: stri
           type: "array",
           value: [
             { type: "string", value: answer[0] },
-            { type: "string", value: answer[1] },
-            { type: "number", value: answer[2] }
+            { type: "string", value: answer[1] }
           ]
         }
       })
@@ -21434,7 +21433,7 @@ const navigatedByPage = Effect.fnUntraced(function*(answer: readonly [href: stri
 describe("BidiAdapter state: a restore the page starts itself", () => {
   it.effect("commits the restored document once its realm answers with no commit", () =>
     Effect.gen(function*() {
-      const world = yield* navigatedByPage(["http://past.example/", "complete", 10])
+      const world = yield* navigatedByPage(["http://past.example/", "complete"])
       yield* world.start("N1", "http://past.example/")
       yield* world.realmDestroyed("R1")
       yield* world.realmCreated("R2")
@@ -21444,9 +21443,9 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
       assert.isFalse(world.page.restorationAmbiguous)
     }))
 
-  it.effect("restores an about:blank older than the navigation", () =>
+  it.effect("restores an about:blank the navigation was announced at", () =>
     Effect.gen(function*() {
-      const world = yield* navigatedByPage(["about:blank", "complete", 600])
+      const world = yield* navigatedByPage(["about:blank", "complete"])
       yield* world.start("N1", "about:blank")
       yield* world.realmDestroyed("R1")
       yield* world.realmCreated("R2")
@@ -21456,7 +21455,7 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
 
   it.effect("waits for the commit past the temporary about:blank shown before a new page", () =>
     Effect.gen(function*() {
-      const world = yield* navigatedByPage(["about:blank", "complete", 1001])
+      const world = yield* navigatedByPage(["about:blank", "complete"])
       yield* world.start("N1", "http://next.example/")
       yield* world.realmDestroyed("R1")
       yield* world.realmCreated("R2")
@@ -21470,7 +21469,7 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
 
   it.effect("takes a document committed before its realm answers for a new one", () =>
     Effect.gen(function*() {
-      const world = yield* navigatedByPage(["http://next.example/", "complete", 1001])
+      const world = yield* navigatedByPage(["http://next.example/", "complete"])
       yield* world.start("N1", "http://next.example/")
       yield* world.realmDestroyed("R1")
       yield* world.realmCreated("R2")
@@ -21481,7 +21480,7 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
 
   it.effect("ends the navigation a restore overtook as superseded", () =>
     Effect.gen(function*() {
-      const world = yield* navigatedByPage(["http://past.example/", "complete", 10])
+      const world = yield* navigatedByPage(["http://past.example/", "complete"])
       const url = "http://next.example/"
       const navigate = yield* Navigation.navigate(world.state, world.page.id, url, {
         referrer: Option.none(),
@@ -21499,7 +21498,7 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
 
   it.effect("does not take a window's new realm after a download for a restore", () =>
     Effect.gen(function*() {
-      const world = yield* navigatedByPage(["about:blank", "complete", 10])
+      const world = yield* navigatedByPage(["about:blank", "complete"])
       yield* world.start("N1", "http://past.example/file")
       yield* world.realmCreated("R2")
       yield* world.release
@@ -21519,7 +21518,7 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
 
   it.effect("gives way to a traversal command sent while a page's own navigation is in flight", () =>
     Effect.gen(function*() {
-      const world = yield* navigatedByPage(["http://past.example/", "complete", 10])
+      const world = yield* navigatedByPage(["http://past.example/", "complete"])
       yield* world.start("N1", "http://next.example/")
       yield* Navigation.traverse(world.state, world.page.id, -1).pipe(Effect.forkChild)
       yield* world.settle

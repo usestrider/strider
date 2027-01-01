@@ -1306,8 +1306,8 @@ const stringOf = (value: Script.RemoteValue | undefined) => value?.type === "str
  * Watches a cross-document navigation the page's own frame started for being a restore from the back/forward cache,
  * which the page does with `history.back()` and the like. Firefox reports a start and a new main realm, and no commit.
  * So does a new page, until its commit, which comes before the new realm answers. What answers with a complete
- * document and no commit was restored, unless it's the `about:blank` Firefox shows for a moment before many new pages,
- * which is newer than the navigation.
+ * document and no commit was restored, unless it's the `about:blank` Firefox shows for a moment before many new pages:
+ * one restored is where the navigation was announced to go.
  */
 const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNavigation.Id) => {
   const released = Deferred.makeUnsafe<void>()
@@ -1324,24 +1324,23 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
       state,
       realm,
       Script.evaluate({
-        expression: "[location.href, document.readyState, performance.timeOrigin]",
+        expression: "[location.href, document.readyState]",
         target: { context: navigable.bidi as BrowsingContext.BrowsingContext },
         awaitPromise: false
       }),
       () => valid(realm)
     ).pipe(Effect.orElseSucceed(() => undefined))
     if (result?.type !== "success" || result.realm !== realm.bidi || result.result.type !== "array") return
-    const [href, readyState, timeOrigin] = result.result.value ?? []
+    const [href, readyState] = result.result.value ?? []
     const url = stringOf(href)
-    if (url === undefined || stringOf(readyState) !== "complete" || timeOrigin?.type !== "number") return
-    const origin = Number(timeOrigin.value)
+    if (url === undefined || stringOf(readyState) !== "complete") return
     const restored = () => {
       const entry = inFlight()
       if (!valid(realm) || entry === undefined) return undefined
       // A window given a new realm, as after a download, keeps its old one
       const old = Array.from(navigable.document?.realms ?? [])
       if (old.some((each) => each.world._tag === "Main" && !each.ended)) return undefined
-      return url !== "about:blank" || origin < Math.min(...entry.starts.values()) ? entry : undefined
+      return url !== "about:blank" || Kit.normalize(entry.url) === url ? entry : undefined
     }
     // The reply bypasses the fold worker: a commit received before it is folded first
     yield* state.root().drainObserved
