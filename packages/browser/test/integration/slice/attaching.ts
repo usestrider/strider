@@ -646,29 +646,32 @@ export const attaching = (
           }), timeout)
 
         if (name === "Chromium") {
-          it.effect("routes a fetch from the init script of a new attached page's blank document", () =>
-            Effect.gen(function*() {
-              const { origin } = yield* site
-              const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
-              yield* Effect.scoped(Effect.gen(function*() {
-                const context = yield* Browser.newContext()
-                const url = fixtureUrl(origin, "from the server")
-                let intercepted = false
-                yield* context.route(`${origin}/**`, () => {
-                  intercepted = true
-                  return Route.abort()
-                })
-                yield* context.addInitScript({
-                  source: `window.result = fetch(${JSON.stringify(url)}, { mode: "no-cors" })
-                    .then(() => "reached server", () => "blocked")`
-                }, { timing: "bestEffort" })
-                const page = yield* context.newPage
-                const result = yield* page.evaluateInMainWorld(() =>
-                  (window as any).result as Promise<string>
-                )
-                assert.deepStrictEqual([intercepted, result], [true, "blocked"])
-              })).pipe(Effect.provide(attached))
-            }), timeout)
+          for (const mode of ["launched", "attached"] as const) {
+            it.effect(`routes a fetch from the init script of a new ${mode} page's blank document`, () =>
+              Effect.gen(function*() {
+                const { origin } = yield* site
+                const check = Effect.scoped(Effect.gen(function*() {
+                  const context = yield* Browser.newContext()
+                  const url = fixtureUrl(origin, "from the server")
+                  const route = yield* context.route(`${origin}/**`, () =>
+                    Route.abort())
+                  yield* context.addInitScript({
+                    source: `window.result = fetch(${JSON.stringify(url)}, { mode: "no-cors" })
+                      .then(() => "reached server", () => "blocked")`
+                  }, mode === "attached" ? { timing: "bestEffort" } : undefined)
+                  const page = yield* context.newPage
+                  const result = yield* page.evaluateInMainWorld(() =>
+                    (window as any).result as Promise<string>
+                  )
+                  assert.deepStrictEqual([yield* route.hits, result], [1, "blocked"])
+                }))
+                if (mode === "launched") {
+                  return yield* check
+                }
+                const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+                yield* check.pipe(Effect.provide(attached))
+              }), timeout)
+          }
 
           it.effect("lists an empty context another client created as observed when attaching", () =>
             Effect.gen(function*() {
