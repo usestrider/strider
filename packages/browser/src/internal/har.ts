@@ -501,8 +501,7 @@ export const start = (
         target.events.connection,
         (entry) =>
           entry.value.kind === "webSocket" && entry.value.observedBy === settings.webSocketFrames &&
-          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url) ||
-            settings.matches(Urls.httpScheme(entry.value.url))),
+          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url)),
         (entry) => {
           const connection = entry.value
           if (stopped || WebSocketObservations.isLost(connection)) return

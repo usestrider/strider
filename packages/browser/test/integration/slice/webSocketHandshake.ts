@@ -7,6 +7,7 @@ import { assert, describe, layer } from "@effect/vitest"
 import { Browser, NetworkRequest, NetworkResponse, Route } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
+import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import type * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 import { createHash } from "node:crypto"
@@ -24,8 +25,9 @@ const realm = "Basic realm=\"socket\""
  * credentials, and answers a request for `/ws` that asks for no upgrade with 426.
  */
 const serve = Effect.acquireRelease(
-  Effect.callback<{ server: http.Server; sockets: Set<net.Socket> }>((resume) => {
+  Effect.callback<{ server: http.Server; sockets: Set<net.Socket>; routed: Array<unknown> }>((resume) => {
     const sockets = new Set<net.Socket>()
+    const routed: Array<unknown> = []
     const server = http.createServer((request, response) => {
       response.writeHead(request.url === "/ws" ? 426 : 200, { "Content-Type": "text/html" })
       response.end("<title>handshake</title>")
@@ -41,6 +43,7 @@ const serve = Effect.acquireRelease(
         )
         return
       }
+      routed.push(request.headers["x-routed"])
       const accept = createHash("sha1")
         .update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
         .digest("base64")
@@ -49,16 +52,16 @@ const serve = Effect.acquireRelease(
       )
       socket.on("data", () => socket.end(Buffer.from([0x88, 0x00])))
     })
-    server.listen(0, "127.0.0.1", () => resume(Effect.succeed({ server, sockets })))
+    server.listen(0, "127.0.0.1", () => resume(Effect.succeed({ server, sockets, routed })))
   }),
   ({ server, sockets }) =>
     Effect.callback<void>((resume) => {
       for (const socket of sockets) socket.destroy()
       server.close(() => resume(Effect.void))
     })
-).pipe(Effect.map(({ server }) => {
+).pipe(Effect.map(({ server, routed }) => {
   const host = `127.0.0.1:${(server.address() as net.AddressInfo).port}`
-  return { http: `http://${host}`, ws: `ws://${host}` }
+  return { http: `http://${host}`, ws: `ws://${host}`, routed }
 }))
 
 /** Whether a socket to `url`, opened by the page, opens. */
@@ -110,11 +113,13 @@ export const webSocketHandshake = (name: "Firefox", backend: Layer.Layer<Browser
               seen.push(String(intercepted.request.url))
               const response = yield* Route.fetch(intercepted)
               fetched.push(response.status)
-              return yield* Route.fallthrough
+              return yield* Route.continueWith(HttpClientRequest.setHeader("x-routed", "yes"))
             }).pipe(Effect.scoped, Effect.provide(FetchHttpClient.layer)))
           assert.isTrue(yield* page.evaluateInMainWorld(opens, `${served.ws}/ws`))
           assert.deepStrictEqual(seen, [`${served.ws}/ws`])
           assert.deepStrictEqual(fetched, [426])
+          // The header-only change reached the handshake itself
+          assert.deepStrictEqual(served.routed, ["yes"])
         }).pipe(Effect.scoped))
 
       it.effect("opens a socket past fromHar's fallthrough where the HAR's ws: entry was answered 101", () =>

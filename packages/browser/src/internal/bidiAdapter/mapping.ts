@@ -33,9 +33,14 @@ const hasHeader = (request: Network.RequestData, name: string, value: string): b
     header.name.toLowerCase() === name && header.value.type === "string" && header.value.value === value
   )
 
+// An EventSource's request has no destination or initiator type; the browser sets this Accept header on it
+const acceptsEventStream = (request: Network.RequestData): boolean => hasHeader(request, "accept", "text/event-stream")
+
 // A WebSocket's handshake has no destination or initiator type. Firefox sends `Sec-Fetch-Mode: websocket` only to a
-// trustworthy host, but this key with every handshake, and a page can't set it on a request of its own
+// trustworthy host, but this key with every handshake. Extra headers can put the key on any request, so the rest
+// have to hold too
 const isHandshake = (request: Network.RequestData): boolean =>
+  request.destination === "" && request.initiatorType === null && !acceptsEventStream(request) &&
   request.headers.some((header) => header.name.toLowerCase() === "sec-websocket-key")
 
 /**
@@ -56,10 +61,9 @@ export const resourceType = (request: Network.RequestData): NetworkRequest.Resou
       return "xhr"
     case "beacon":
       return "ping"
-    // An EventSource's request has no destination or initiator type either; the browser sets this Accept header on
-    // it. A fetch() that sets the same header keeps its own initiator type, so it is classified above
+    // A fetch() that accepts an event stream keeps its own initiator type, so it is classified above
     default:
-      return hasHeader(request, "accept", "text/event-stream") ? "eventSource" : "other"
+      return acceptsEventStream(request) ? "eventSource" : "other"
   }
 }
 

@@ -170,7 +170,8 @@ export interface RequestPhase extends Paused {
 export interface FetchOptions {
   /**
    * Changes the host request after it has the paused request's method, headers and effective body. Use
-   * Effect's request combinators to change the URL, method, headers or body.
+   * Effect's request combinators to change the URL, method, headers or body. A WebSocket's handshake, paused by its
+   * `ws:` or `wss:` URL, is given with the `http:` or `https:` one.
    *
    * @default use the effective paused request
    */
@@ -203,6 +204,8 @@ export interface FetchOptions {
  * is removed on cross-origin redirects. Configured website credentials answer one Basic challenge within
  * their origin scope. Redirects resolve `Location` against the previous URL and preserve its resolved query.
  * Other challenges and HTTP error statuses are returned as responses.
+ * A WebSocket's handshake, whose paused URL is `ws:` or `wss:`, is requested by its `http:` or `https:` one, which
+ * `change` sees. The request opens no socket.
  *
  * **Gotchas**
  *

@@ -4,7 +4,7 @@
  */
 import { assert, describe, it } from "@effect/vitest"
 import type * as Network from "../src/bidi-protocol/Network.ts"
-import { coveringPattern, resourceType } from "../src/internal/bidiAdapter/mapping.ts"
+import { coveringPattern, reportedUrl, resourceType } from "../src/internal/bidiAdapter/mapping.ts"
 
 const handshake = (url: string, fetchMetadata: boolean): Network.RequestData => ({
   request: "request-1" as Network.Request,
@@ -43,6 +43,16 @@ describe("BiDi WebSocket handshakes", () => {
       assert.strictEqual(resourceType(handshake("http://strider.test/ws", fetchMetadata)), "webSocket")
     })
   }
+
+  it("keeps an EventSource's request one, though extra headers give it a handshake's key", () => {
+    const request = handshake("http://strider.test/events", false)
+    const eventSource = {
+      ...request,
+      headers: [...request.headers, { name: "Accept", value: { type: "string" as const, value: "text/event-stream" } }]
+    }
+    assert.strictEqual(resourceType(eventSource), "eventSource")
+    assert.strictEqual(reportedUrl(eventSource), "http://strider.test/events")
+  })
 
   it("covers a ws: or wss: glob's host by the http: pattern Firefox matches the handshake by", () => {
     assert.deepStrictEqual(coveringPattern("ws://strider.test:81/**"), {
