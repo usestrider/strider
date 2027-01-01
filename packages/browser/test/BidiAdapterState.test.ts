@@ -722,35 +722,26 @@ describe("BidiAdapter state", () => {
       assert.deepStrictEqual(reportedLogs(restore.facts.filter(heard)), [])
     }))
 
-  it.effect("bounds held events even when no console message can be evicted", () =>
+  it.effect("bounds only held messages, dropping the oldest", () =>
     Effect.gen(function*() {
       const restore = yield* restoring({ frameEvents: { after: [frameRealm("F1", "F1-again")] } })
       yield* restore.asked
-      for (let index = 0; index < 10_000; index++) {
-        RestoredEvents.hold(restore.state, "browsingContext.historyUpdated", {
-          context: "F1",
-          url: `http://past.example/F1#${index}`,
-          timestamp: index
-        }, 5)
+      const hold = (method: string, params: unknown) => RestoredEvents.hold(restore.state, method, params, 5)
+      for (let index = 0; index < 3; index++) {
+        hold("browsingContext.historyUpdated", { context: "F1", url: `http://past.example/F1#${index}`, timestamp: 2 })
       }
-      assert.isAtMost(restore.state.unknownEvents.length, 10_000)
-    }))
-
-  it.effect("holds a bounded number of events, dropping the oldest messages", () =>
-    Effect.gen(function*() {
-      const restore = yield* restoring({ frameEvents: { after: [frameRealm("F1", "F1-again")] } })
-      yield* restore.asked
       for (let index = 0; index < 10_001; index++) {
-        RestoredEvents.hold(
-          restore.state,
-          "log.entryAdded",
-          logEntry("F1-again", "F1", ["console", String(index), index]),
-          5
-        )
+        hold("log.entryAdded", logEntry("F1-again", "F1", ["console", String(index), index]))
       }
-      assert.strictEqual(restore.state.unknownEvents.length, 10_000)
-      assert.strictEqual(restore.state.unknownEvents[0]?.method, "script.realmCreated")
-      assert.strictEqual((restore.state.unknownEvents[1]!.params as { text: string }).text, "2")
+      const methods = restore.state.unknownEvents.map((event) => event.method)
+      assert.deepStrictEqual(methods.slice(0, 4), [
+        "script.realmCreated",
+        "browsingContext.historyUpdated",
+        "browsingContext.historyUpdated",
+        "browsingContext.historyUpdated"
+      ])
+      assert.strictEqual(methods.length, 10_004)
+      assert.strictEqual((restore.state.unknownEvents[4]!.params as { text: string }).text, "1")
     }))
 
   it.effect("applies what was held for a restore once it is cancelled", () =>

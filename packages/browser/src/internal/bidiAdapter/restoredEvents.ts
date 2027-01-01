@@ -11,8 +11,9 @@
  *   ended the departing document's realm, so they are held from the time the traversal is sent.
  *
  * All but the first share one queue on the state, in the order received, since any page under traversal may turn out
- * to own them. It holds a bounded number, as a traversal can stay pending for long. A frame the model learns of
- * meanwhile is added at once.
+ * to own them. It holds a bounded number of logged and thrown messages, as a page can send them without end and a
+ * traversal can stay pending for long; the other events aren't limited, since a frame may never answer without its
+ * realm or commit. A frame the model learns of meanwhile is added at once.
  */
 import type * as Script from "../../bidi-protocol/Script.ts"
 import type { DocumentEntry, HeldEvent, NavigableEntry, State } from "./state.ts"
@@ -51,7 +52,10 @@ const holdingAny = (state: State) => Array.from(state.navigables.values()).some(
 const restoringAny = (state: State) =>
   Array.from(state.navigables.values()).some((navigable) => navigable.restoring !== undefined)
 
-/** The most events held before the oldest messages are dropped. Firefox keeps 1,000 console calls a window. */
+/**
+ * The most messages (`log.entryAdded`) held at once, past which the oldest is dropped. Other events don't count.
+ * Firefox keeps 1,000 console calls a window.
+ */
 export const heldLimit = 10_000
 
 /** What a held event is read for. */
@@ -93,11 +97,23 @@ const aboutUnknown = (state: State, method: string, params: Params) => {
   }
 }
 
-/** Queues an event, dropping the oldest held message once the queue is full. */
+/** Makes room for one more message, dropping the oldest once as many as the limit are held. */
+const dropOldestMessage = (events: Array<HeldEvent>) => {
+  let oldest = -1
+  let messages = 0
+  for (let index = 0; index < events.length; index++) {
+    if (events[index]!.method !== "log.entryAdded") continue
+    if (oldest < 0) oldest = index
+    messages++
+  }
+  if (messages >= heldLimit) events.splice(oldest, 1)
+}
+
+/** Queues an event. */
 const queue = (state: State, event: HeldEvent) => {
-  if (state.unknownEvents.length >= heldLimit) {
-    const oldest = state.unknownEvents.findIndex((each) => each.method === "log.entryAdded")
-    if (oldest >= 0) state.unknownEvents.splice(oldest, 1)
+  // A shorter queue can't hold the limit, so nothing is counted
+  if (event.method === "log.entryAdded" && state.unknownEvents.length >= heldLimit) {
+    dropOldestMessage(state.unknownEvents)
   }
   state.unknownEvents.push(event)
 }
