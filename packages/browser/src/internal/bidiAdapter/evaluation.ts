@@ -238,54 +238,12 @@ const refusedByFirefox = (value: Adapter.RemoteValue): boolean => {
 }
 
 /**
- * An argument as the page makes it (`Argument.make`): each value, as `localValue` built it, described as the decoder's
- * `{ type, value }`, whose own keys are none of `prototypeKeys`. A handle or a node can't be described, so it goes
- * beside, as it is, added to `references`, and its index takes its place.
+ * An argument Firefox can't build from its BiDi form, which the page makes first: the function that makes it, and the
+ * handles the function takes.
  */
-const encodedValue = (local: Script.LocalValue, references: Array<Script.LocalValue>): Script.LocalValue => {
-  const text = (value: string): Script.LocalValue => ({ type: "string", value })
-  const described = (type: string, value?: Script.LocalValue): Script.LocalValue => ({
-    type: "object",
-    value: [["type", text(type)], ...(value === undefined ? [] : [["value", value] as const])]
-  })
-  const encoded = (item: Script.LocalValue) => encodedValue(item, references)
-  const entry = (key: string | Script.LocalValue, item: Script.LocalValue): Script.LocalValue => ({
-    type: "array",
-    value: [typeof key === "string" ? text(key) : encoded(key), encoded(item)]
-  })
-  if ("type" in local) {
-    switch (local.type) {
-      case "undefined":
-      case "null":
-        return described(local.type)
-      // The page makes each from its own BiDi form, -0 and NaN included
-      case "string":
-      case "boolean":
-      case "number":
-      case "bigint":
-        return described(local.type, local)
-      case "date":
-        return described(local.type, text(local.value))
-      case "regexp":
-        return described(local.type, {
-          type: "object",
-          value: Object.entries(local.value).flatMap(([key, item]) =>
-            item === undefined ? [] : [[key, text(item)] as const]
-          )
-        })
-      case "array":
-      case "set":
-        return described(local.type, { type: "array", value: local.value.map(encoded) })
-      case "object":
-      case "map":
-        return described(local.type, { type: "array", value: local.value.map(([key, item]) => entry(key, item)) })
-    }
-  }
-  references.push(local)
-  return {
-    type: "object",
-    value: [["type", text("handle")], ["index", { type: "number", value: references.length - 1 }]]
-  }
+interface Making {
+  readonly make: string
+  readonly references: ReadonlyArray<Script.LocalValue>
 }
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -716,11 +674,21 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     const entry = state.handles.get(handle)
     return entry === undefined ? undefined : { handle: entry.handle }
   }
+  const nestedReference = (handle: Adapter.HandleId): Script.LocalValue => reference(handle) ?? { type: "undefined" }
   const args = yield* Effect.forEach(call.arguments, (local) =>
-    Kit.argument<Script.LocalValue>(local, {
+    Kit.argument<Script.LocalValue | Making>(local, {
       ids: state.ids,
       realm: id,
-      value: (value) => localValue(value, (handle) => reference(handle) ?? { type: "undefined" }),
+      value: (value) => {
+        if (!refusedByFirefox(value)) return localValue(value, nestedReference)
+        // The value is a literal in the function's source, so no object of it is set by Firefox, and its depth isn't
+        // the command's. The handles are looked up now, so one released before the call is sent isn't lost
+        const encoded = Kit.withReferences(value)
+        return {
+          make: `function(...refs) { return (${Argument.decoder})(${JSON.stringify(encoded.value)}, refs) }`,
+          references: encoded.handles.map(nestedReference)
+        }
+      },
       handle: reference,
       // A shared id names a node in every realm of its document
       node: (node) => ({ sharedId: node.binding as Script.SharedId }),
@@ -946,30 +914,22 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       return resultOf(settled, true, depth, yield* stackOf(settled))
     }).pipe(Effect.ensuring(Effect.sync(() => disown(handles, reply.realm))))
   })
-  // An argument Firefox would refuse is made by the page first, from a form whose keys are array elements, and passed
-  // as the object made. The function itself is called as it is, so an error's stack is the same either way
+  // An argument Firefox would refuse is made by the page first and passed as the object made. The function itself is
+  // called as it is, so an error's stack is the same either way
   const made: Array<Script.Handle> = []
   return yield* Effect.gen(function*() {
-    const passed = [...args]
-    for (const [index, local] of call.arguments.entries()) {
-      if (local._tag !== "Value" || !refusedByFirefox(local.value)) continue
-      // Encoded from what was built before anything was sent: a handle released since is still sent, not lost
-      const references: Array<Script.LocalValue> = []
-      const encoded = encodedValue(args[index]!, references)
-      const reply = yield* send(
-        Argument.make,
-        [encoded, ...references],
-        true,
-        0,
-        undefined,
-        true,
-        true
-      )
-      if (reply.type === "exception") return resultOf(reply, true, 0, Option.none())
-      if ("handle" in reply.result && reply.result.handle !== undefined) {
-        made.push(reply.result.handle)
-        passed[index] = { handle: reply.result.handle }
+    const passed: Array<Script.LocalValue> = []
+    for (const argument of args) {
+      if (!("make" in argument)) {
+        passed.push(argument)
+        continue
       }
+      const reply = yield* send(argument.make, argument.references, true, 0, undefined, true, true)
+      if (reply.type === "exception") return resultOf(reply, true, 0, Option.none())
+      // Every value that is made is an object, so it has a handle
+      const { handle } = reply.result as { readonly handle: Script.Handle }
+      made.push(handle)
+      passed.push({ handle })
     }
     return yield* invoke(passed)
   }).pipe(Effect.ensuring(Effect.sync(() => {
