@@ -13,6 +13,7 @@ import {
   Expect,
   Har,
   type Locator,
+  NetworkRequestEnd,
   Page,
   Popup,
   Route,
@@ -23,9 +24,11 @@ import * as Effect from "effect/Effect"
 import * as Equal from "effect/Equal"
 import * as Exit from "effect/Exit"
 import * as FileSystem from "effect/FileSystem"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
+import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import type * as Socket from "effect/socket/Socket"
 import * as ChromiumLauncher from "../../../src/internal/chromiumLauncher.ts"
@@ -483,6 +486,47 @@ export const attaching = (
             })).pipe(Effect.provide(attached))
           }), timeout)
 
+        it.effect("has a context's binding and bestEffort script in a new attached page's first document", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* Browser.newContext()
+              yield* context.exposeBinding("add", {
+                arguments: Schema.Tuple([Schema.Number, Schema.Number]),
+                result: Schema.Number
+              }, ([a, b]) =>
+                Effect.succeed(a + b))
+              yield* context.addInitScript({ source: "(document.ran ??= []).push('once')" }, { timing: "bestEffort" })
+              // Firefox's blank document has no URL as its scripts start, where the route's `WebSocket` throws
+              const socket = name === "Chromium"
+              if (socket) {
+                yield* context.routeWebSocket("**/socket", (connection) =>
+                  connection.open({}), {
+                  implementation: "script",
+                  timing: "bestEffort"
+                })
+                yield* context.addInitScript({
+                  source: `window.socket = new Promise((resolve) => {
+                    const socket = new WebSocket("ws://strider.invalid/socket")
+                    socket.onopen = () => resolve("open")
+                    socket.onerror = () => resolve("error")
+                  })`
+                }, { timing: "bestEffort" })
+              }
+              const page = yield* context.newPage
+              yield* page.setContent("<p>filled</p>")
+              assert.deepStrictEqual(
+                yield* page.evaluateInMainWorld(async () => [
+                  typeof (window as any).add === "function" ? await (window as any).add(2, 3) : "no binding",
+                  (document as any).ran ?? [],
+                  (await (window as any).socket) ?? null
+                ]),
+                [5, ["once"], socket ? "open" : null]
+              )
+            })).pipe(Effect.provide(attached))
+          }), timeout)
+
         for (const timing of [undefined, "beforeAuthorScript", "bestEffort"] as const) {
           it.effect(`checks attached context init-script timing ${timing ?? "default"} without leaking refusals`, () =>
             Effect.gen(function*() {
@@ -621,6 +665,70 @@ export const attaching = (
           }), timeout)
 
         if (name === "Chromium") {
+          for (const mode of ["launched", "attached"] as const) {
+            it.effect(`routes a fetch from the init script of a new ${mode} page's blank document`, () =>
+              Effect.gen(function*() {
+                const { origin } = yield* site
+                const check = Effect.scoped(Effect.gen(function*() {
+                  const context = yield* Browser.newContext()
+                  const url = fixtureUrl(origin, "from the server")
+                  const route = yield* context.route(`${origin}/**`, () =>
+                    Route.abort())
+                  yield* context.addInitScript({
+                    source: `window.result = fetch(${JSON.stringify(url)}, { mode: "no-cors" })
+                      .then(() => "reached server", () => "blocked")`
+                  }, mode === "attached" ? { timing: "bestEffort" } : undefined)
+                  const page = yield* context.newPage
+                  const result = yield* page.evaluateInMainWorld(() =>
+                    (window as any).result as Promise<string>
+                  )
+                  assert.deepStrictEqual([yield* route.hits, result], [1, "blocked"])
+                }))
+                if (mode === "launched") {
+                  return yield* check
+                }
+                const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+                yield* check.pipe(Effect.provide(attached))
+              }), timeout)
+          }
+
+          for (const mode of ["launched", "attached"] as const) {
+            it.effect(`routes a synchronous XHR from the init script of a new ${mode} page's blank document`, () =>
+              Effect.gen(function*() {
+                const { origin } = yield* site
+                const check = Effect.scoped(Effect.gen(function*() {
+                  const context = yield* Browser.newContext()
+                  const url = fixtureUrl(origin, "from the server")
+                  const route = yield* context.route(`${origin}/**`, () =>
+                    Route.fulfill(
+                      HttpServerResponse.text("from the route", { headers: { "access-control-allow-origin": "*" } })
+                    ))
+                  yield* context.addInitScript({
+                    source: `if (location.href === "about:blank") {
+                      const request = new XMLHttpRequest()
+                      request.open("GET", ${JSON.stringify(url)}, false)
+                      try {
+                        request.send()
+                        window.result = request.responseText
+                      } catch (error) {
+                        window.result = error.name
+                      }
+                    }`
+                  }, mode === "attached" ? { timing: "bestEffort" } : undefined)
+                  const page = yield* context.newPage
+                  const result = yield* page.evaluateInMainWorld(() =>
+                    (window as any).result as string
+                  )
+                  assert.deepStrictEqual([yield* route.hits, result], [1, "from the route"])
+                }))
+                if (mode === "launched") {
+                  return yield* check
+                }
+                const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+                yield* check.pipe(Effect.provide(attached))
+              }), timeout)
+          }
+
           it.effect("lists an empty context another client created as observed when attaching", () =>
             Effect.gen(function*() {
               const { origin } = yield* site
@@ -645,6 +753,47 @@ export const attaching = (
         }
 
         if (name === "Chromium") {
+          it.effect("doesn't report a loaded noopener tab's redirected request as aborted on its next goto", () =>
+            Effect.gen(function*() {
+              const { hold, origin, requested } = yield* site
+              const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+              yield* Effect.scoped(Effect.gen(function*() {
+                const browser = yield* Browser.Browser
+                const page = yield* (yield* byHeading(browser, "First")).control
+                const path = "/redirect?tab"
+                const url = origin + "/landed"
+                // Let the tab attach before the redirect, so Chromium announces the destination request.
+                const release = yield* hold(path)
+                yield* page.goto(fixtureUrl(origin, `<a target="_blank" rel="noopener" href="${path}">Open</a>`))
+                yield* page.activate
+                const before = yield* browser.pages
+                yield* page.getByRole("link", { name: "Open" }).click()
+                yield* requested(path)
+                const added = (each: Page.ObservedPage) =>
+                  !before.some((old) =>
+                    old.id === each.id
+                  )
+                const tab = (yield* browser.pages.waitFor((pages) =>
+                  pages.some(added)
+                )).find(added)!
+                yield* release
+                const popup = yield* tab.control
+                yield* popup.status.waitFor((status) =>
+                  status._tag === "Open" && status.url === url && status.document.readiness === "complete"
+                )
+                yield* popup.goto(fixtureUrl(origin, "<title>Next</title>"), { waitUntil: "load" })
+                const ends = yield* NetworkRequestEnd.history(popup, { url })
+                // The destination loaded before Strider read the tab. Chromium announces such a load's request without
+                // its end, so it need not be reported, but it wasn't cut short
+                assert.notInclude(
+                  ends.entries.map((end) =>
+                    end._tag
+                  ),
+                  "Failed"
+                )
+              })).pipe(Effect.provide(attached))
+            }), timeout)
+
           it.effect("keeps one connection's page.evaluate globals from another connected beside it", () =>
             Effect.gen(function*() {
               const { origin } = yield* site

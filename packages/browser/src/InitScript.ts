@@ -10,9 +10,11 @@
  *   script runs only if each script it comes after ran in that document without throwing. On Chromium and
  *   Firefox, a document that opens while a script is still being added may run it after scripts it would normally
  *   run before; once `addInitScript` returns, the order holds.
- * - **When.** A script runs as its document starts, before `document.documentElement` exists, in every frame
- *   of the page, cross-site ones included. Added to a loaded page, it runs from the next document; removed, it
- *   stops at the next, along with the scripts that come after it.
+ * - **When.** A script runs as its document starts, before `document.documentElement` exists, in every frame of the
+ *   page, cross-site ones included. The exception is a new page's blank document on Chromium and Firefox, where the
+ *   element is already there. On an attached Chromium, a tab that opens by itself can run its first document's own
+ *   scripts before a context's init script, which `timing: "bestEffort"` accepts. Added to a loaded page, a script
+ *   runs from the next document; removed, it stops at the next, along with the scripts that come after it.
  * - **A script that throws** is reported as the page's `UncaughtException`. The scripts added after it still
  *   run, unless they name it in `after`.
  *

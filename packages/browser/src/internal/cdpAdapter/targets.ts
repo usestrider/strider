@@ -16,11 +16,13 @@
  *   service and shared workers unhold immediately and run their gate in `Synced.after` so post-resume events fold
  *   in wire order. Resume also runs on failure. The gate never waits on another target: a paused popup blocks its
  *   opener. A page's dialogs fold while its gate waits, since a dialog holds back the renderer's replies until it
- *   closes.
+ *   closes. A page that isn't held gets its init script bundles after that, in `Synced.after`, and is ready only
+ *   then: a script runs in its blank document as it is added, and can wait on a request, whose pause the sync holds.
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
@@ -44,6 +46,7 @@ import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import {
   applyMissedFocus,
+  applyScripts,
   carryIntercepts,
   configureDedicatedWorker,
   configureTarget,
@@ -1984,14 +1987,16 @@ const snapshot = Effect.fnUntraced(function*(
       }
       // A frame held before its first document shows none that the session committed
       if (!paused && target.kind === "iframe") target.origin = result.frameTree.frame.securityOrigin
-      if (page !== undefined && target.kind === "page") {
+      // Only what configures a page reports how that went, once: a resync's snapshot reports nothing. Where the page
+      // isn't held, a setup that succeeded still has its scripts to write (`writeDueScripts`), which reports
+      if (configure && page !== undefined && target.kind === "page") {
         if (failure._tag === "Some") {
           state.buffer.emit({ _tag: "PageInitializationFailed", page: page.id, description: failure.value.message })
           Deferred.doneUnsafe(
             page.ready,
             Effect.fail(Kit.protocolError(failure.value))
           )
-        } else {
+        } else if (waiting) {
           state.buffer.emit({ _tag: "PageReady", page: page.id })
           Deferred.doneUnsafe(page.ready, Effect.void)
         }
@@ -2001,6 +2006,34 @@ const snapshot = Effect.fnUntraced(function*(
     })
   } satisfies ProtocolClient.Synced
 })
+
+/**
+ * Writes the scripts of a page that isn't held, once its sync is over and its session's events fold as they come,
+ * then reports it ready, or failed. A page that ends first has its `ready` failed by its end.
+ */
+const writeDueScripts = (state: State, target: TargetEntry, page: PageEntry) =>
+  Effect.suspend(() => {
+    // The rest of its setup failed, which its sync reported, or the page ended
+    if (Deferred.isDoneUnsafe(page.ready)) return Effect.void
+    return applyScripts(state, target, page, true).pipe(
+      Effect.exit,
+      Effect.flatMap((written) =>
+        state.control.run(Effect.suspend(() => {
+          if (page.ended || Deferred.isDoneUnsafe(page.ready)) return Effect.void
+          if (Exit.isSuccess(written)) {
+            target.configured = true
+            state.buffer.emit({ _tag: "PageReady", page: page.id })
+            Deferred.doneUnsafe(page.ready, Effect.void)
+          } else {
+            const error = Cause.squash(written.cause) as Protocol.ProtocolError
+            state.buffer.emit({ _tag: "PageInitializationFailed", page: page.id, description: error.message })
+            Deferred.doneUnsafe(page.ready, Effect.fail(Kit.protocolError(error)))
+          }
+          return state.buffer.flush
+        }))
+      )
+    )
+  })
 
 const gate = Effect.fnUntraced(
   function*(state: State, target: TargetEntry, page: PageEntry | undefined, waiting: boolean, adopted: boolean) {
@@ -2020,6 +2053,7 @@ const gate = Effect.fnUntraced(
     // behind the sync. Its setup must not await a reply from its renderer, which stays paused until then (a
     // `Page.createIsolatedWorld` there hangs the page's load).
     const staged = waiting && target.kind === "page"
+    const due = !waiting && target.kind === "page" && page !== undefined ? page : undefined
     const synced = yield* snapshot(
       state,
       target,
@@ -2033,6 +2067,7 @@ const gate = Effect.fnUntraced(
       Effect.onError(() => resumed ? Effect.void : release),
       Effect.scoped
     )
+    if (due !== undefined) return { ...synced, after: writeDueScripts(state, target, due) }
     return !staged && waiting ? { ...synced, after: release } : synced
   }
 )
