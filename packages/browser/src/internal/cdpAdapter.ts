@@ -123,7 +123,13 @@ export const capabilities = (
       entry("input.mediaKeys", "supported"),
       entry("input.modifierSides", "supported"),
       entry("initScripts.workers", "supported", ["dedicated workers started after the script was declared"]),
-      entry("initScripts.reusedWindow", "supported"),
+      entry("initScripts.reusedWindow", "partial", [
+        "a same-origin popup that keeps its opener, and a same-origin iframe whose window or document the page " +
+        "reads while it is still blank, as through `contentWindow`, load their first document into the window of " +
+        "their initial `about:blank` one, and " +
+        "Chromium runs init scripts only in a new window, so a script runs once, in the blank document: what it put " +
+        "on `window` carries over, but the loaded document gets no run of its own"
+      ]),
       entry("network.serviceWorkers", "supported"),
       entry(
         "pauseOnStart.popups",
