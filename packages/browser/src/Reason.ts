@@ -205,6 +205,11 @@ export class BackendFailure extends Schema.Error<BackendFailure>("@usestrider/br
  * position, so they read as names alone (`    at inner`, or `    at <anonymous>` for an unnamed function); a frame of
  * the page's own script has WebKit's line and column, and its URL without the query.
  *
+ * On Firefox, the error of a rejected promise can have no stack, only its name and message. Firefox can't describe
+ * some of them: any in the page's world after a page with an init script or a binding navigates, one a browser API
+ * such as `fetch` returns to `evaluate`, and one the page made before the first evaluation. A rejected string such
+ * as `"TypeError: x"` then reads as a `TypeError` with the message `x`.
+ *
  * **Gotchas**
  *
  * Functions are serialized and run in the page, so they must be self-contained. A `ReferenceError` for a

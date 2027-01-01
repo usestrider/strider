@@ -2280,8 +2280,14 @@ export const contents = (
               { waitUntil: "load" }
             )
             const isolated = yield* supports("isolatedWorlds")
-            const thrown = Effect.fnUntraced(function*(read: Effect.Effect<unknown, Page.PageError, Scope.Scope>) {
-              const { reason } = yield* Effect.scoped(Effect.flip(read))
+            const thrown = Effect.fnUntraced(function*(
+              read: Effect.Effect<unknown, Page.PageError | Target.TargetGone | Deadline.Timeout, Scope.Scope>
+            ) {
+              const error = yield* Effect.scoped(Effect.flip(read))
+              if (error._tag !== "PageError") {
+                return error
+              }
+              const { reason } = error
               return reason._tag === "EvaluationThrown"
                 ? {
                   name: reason.exception.name,
@@ -2298,14 +2304,22 @@ export const contents = (
             const results = {
               // First, while nothing has been evaluated in the page's own world
               decode: isolated
-                ? yield* thrown(page.evaluate(() => document.createElement("img").decode()))
+                ? yield* thrown(page.evaluate(() =>
+                  document.createElement("img").decode()
+                ))
                 : undefined,
               value: yield* thrown(page.evaluateInMainWorld(typeError)),
               handle: yield* thrown(page.evaluateHandleInMainWorld(typeError)),
-              early: yield* thrown(page.evaluateInMainWorld(() => (window as any).early)),
-              string: yield* thrown(page.evaluateInMainWorld(() => Promise.reject("text"))),
+              early: yield* thrown(page.evaluateInMainWorld(() =>
+                (window as any).early
+              )),
+              string: yield* thrown(page.evaluateInMainWorld(() =>
+                Promise.reject("text")
+              )),
               thenable: yield* thrown(page.evaluateInMainWorld(() => ({
-                then: (_: unknown, reject: (error: Error) => void) => reject(new RangeError("thenable"))
+                // oxlint-disable-next-line unicorn/no-thenable -- a thenable is the case
+                then: (_: unknown, reject: (error: Error) => void) =>
+                  reject(new RangeError("thenable"))
               })))
             }
             const asyncError = { name: "TypeError", message: "async", stack: false }
@@ -3463,16 +3477,12 @@ register(function (self, n) {
             assert.strictEqual(String(text), `JSHandle(${text.realm} "hi")`)
             const array = yield* page.evaluateHandleInMainWorld(() => [1, 2, 3])
             assert.strictEqual(String(array), `JSHandle(${array.realm} array)`)
-            const node = yield* page.evaluateHandleInMainWorld(() =>
-              document.querySelector("p")
-            )
+            const node = yield* page.evaluateHandleInMainWorld(() => document.querySelector("p"))
             assert.strictEqual(String(node), `JSHandle(${node.realm} node <p>)`)
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
             if (
               yield* isolatedRefused(
-                page.locator("#x").evaluateHandle((element) =>
-                  element
-                )
+                page.locator("#x").evaluateHandle((element) => element)
               )
             ) {
               return
@@ -3634,7 +3644,9 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
+                : page.evaluateInMainWorld(() =>
+                  (window as { flag?: boolean }).flag === true
+                )
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3707,8 +3719,7 @@ register(function (self, n) {
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
             yield* Expect.that(
               ready,
-              Condition.make("ready", (value: boolean) =>
-                value)
+              Condition.make("ready", (value: boolean) => value)
             ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),

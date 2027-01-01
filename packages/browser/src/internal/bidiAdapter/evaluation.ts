@@ -15,6 +15,7 @@ import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Log from "../../bidi-protocol/Log.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
 import * as ConsoleMessage from "../../ConsoleMessage.ts"
+import type * as Protocol from "../../protocol/Protocol.ts"
 import * as L1Target from "../../Target.ts"
 import * as UncaughtException from "../../UncaughtException.ts"
 import * as Adapter from "../adapter.ts"
@@ -694,6 +695,33 @@ const settle = `(() => {
   }).settle
 })()`
 
+// How Firefox's refusal begins for an exception it can't describe, before the exception as a string
+const missingStack = "Error: Missing stack, unable to build exceptionDetails for exception: "
+
+/**
+ * The exception in a refusal of `script.callFunction` that stands for one, as the reply the protocol has for it.
+ * Firefox describes a rejected promise only with a stack it recorded for the promise, and may have recorded none:
+ * after a page with a preload script navigates, for a browser API's promise called from a sandbox, or for a promise
+ * the page made before the first evaluation. It then refuses the command with the exception's text, which is all
+ * there is to report: no stack. A rejected string such as "TypeError: x" reads as a `TypeError`, as the refusal
+ * doesn't say it was a string.
+ */
+const refusedException = (error: Protocol.ProtocolError, realm: Script.Realm): Option.Option<Script.EvaluateResult> =>
+  error.reason._tag === "Rejected" && error.reason.code === "unknown error" &&
+    error.reason.description.startsWith(missingStack)
+    ? Option.some({
+      type: "exception",
+      realm,
+      exceptionDetails: {
+        text: error.reason.description.slice(missingStack.length),
+        exception: { type: "error" },
+        stackTrace: { callFrames: [] },
+        lineNumber: 0,
+        columnNumber: 0
+      }
+    })
+    : Option.none()
+
 /** Follows `regainedBy` replacements to the live recovered main realm for the same window, if any. */
 const currentRegained = (realm: RealmEntry): RealmEntry => {
   let current = realm
@@ -784,6 +812,9 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         if (outcome._tag === "Reply") return Effect.succeed(outcome.reply)
         if (outcome._tag === "RealmEnded") return Effect.fail(outcome.error)
         const error = outcome.error
+        // A refusal that stands for the function's exception is its answer: the function ran
+        const refused = refusedException(error, realm.bidi)
+        if (Option.isSome(refused)) return Effect.succeed(refused.value)
         // callFunction targets this exact realm. Firefox can reject it before sending realmDestroyed, and the realm
         // ends then, with its page's or the browser's reason while either closes. The reply bypasses the fold worker, so
         // the events received before it are folded first: one may be the window's new realm, which takes its workers.
