@@ -8184,6 +8184,106 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
+        it.effect("reports once what a restored page's iframes log and throw, and lists their worker once", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const reply = `/script?js=${encodeURIComponent("self.onmessage = () => self.postMessage(0)")}`
+            // The same-site iframe leaves a worker running as the page is left
+            const child = (from: string, name: string) =>
+              fixtureUrl(
+                from,
+                `<body><script>console.log("${name} load")
+                  if ("${name}" === "same") window.worker = new Worker(${JSON.stringify(reply)})
+                  onpagehide = () => { throw new Error("${name} hidden") }
+                  onpageshow = (event) => {
+                    if (!event.persisted) return
+                    console.log("${name} shown")
+                    throw new Error("${name} thrown")
+                  }</script>`
+              )
+            const framed = fixtureUrl(
+              origin,
+              `<iframe src="${child(origin, "same")}"></iframe><iframe src="${child(crossSite, "cross")}"></iframe>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(framed, { waitUntil: "load" })
+              const names = ["same", "cross"]
+              const same = (yield* page.frames).children.find((each) =>
+                each.url === child(origin, "same")
+              )!
+              // Firefox may not keep a page left while a worker of it is still loading
+              yield* (yield* page.frameById(same.id)).evaluateInMainWorld(() => {
+                const worker = Reflect.get(window, "worker") as Worker
+                return new Promise<void>((resolve) => {
+                  worker.addEventListener("message", () => resolve(), { once: true })
+                  worker.postMessage(0)
+                })
+              })
+              for (const restores of [1, 2]) {
+                yield* leaveFromPage(page, fixtureUrl(origin, "away"))
+                yield* page.back({ waitUntil: "load" })
+                const shown = Array.from({ length: restores }, () => names).flat()
+                const found = yield* reported(page).pipe(
+                  Effect.repeat({
+                    until: (all) => all.console.length >= 2 + shown.length && all.exceptions.length >= 2 * shown.length,
+                    schedule: Schedule.spaced("10 millis")
+                  })
+                )
+                const workers = yield* page.workers.pipe(
+                  Effect.repeat({ until: (each) => each.length > 0, schedule: Schedule.spaced("10 millis") })
+                )
+                assert.deepStrictEqual(workers.map((worker) => worker.url), [`${origin}${reply}`])
+                assert.deepStrictEqual(
+                  [...found.console].sort(),
+                  [...names.map((name) => `${name} load`), ...shown.map((name) => `${name} shown`)].sort()
+                )
+                assert.deepStrictEqual(
+                  [...found.exceptions].sort(),
+                  shown.flatMap((name) => [`${name} hidden`, `${name} thrown`]).sort()
+                )
+              }
+            }))
+          }), timeout)
+
+        // On Chromium the reload is never seen to end, so the frame answers nothing
+        if (name === "Firefox") {
+          it.effect("reaches an iframe that reloads itself as its restored page is shown", () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const child = fixtureUrl(
+                origin,
+                `<body><script>onpageshow = (event) => {
+                  if (!event.persisted) return
+                  console.log("shown")
+                  location.reload()
+                }</script>`
+              )
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(fixtureUrl(origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
+                yield* leaveFromPage(page, fixtureUrl(origin, "away"))
+                yield* page.back({ waitUntil: "load" })
+                yield* reported(page).pipe(
+                  Effect.repeat({
+                    until: (all) =>
+                      all.console.includes("shown"),
+                    schedule: Schedule.spaced("10 millis")
+                  })
+                )
+                const tree = yield* page.frames.waitFor((tree) => tree.children.length === 1)
+                const frame = yield* page.frameById(tree.children[0]!.id)
+                yield* frame.evaluate(() =>
+                  (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming).type
+                )
+                  .pipe(
+                    Effect.repeat({ until: (type) => type === "reload", schedule: Schedule.spaced("10 millis") })
+                  )
+                assert.deepStrictEqual((yield* reported(page)).console, ["shown"])
+              }))
+            }), timeout)
+        }
+
         it.effect("lists a restored page's frames, nested ones too, as back() and forward() return", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
@@ -8469,7 +8569,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
               const heard = (text: string) =>
                 ConsoleMessage.history(page).pipe(
                   Effect.map((history) =>
-                    history.entries.filter((message) => message.text === text).length
+                    history.entries.filter((message) =>
+                      message.text === text
+                    ).length
                   )
                 )
               const once = (text: string) =>
@@ -8890,9 +8992,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               before: before.children.map((frame) =>
                 frame.name
               ),
-              after: after.children.map((frame) =>
-                frame.name
-              )
+              after: after.children.map((frame) => frame.name)
             }, {
               page: Option.none(),
               before: [reported("uno"), Option.none(), reported("tres")],
@@ -9099,7 +9199,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
+                yield* frame.evaluate(() =>
+                  Reflect.get(window, "innerGlobal") ?? null
+                ),
                 null
               )
               assert.strictEqual(

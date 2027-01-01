@@ -601,8 +601,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (params.type === "javascript") {
         const text = params.text ?? ""
         const key = messageKey(params)
-        // Firefox sends a restored page's exceptions again, some under realms the adapter doesn't hold, as a cached
-        // iframe's before its realm is read
+        // Firefox sends a restored page's exceptions again, some under realms the adapter doesn't hold, as one it was
+        // never told of
         if (
           realm === undefined
             ? navigable !== undefined && !reportMessage(navigable.page, "javascript", key, params.source.realm)

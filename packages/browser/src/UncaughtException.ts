@@ -80,8 +80,8 @@ import type * as UserContext from "./UserContext.ts"
  *   and are cut at the first frame line.
  * - Some exceptions thrown from a `pagehide` handler aren't reported:
  *     - when the page closes, all of them on Firefox and WebKit, and those of its iframes on Chromium
- *     - when the page navigates, all of them on Chromium and Firefox, unless `page.back()` restores the page: Chromium
- *       then reports them, and Firefox only the page's own
+ *     - when the page navigates, all of them on Chromium and Firefox, unless `page.back()` restores the page, which
+ *       reports them all
  *     - when the page reloads, all of them on Chromium, and all but a same-site iframe's on Firefox
  *     - when an iframe navigates, all of them on Firefox, and those of a cross-site iframe on Chromium
  *     - when an iframe is removed, all of them on Firefox.
