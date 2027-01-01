@@ -599,6 +599,11 @@ export interface PageEntry {
    * marks, until the page's commit.
    */
   incoming?: Incoming | undefined
+  /**
+   * What cached iframes' sessions that ended during a traversal had heard, before either record above existed to take
+   * it: each hands it to the first one there is (`handOverEnded`). Dropped where the page isn't restored.
+   */
+  endedEarly?: Array<(restore: Restoring) => void> | undefined
   /** Out-of-process frames attached while a restore may be under way, each to be attached once it is over. */
   heldAttaches?: Array<() => void> | undefined
   readonly id: L1Target.NavigableId
@@ -955,6 +960,11 @@ export interface Restoring {
   readonly unlisted: Array<Deferrable>
   /** Set once the tree's frames are listed, as what was kept is folded. */
   listed?: boolean | undefined
+}
+
+/** Hands what ended sessions had heard (`PageEntry.endedEarly`) to a record of the restore. */
+export const handOverEnded = (page: PageEntry, restore: Restoring): void => {
+  for (const hand of page.endedEarly?.splice(0) ?? []) hand(restore)
 }
 
 /** What a traversal's incoming document says before the page's commit. */

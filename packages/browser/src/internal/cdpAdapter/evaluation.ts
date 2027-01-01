@@ -47,6 +47,7 @@ import {
   frameById,
   type FrameEntry,
   frameOf,
+  handOverEnded,
   type HeardContext,
   type PageEntry,
   placement,
@@ -659,7 +660,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target !== undefined) target.leftOut = undefined
       // With a traversal in flight, what follows on the page's session is the incoming document's
       const page = target?.kind === "page" ? target.page : undefined
-      if (page !== undefined && traversing(state, page)) page.incoming ??= { kept: [], unlisted: [] }
+      if (page !== undefined && traversing(state, page)) {
+        // After what was kept is dropped above, which would report these before the page is restored
+        handOverEnded(page, page.incoming ??= { kept: [], unlisted: [] })
+      }
       for (const realm of Array.from(state.realms.values())) {
         if (realm.target === target) {
           removeRealm(state, realm, realmEnd(state, realm))

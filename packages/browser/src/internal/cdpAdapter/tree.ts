@@ -85,6 +85,7 @@ const forgetNavigation = (state: State, navigation: NavigationEntry) => {
 export const releaseAfterTraversal = (state: State, page: PageEntry): void => {
   if (restorePending(state, page)) return
   dropUnlisted(page.target)
+  page.endedEarly = undefined
   // A traversal that ended without a commit left the document it was to replace, which what was kept is then about
   const incoming = page.incoming
   if (incoming !== undefined) {

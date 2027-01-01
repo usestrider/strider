@@ -85,6 +85,7 @@ import {
   foldKept,
   forgetWorker,
   type FrameEntry,
+  handOverEnded,
   type KeptFrame,
   loseButton,
   markRequestEventGap,
@@ -102,6 +103,7 @@ import {
   sizesOf,
   type State,
   type TargetEntry,
+  traversing,
   type WindowSize,
   type WorkerGate
 } from "./state.ts"
@@ -1380,7 +1382,8 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
 }
 
 /**
- * Keeps the messages a cached iframe's ended session heard with what its page's session holds, so that they are reported
+ * Keeps the messages a cached iframe's ended session heard with what its page's session holds, once the page has a
+ * record of the restore, so that they are reported
  * once the frames are listed, before anything that session hears later, and in the order received, the starts of
  * replays among them. Only those of the restored document are: a traversal that ends without restoring it, or that
  * restores another history entry's, drops them.
@@ -1455,16 +1458,20 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
     // it said of its frames is kept with the rest of what the restore kept, marked as this session's. The session has
     // ended, so of that only the start of the last load it started on the iframe still counts, as that of the move,
     // and only while it is under way (`restoreFrames`). What it logged and threw is still to be reported
-    // (`keepOutlived`)
+    // (`keepOutlived`). A traversal starts before the page has either record of the restore, which its contexts being
+    // cleared or its commit makes, so one that ends by then is held on the page until it has one
     if (target.cached === true) {
       const said = target.heard?.splice(0) ?? []
-      const restore = target.page?.restoring ?? target.page?.incoming
-      if (restore !== undefined) {
+      const page = target.page
+      const handOver = (restore: Restoring) => {
         restore.unlisted.push(
           ...said.flatMap((event) => event.frame === undefined ? [] : [{ ...event, ended: target }])
         )
         keepOutlived(state, target, said)
       }
+      const restore = page?.restoring ?? page?.incoming
+      if (restore !== undefined) handOver(restore)
+      else if (page !== undefined && traversing(state, page)) (page.endedEarly ??= []).push(handOver)
       // So that they fold rather than being kept again
       target.cached = false
       if (reason.why === "detached" && target.kept !== undefined) Moving.handedBackCached(state, target.kept)
@@ -1788,6 +1795,7 @@ export const restoreFrames = (
   const page = frame.page
   const restoring: Restoring = { unlisted: [...unlisted] }
   page.restoring = restoring
+  handOverEnded(page, restoring)
   const over = () => {
     if (page.restoring === restoring) {
       page.restoring = undefined

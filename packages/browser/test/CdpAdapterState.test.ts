@@ -27336,9 +27336,10 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         const since = h.facts.length
         const moved = `${url}moved`
         yield* endedAfterLogging(h, moved)
-        yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
         yield* h.emit("Runtime.executionContextsCleared", {})
         yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        // The restored page's session is the one to hear of the frame
+        yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
         h.trees.current = tree()
         yield* restored(h)
         const start = h.facts.slice(since).find((fact) => fact._tag === "NavigationStarted" && fact.url === moved)
