@@ -2336,6 +2336,14 @@ export const contents = (
               string: { name: "Error", message: "text", stack: false },
               thenable: { name: "RangeError", message: "thenable", stack: false }
             })
+            if (name === "Firefox") {
+              // The isolated world reports the rejection directly. The page's world has no promise stack.
+              const reject = (value: number) => Promise.reject(value)
+              for (const value of [0, -0]) {
+                const expected = yield* thrown(page.evaluate(reject, value))
+                assert.deepStrictEqual(yield* thrown(page.evaluateInMainWorld(reject, value)), expected)
+              }
+            }
           }))
         }), timeout)
 
