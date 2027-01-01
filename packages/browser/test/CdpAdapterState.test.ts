@@ -27258,6 +27258,41 @@ describe("CDP frames of a page the back/forward cache restores", () => {
   })
   const movedTree = () => tree(node("child", `${url}moved`))
 
+  it.live("reports the log of a nested iframe removed before the page clears contexts", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* route(h)
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* h.attachIframe("inner", "child", "child")
+        yield* h.settle
+        yield* leave(h)
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "traversal",
+          url,
+          navigationType: "historyDifferentDocument"
+        })
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "again-child",
+          waitingForDebugger: false,
+          targetInfo: { targetId: "child", type: "iframe", title: "", url: child, attached: true, parentFrameId: "T1" }
+        })
+        // A kept iframe's pageshow can run before the page's session clears its contexts.
+        yield* h.emit("Runtime.executionContextCreated", context(5, "inner"), "kept-inner")
+        yield* h.emit("Runtime.consoleAPICalled", consoleCall("inner", 5, 1), "kept-inner")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-inner", targetId: "inner" }, "kept-child")
+        yield* h.emit("Page.frameDetached", { frameId: "inner", reason: "remove" }, "kept-child")
+        yield* h.emit("Runtime.executionContextCreated", context(7, "child"), "kept-child")
+        yield* h.emit("Runtime.consoleAPICalled", consoleCall("removed", 7, 2), "kept-child")
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.messages(), ["inner", "removed"])
+      })
+    ))
+
   it.live("reports what a kept iframe logged, threw, and had logged for it before it moved, ahead of what follows", () =>
     run((h) =>
       Effect.gen(function*() {
