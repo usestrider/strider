@@ -1194,7 +1194,7 @@ const addFrames = (
     }
   }
   visit(navigable)
-  // Their realms were announced before the model held them: each is asked for its own
+  // Each is asked for its realms too, for any whose announcement was not held for it
   if (frames.length > 0) state.buffer.later(Preloads.realmsOf(state, frames))
 }
 
