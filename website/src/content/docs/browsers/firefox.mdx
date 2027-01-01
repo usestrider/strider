@@ -284,9 +284,10 @@ console's [history](/docs/events/console). A counter or timer that doesn't exist
 rather than `warning`. The capability `console.method` is `partial` here.
 
 **`pagehide` can miss console messages and exceptions.** As the page closes, nothing logged or thrown in `pagehide` is
-reported. A cross-site iframe's messages are also missed when the page reloads or the iframe is removed. Exceptions
-are missed when the page navigates or reloads, and when an iframe navigates or is removed, except a same-site iframe's
-as the page reloads, and the page's own if `page.back` restores it. See
+reported. A cross-site iframe's messages are also missed when the page reloads or the iframe is removed. When an iframe
+navigates or is removed, none of its exceptions are reported. When the page reloads, only exceptions from same-site
+iframes are reported. When the page navigates, no exceptions are reported unless
+[`page.back`](/docs/api/browser/Page#Page.back) restores it. Then only the page's own exceptions are reported. See
 [what `pagehide` logs](/docs/events/console#what-pagehide-logs).
 
 **Typing is key by key.** [Keyboard layouts](/docs/pages/actions#keys) send no AltGr or dead keys, and the page
