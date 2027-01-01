@@ -6116,14 +6116,107 @@ register(function (self, n) {
             assert(outsideDocument._tag === "PageError")
             assert.deepInclude(
               outsideDocument.reason,
-              name === "Chromium"
-                ? { _tag: "InvalidInput", input: "area" }
-                : { _tag: "BackendFailure", kind: "Rejected", method: "browsingContext.captureScreenshot" }
+              { _tag: "InvalidInput", input: "area" }
             )
           }))
         }), timeout)
 
-      if (name === "Chromium") {
+      it.effect("gives a clip past the document's edges at the size asked for, with no page past them", () =>
+        Effect.gen(function*() {
+          if (!(yield* fullySupports("emulation.viewport"))) {
+            return
+          }
+          const { origin } = yield* site
+          const scales: Array<"device" | "css"> = (yield* supports("screenshot.cssScale"))
+            ? ["device", "css"]
+            : ["device"]
+          const green = [30, 170, 90, 255]
+          const blue = [20, 70, 180, 255]
+          // Chromium paints the page's background past the document, and the others leave it transparent
+          const none = name === "Chromium" ? [255, 255, 255, 255] : [0, 0, 0, 0]
+          for (const scale of scales) {
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* Browser.newContext({
+                emulation: {
+                  viewport: { width: 500, height: 500, deviceScaleFactor: scale === "css" ? 2 : 1, mobile: false }
+                }
+              })
+              const page = yield* context.newPage
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!DOCTYPE html><style>html { scrollbar-width: none } body { margin: 0; height: 600px; background: white }
+                    #fill { position: absolute; inset: 0 0 auto 0; height: 600px; background: rgb(30,170,90) }
+                    #hanging { position: absolute; left: -30px; top: 100px; width: 60px; height: 20px;
+                      background: rgb(20,70,180) }</style><div id="fill"></div><div id="hanging"></div>`
+                ),
+                { waitUntil: "load" }
+              )
+              const check = (
+                image: Uint8Array,
+                width: number,
+                height: number,
+                points: ReadonlyArray<readonly [number, number, ReadonlyArray<number>]>
+              ) => {
+                assert.deepStrictEqual(pngSize(image), { width, height }, scale)
+                for (const [x, y, color] of points) {
+                  assert.deepStrictEqual(
+                    pngRegion(image, { x, y, width: 1, height: 1 }),
+                    [color],
+                    `${scale} ${width}x${height} at ${x},${y}`
+                  )
+                }
+              }
+              const clip = (x: number, y: number, width: number, height: number) =>
+                page.screenshot({ area: { clip: cssRect({ x, y, width, height }) }, scale })
+              check(yield* clip(450, 550, 100, 100), 100, 100, [
+                [49, 49, green],
+                [50, 10, none],
+                [10, 50, none],
+                [99, 99, none]
+              ])
+              check(yield* clip(-50, 10, 100, 10), 100, 10, [[49, 5, none], [50, 5, green]])
+              check(yield* clip(1000, 1000, 20, 10), 20, 10, [[0, 0, none], [19, 9, none]])
+              check(
+                yield* page.screenshot({ area: { element: page.locator("#hanging") }, scale }),
+                60,
+                20,
+                [[29, 10, none], [30, 10, blue], [59, 10, blue]]
+              )
+            }))
+          }
+        }), timeout)
+
+      it.effect("keeps an element whose bottom is the document's last row at its size", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const sizes: Array<{ width: number; height: number }> = []
+            // The document is 599.6 and 600.4 pixels tall, both a scroll height of 600
+            for (const height of [30, 30.8]) {
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!DOCTYPE html><style>body { margin: 0 }</style><div style="height:569.6px"></div>` +
+                    `<div id="last" style="width:40px;height:${height}px;background:blue"></div>`
+                ),
+                { waitUntil: "load" }
+              )
+              sizes.push(pngSize(yield* page.screenshot({ area: { element: page.locator("#last") } })))
+            }
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
+            assert.deepStrictEqual(sizes, [
+              { width: 40 * ratio, height: 31 * ratio },
+              { width: 40 * ratio, height: 32 * ratio }
+            ])
+          }))
+        }), timeout)
+
+      // Stock WebKit doesn't take these sizes' rules: it captures device pixels alone
+      if (name === "Chromium" || name === "Firefox") {
         it.effect("captures a subpixel clip at the viewport edge at device scale", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -6182,7 +6275,7 @@ register(function (self, n) {
           }), timeout)
       }
 
-      if (name === "Chromium") {
+      if (name === "Chromium" || name === "Firefox") {
         it.effect("keeps a whole-pixel clip's size where it extends past the viewport", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -6856,7 +6949,9 @@ register(function (self, n) {
             )
             yield* Fiber.interrupt(second)
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() => getComputedStyle(document.querySelector("input")!).caretColor),
+              yield* page.evaluateInMainWorld(() =>
+                getComputedStyle(document.querySelector("input")!).caretColor
+              ),
               "rgb(255, 0, 0)"
             )
             assert.strictEqual(during, "rgba(0, 0, 0, 0)")
