@@ -27488,6 +27488,154 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         ? [[fact.exception.message, undefined, Option.isSome(fact.realm)] as const]
         : []
     )
+  /** What was logged and thrown, in order, each with the URLs its frame committed and whether it names a realm. */
+  const saidByFrame = (h: Harness) => {
+    const at = (frame: Option.Option<Target.NavigableId>) =>
+      h.facts.flatMap((fact) =>
+        fact._tag === "DocumentCommitted" && fact.navigable === Option.getOrUndefined(frame) ? [fact.url] : []
+      )
+    return h.facts.flatMap((fact): Array<readonly [string, ReadonlyArray<string>, boolean]> =>
+      fact._tag === "ConsoleMessage"
+        ? [[fact.message.text, at(fact.message.frame), Option.isSome(fact.realm)] as const]
+        : fact._tag === "UncaughtException"
+        ? [[fact.exception.message, [], Option.isSome(fact.realm)] as const]
+        : []
+    )
+  }
+  /** The iframe's new process, attached paused as a move to another site's is. */
+  const movedTo = (h: Harness) =>
+    h.emit("Target.attachedToTarget", {
+      sessionId: "child",
+      waitingForDebugger: true,
+      targetInfo: {
+        targetId: "child",
+        type: "iframe",
+        title: "",
+        url: child,
+        attached: true,
+        parentFrameId: "T1"
+      }
+    })
+  for (const method of ["Runtime.consoleAPICalled", "Runtime.exceptionThrown"] as const) {
+    const call = method === "Runtime.consoleAPICalled"
+    const say = (h: Harness, text: string, contextId: number, timestamp: number) =>
+      h.emit(
+        method,
+        call ? consoleCall(text, contextId, timestamp) : {
+          timestamp,
+          exceptionDetails: {
+            exceptionId: timestamp,
+            text,
+            lineNumber: 0,
+            columnNumber: 0,
+            executionContextId: contextId
+          }
+        }
+      )
+    /** An exception names no frame. */
+    const of = (...urls: ReadonlyArray<string>) => call ? urls : []
+    const create = (h: Harness, contextId: number, frameId: string) =>
+      h.emit("Runtime.executionContextCreated", context(contextId, frameId))
+
+    it.live(`reports the ${method} of a nested iframe whose next document the frame tree names`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.trees.held = true
+          h.trees.current = tree(node("same", undefined, { frame: frameInfo("nested", "L2", next) }))
+          yield* h.leaveAndReturn
+          yield* create(h, 1, "nested")
+          yield* create(h, 2, "same")
+          yield* say(h, "nested", 1, 1)
+          yield* say(h, "parent", 2, 2)
+          yield* h.restore
+          yield* h.emit("Runtime.executionContextDestroyed", {
+            executionContextId: 1,
+            executionContextUniqueId: "unique-1"
+          })
+          yield* h.emit("Page.frameNavigated", { frame: { ...frameInfo("nested", "L2", next), parentId: "same" } })
+          yield* create(h, 3, "nested")
+          yield* say(h, "next", 3, 3)
+          yield* h.settle
+          yield* h.answerTree
+          assert.deepStrictEqual(saidByFrame(h), [
+            ["nested", of(next), false],
+            ["parent", of(`${url}same`), true],
+            ["next", of(next), true]
+          ])
+        })
+      ))
+
+    it.live(`reports the ${method} of an iframe whose new session attaches before the frame tree is read`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.trees.held = true
+          // The tree still names the document the new session's replaces
+          h.trees.current = tree({ frame: frameInfo("child", "cached") })
+          yield* h.leaveAndReturn
+          // The new session hasn't said what document it shows when the page's tree is read
+          h.attaching.held = ["child Page.getFrameTree"]
+          yield* create(h, 1, "child")
+          yield* say(h, "moved", 1, 1)
+          yield* h.restore
+          yield* h.settle
+          yield* movedTo(h)
+          yield* h.settle
+          yield* h.answerTree
+          yield* h.browser.receive({
+            id: yield* h.pendingRead,
+            sessionId: "child",
+            result: { frameTree: node("child", child) }
+          })
+          yield* h.settle
+          assert.deepStrictEqual(saidByFrame(h), [["moved", of(child), false]])
+          // Sent again once the session's contexts are cleared, and as one of a context destroyed since
+          yield* h.emit("Runtime.executionContextsCleared", {})
+          yield* say(h, "moved", call ? 0 : 1, 1)
+          yield* h.settle
+          assert.deepStrictEqual(saidByFrame(h), [["moved", of(child), false]])
+        })
+      ))
+
+    it.live(`reports no ${method} of an iframe removed before the frame tree is read`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.trees.held = true
+          yield* h.leaveAndReturn
+          yield* create(h, 1, "child")
+          yield* say(h, "removed", 1, 1)
+          yield* h.emit("Page.frameDetached", { frameId: "child", reason: "remove" })
+          yield* h.restore
+          yield* h.settle
+          yield* h.answerTree
+          assert.deepStrictEqual(saidByFrame(h), [])
+        })
+      ))
+  }
+
+  it.live("reports no console call of another connection's world in an iframe that moves as it is restored", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.held = true
+        // The tree still names the document the new session's replaces
+        h.trees.current = tree({ frame: frameInfo("child", "cached") })
+        yield* h.leaveAndReturn
+        const other = context(1, "child").context
+        yield* h.emit("Runtime.executionContextCreated", {
+          context: {
+            ...other,
+            name: "__strider_utility___elsewhere",
+            auxData: { ...other.auxData, isDefault: false, type: "isolated" }
+          }
+        })
+        yield* h.emit("Runtime.consoleAPICalled", consoleCall("other", 1, 1))
+        yield* movedTo(h)
+        yield* h.restore
+        yield* h.settle
+        yield* h.answerTree
+        assert.deepStrictEqual(saidByFrame(h), [])
+      })
+    ))
+
   /** The iframe ends while the tree is unanswered, and comes back in its parent's renderer. */
   const moveAway = Effect.fnUntraced(function*(h: Harness) {
     yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
