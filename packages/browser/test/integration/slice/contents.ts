@@ -2269,6 +2269,81 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("fails with what was thrown when a promise rejects, with or without a stack for it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const url = fixtureUrl(origin, `<script>window.early = Promise.reject(new Error("early"))</script>`)
+            const isolated = yield* supports("isolatedWorlds")
+            const thrown = Effect.fnUntraced(function*(
+              read: Effect.Effect<unknown, Page.PageError | Target.TargetGone | Deadline.Timeout, Scope.Scope>
+            ) {
+              const error = yield* Effect.scoped(Effect.flip(read))
+              // Any other failure reads as itself, so that it shows where it differs
+              return error._tag === "PageError" && error.reason._tag === "EvaluationThrown"
+                ? error.reason.exception
+                : { name: error._tag, message: error.message, stack: Option.none<string>() }
+            })
+            const named = (thrown: { readonly name: string; readonly message: string }) => ({
+              name: thrown.name,
+              message: thrown.message
+            })
+
+            // Firefox has no stack for these two: one the page made, and a browser API's, before anything was evaluated
+            yield* page.goto(url, { waitUntil: "load" })
+            const decode = isolated
+              ? yield* thrown(page.evaluate(() =>
+                document.createElement("img").decode()
+              ))
+              : undefined
+            const early = yield* thrown(page.evaluateInMainWorld(() =>
+              (window as any).early
+            ))
+            // Both are read before either is checked, so a failure shows each that differs
+            assert.deepStrictEqual({
+              // Each browser words its message its own way. A stack on Firefox means it reports these itself
+              decode: decode === undefined
+                ? undefined
+                : { name: decode.name, stack: name === "Firefox" && Option.isSome(decode.stack) },
+              early: { ...named(early), stack: name === "Firefox" && Option.isSome(early.stack) }
+            }, {
+              decode: isolated ? { name: "EncodingError", stack: false } : undefined,
+              early: { name: "Error", message: "early", stack: false }
+            })
+
+            // Whether Firefox has a stack for these depends on when it ends the replaced document's realm
+            yield* page.addInitScript({ source: "window.initialized = true" })
+            yield* page.goto(url, { waitUntil: "load" })
+            const typeError = async () => {
+              throw new TypeError("async")
+            }
+            const results = {
+              value: named(yield* thrown(page.evaluateInMainWorld(typeError))),
+              handle: named(yield* thrown(page.evaluateHandleInMainWorld(typeError))),
+              string: named(
+                yield* thrown(page.evaluateInMainWorld(() =>
+                  Promise.reject("text")
+                ))
+              ),
+              thenable: named(
+                yield* thrown(page.evaluateInMainWorld(() => ({
+                  // oxlint-disable-next-line unicorn/no-thenable -- a thenable is the case
+                  then: (_: unknown, reject: (error: Error) => void) =>
+                    reject(new RangeError("thenable"))
+                })))
+              )
+            }
+            const asyncError = { name: "TypeError", message: "async" }
+            assert.deepStrictEqual(results, {
+              value: asyncError,
+              handle: asyncError,
+              string: { name: "Error", message: "text" },
+              thenable: { name: "RangeError", message: "thenable" }
+            })
+          }))
+        }), timeout)
+
       it.effect("fails with what was thrown, and with the path to what can't cross", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -3407,16 +3482,12 @@ register(function (self, n) {
             assert.strictEqual(String(text), `JSHandle(${text.realm} "hi")`)
             const array = yield* page.evaluateHandleInMainWorld(() => [1, 2, 3])
             assert.strictEqual(String(array), `JSHandle(${array.realm} array)`)
-            const node = yield* page.evaluateHandleInMainWorld(() =>
-              document.querySelector("p")
-            )
+            const node = yield* page.evaluateHandleInMainWorld(() => document.querySelector("p"))
             assert.strictEqual(String(node), `JSHandle(${node.realm} node <p>)`)
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
             if (
               yield* isolatedRefused(
-                page.locator("#x").evaluateHandle((element) =>
-                  element
-                )
+                page.locator("#x").evaluateHandle((element) => element)
               )
             ) {
               return
@@ -3578,7 +3649,9 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
+                : page.evaluateInMainWorld(() =>
+                  (window as { flag?: boolean }).flag === true
+                )
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3651,8 +3724,7 @@ register(function (self, n) {
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
             yield* Expect.that(
               ready,
-              Condition.make("ready", (value: boolean) =>
-                value)
+              Condition.make("ready", (value: boolean) => value)
             ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),
@@ -8074,7 +8146,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               yield* visit(page, shown)
-              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              yield* leaveFromPage(page, fixtureUrl(origin, "away"))
               yield* restore(page, "show")
               yield* page.forward({ waitUntil: "load" })
               yield* restore(page, "show")
@@ -8088,16 +8160,21 @@ document.getElementById("form").addEventListener("submit", (event) => {
         it.effect("reports nothing again restoring the older of two entries at one URL", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
+            // Asked to, the document takes the URL `as` names, which makes two entries at one URL next to each other.
+            // Only one page back is safe to expect restored: Firefox keeps at most eight pages in the whole browser,
+            // and may drop one further back than the page just left
             const shown = fixtureUrl(
               origin,
-              `<body><script>console.log("load"); setTimeout(() => { throw new Error("thrown") }, 0)</script>`
+              `<body><script>const as = new URLSearchParams(location.search).get("as"); if (as) history.replaceState(null, "", as)</script>` +
+                `<script>console.log("load"); setTimeout(() => { throw new Error("thrown") }, 0)</script>`
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               yield* visit(page, shown)
-              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
-              yield* visit(page, shown)
-              yield* page.back({ waitUntil: "load" })
+              const thrown = yield* UncaughtException.next(page)
+              yield* leaveFromPage(page, `${shown}&as=${encodeURIComponent(shown)}`)
+              yield* thrown
+              assert.strictEqual(yield* page.url, shown)
               yield* restore(page)
 
               assert.deepStrictEqual(yield* reported(page), {
@@ -8106,6 +8183,106 @@ document.getElementById("form").addEventListener("submit", (event) => {
               })
             }))
           }), timeout)
+
+        it.effect("reports once what a restored page's iframes log and throw, and lists their worker once", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const reply = `/script?js=${encodeURIComponent("self.onmessage = () => self.postMessage(0)")}`
+            // The same-site iframe leaves a worker running as the page is left
+            const child = (from: string, name: string) =>
+              fixtureUrl(
+                from,
+                `<body><script>console.log("${name} load")
+                  if ("${name}" === "same") window.worker = new Worker(${JSON.stringify(reply)})
+                  onpagehide = () => { throw new Error("${name} hidden") }
+                  onpageshow = (event) => {
+                    if (!event.persisted) return
+                    console.log("${name} shown")
+                    throw new Error("${name} thrown")
+                  }</script>`
+              )
+            const framed = fixtureUrl(
+              origin,
+              `<iframe src="${child(origin, "same")}"></iframe><iframe src="${child(crossSite, "cross")}"></iframe>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(framed, { waitUntil: "load" })
+              const names = ["same", "cross"]
+              const same = (yield* page.frames).children.find((each) =>
+                each.url === child(origin, "same")
+              )!
+              // Firefox may not keep a page left while a worker of it is still loading
+              yield* (yield* page.frameById(same.id)).evaluateInMainWorld(() => {
+                const worker = Reflect.get(window, "worker") as Worker
+                return new Promise<void>((resolve) => {
+                  worker.addEventListener("message", () => resolve(), { once: true })
+                  worker.postMessage(0)
+                })
+              })
+              for (const restores of [1, 2]) {
+                yield* leaveFromPage(page, fixtureUrl(origin, "away"))
+                yield* page.back({ waitUntil: "load" })
+                const shown = Array.from({ length: restores }, () => names).flat()
+                const found = yield* reported(page).pipe(
+                  Effect.repeat({
+                    until: (all) => all.console.length >= 2 + shown.length && all.exceptions.length >= 2 * shown.length,
+                    schedule: Schedule.spaced("10 millis")
+                  })
+                )
+                const workers = yield* page.workers.pipe(
+                  Effect.repeat({ until: (each) => each.length > 0, schedule: Schedule.spaced("10 millis") })
+                )
+                assert.deepStrictEqual(workers.map((worker) => worker.url), [`${origin}${reply}`])
+                assert.deepStrictEqual(
+                  [...found.console].sort(),
+                  [...names.map((name) => `${name} load`), ...shown.map((name) => `${name} shown`)].sort()
+                )
+                assert.deepStrictEqual(
+                  [...found.exceptions].sort(),
+                  shown.flatMap((name) => [`${name} hidden`, `${name} thrown`]).sort()
+                )
+              }
+            }))
+          }), timeout)
+
+        // On Chromium the reload is never seen to end, so the frame answers nothing
+        if (name === "Firefox") {
+          it.effect("reaches an iframe that reloads itself as its restored page is shown", () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const child = fixtureUrl(
+                origin,
+                `<body><script>onpageshow = (event) => {
+                  if (!event.persisted) return
+                  console.log("shown")
+                  location.reload()
+                }</script>`
+              )
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(fixtureUrl(origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
+                yield* leaveFromPage(page, fixtureUrl(origin, "away"))
+                yield* page.back({ waitUntil: "load" })
+                yield* reported(page).pipe(
+                  Effect.repeat({
+                    until: (all) =>
+                      all.console.includes("shown"),
+                    schedule: Schedule.spaced("10 millis")
+                  })
+                )
+                const tree = yield* page.frames.waitFor((tree) => tree.children.length === 1)
+                const frame = yield* page.frameById(tree.children[0]!.id)
+                yield* frame.evaluate(() =>
+                  (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming).type
+                )
+                  .pipe(
+                    Effect.repeat({ until: (type) => type === "reload", schedule: Schedule.spaced("10 millis") })
+                  )
+                assert.deepStrictEqual((yield* reported(page)).console, ["shown"])
+              }))
+            }), timeout)
+        }
 
         it.effect("lists a restored page's frames, nested ones too, as back() and forward() return", () =>
           Effect.gen(function*() {
@@ -8241,6 +8418,52 @@ document.getElementById("form").addEventListener("submit", (event) => {
               )
             }))
           }), timeout)
+
+        for (const parent of ["its page's", "its parent iframe's", "a same-site parent iframe's"] as const) {
+          const crossSiteParent = parent === "its parent iframe's"
+          it.effect(`routes an iframe that moves to ${parent} site while the page is restored`, () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              // Only a parent on another site has a session of its own while the page is cached.
+              const third = crossSite.replace(/\/\/[^:/]+/, "//third.localhost")
+              const next = fixtureUrl(
+                crossSiteParent ? crossSite : origin,
+                `<script>onpageshow = () => fetch("/probe-routed").then((r) => r.text()).then((t) => console.log("fetched " + t))</script>`
+              )
+              const mover = fixtureUrl(
+                crossSiteParent ? third : crossSite,
+                `<script>onpageshow = event => { if (event.persisted) location.replace(${
+                  JSON.stringify(next)
+                }) }</script>`
+              )
+              const attribute = (url: string) =>
+                url.replaceAll("&", "&amp;").replaceAll("\"", "&quot;")
+              const outer = parent === "its page's"
+                ? mover
+                : fixtureUrl(crossSiteParent ? crossSite : origin, `<iframe src="${attribute(mover)}"></iframe>`)
+              // Busy as it is shown again, so the iframe moves before the restore lists it
+              const framed = fixtureUrl(
+                origin,
+                `<iframe src="${attribute(outer)}"></iframe><script>onpageshow = event => {
+                  if (!event.persisted) return
+                  const end = performance.now() + 700
+                  while (performance.now() < end);
+                }</script>`
+              )
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.route("**/probe-routed", () =>
+                  Route.fulfill(HttpServerResponse.text("routed")))
+                yield* page.goto(framed, { waitUntil: "load" })
+                yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+                const fetched = yield* ConsoleMessage.next(page, { text: /^fetched/ }).pipe(
+                  Deadline.within("3 seconds")
+                )
+                yield* page.back({ waitUntil: "load" })
+                assert.strictEqual((yield* fetched).text, "fetched routed")
+              }))
+            }), timeout)
+        }
 
         it.effect("keeps only the new document of a restored iframe that moves to its parent's renderer", () =>
           Effect.gen(function*() {
@@ -8392,7 +8615,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
               const heard = (text: string) =>
                 ConsoleMessage.history(page).pipe(
                   Effect.map((history) =>
-                    history.entries.filter((message) => message.text === text).length
+                    history.entries.filter((message) =>
+                      message.text === text
+                    ).length
                   )
                 )
               const once = (text: string) =>
@@ -8813,9 +9038,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               before: before.children.map((frame) =>
                 frame.name
               ),
-              after: after.children.map((frame) =>
-                frame.name
-              )
+              after: after.children.map((frame) => frame.name)
             }, {
               page: Option.none(),
               before: [reported("uno"), Option.none(), reported("tres")],
@@ -9022,7 +9245,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
+                yield* frame.evaluate(() =>
+                  Reflect.get(window, "innerGlobal") ?? null
+                ),
                 null
               )
               assert.strictEqual(
