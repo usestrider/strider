@@ -5792,6 +5792,13 @@ describe("Chromium screenshot viewport containment", () => {
         { ...clip, scale: 1 }
       ],
       [
+        // Snapping can leave a right-to-left page a device pixel past its origin
+        "a right-to-left page scrolled a pixel past its origin",
+        scrolled({ layout: [400, 0], visual: [1, 0], size: [500, 500] }),
+        { clip },
+        { ...clip, x: 849, scale: 1 }
+      ],
+      [
         "a pinch-zoomed page with a visual offset",
         scrolled({ layout: [100, 40], visual: [-80, 70], offset: [20, 30], size: [400, 300] }),
         { clip },
