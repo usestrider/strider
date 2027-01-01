@@ -41,6 +41,7 @@ import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Result from "effect/Result"
+import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -8110,6 +8111,60 @@ document.getElementById("form").addEventListener("submit", (event) => {
                 ),
                 ["added", "after removal"]
               )
+            }))
+          }), timeout)
+
+        it.effect("lists the iframes a restored cross-site iframe added once the page is restored again", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const inner = fixtureUrl(
+              crossSite,
+              `<script>onpageshow = (e) => {
+                console.log("inner " + e.persisted)
+                if (e.persisted) fetch("https://inner.test/restored").then((r) => r.text()).then(console.log)
+              }</script>`
+            )
+            // Adds its iframe once: on its own load, or on the first restore of the outer one
+            const adds = (who: string, when: string, src: string) =>
+              `<script>onpageshow = (e) => {
+                console.log("${who} " + e.persisted)
+                if (${when} || document.querySelector("iframe")) return
+                const frame = document.createElement("iframe")
+                frame.src = ${JSON.stringify(src)}
+                document.body.append(frame)
+              }</script><p>${who}</p>`
+            const middle = fixtureUrl(origin, adds("middle", "false", inner))
+            const outer = fixtureUrl(crossSite, adds("outer", "!e.persisted", middle))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.route("https://inner.test/**", () =>
+                Route.fulfill(
+                  HttpServerResponse.text("answered", { headers: { "access-control-allow-origin": "*" } })
+                ))
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${outer}"></iframe>`), { waitUntil: "load" })
+              const added = page.frames.waitFor((tree) => tree.children[0]?.children[0]?.children.length === 1).pipe(
+                Deadline.within("1 second")
+              )
+              const heard = (text: string) =>
+                ConsoleMessage.history(page).pipe(
+                  Effect.map((history) => history.entries.filter((message) => message.text === text).length)
+                )
+              const once = (text: string) =>
+                heard(text).pipe(
+                  Effect.repeat({ until: (count) => count > 0, schedule: Schedule.spaced("10 millis") }),
+                  Effect.andThen(heard(text)),
+                  Deadline.within("1 second")
+                )
+              for (const turn of [1, 2]) {
+                yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+                assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+                yield* added
+                // Logged as the iframe is added, which the first restore does
+                if (turn === 1) assert.strictEqual(yield* once("inner false"), 1)
+              }
+              assert.strictEqual(yield* once("answered"), 1)
+              assert.strictEqual(yield* heard("middle true"), 1)
+              assert.strictEqual(yield* heard("inner true"), 1)
             }))
           }), timeout)
 

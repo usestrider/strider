@@ -27145,6 +27145,171 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  const innerUrl = "https://inner.test/"
+  /** Chromium attaches the cross-site frame `id`, held for the debugger, under the session of the frame `parent`. */
+  const attachAdded = (h: Harness, id: string, parent: string, session: string) =>
+    h.emit("Target.attachedToTarget", {
+      sessionId: id,
+      waitingForDebugger: true,
+      targetInfo: {
+        targetId: id,
+        type: "iframe",
+        title: "",
+        url: `https://${id}.test/`,
+        attached: true,
+        parentFrameId: parent
+      }
+    }, session).pipe(Effect.andThen(h.settle))
+  /** The frame `parent`, on its session, adds the frame `id`, which moves to a renderer of its own. */
+  const addIframe = (h: Harness, id: string, parent: string, session: string) =>
+    hear(h, session, ["Page.frameAttached", { frameId: id, parentFrameId: parent }]).pipe(
+      Effect.andThen(attachAdded(h, id, parent, session)),
+      Effect.andThen(hear(h, session, ["Page.frameDetached", { frameId: id, reason: "swap" }]))
+    )
+  const createdIn = (contextId: number, frameId: string) =>
+    ["Runtime.executionContextCreated", context(contextId, frameId)] as const
+  const consoledIn = (contextId: number, text: string, timestamp: number) =>
+    ["Runtime.consoleAPICalled", { ...consoled(text, timestamp)[1], executionContextId: contextId }] as const
+  /** The console messages reported, each with whether it names a realm that is listed as it's reported. */
+  const withRealms = (h: Harness) =>
+    h.facts.flatMap((fact, index) => {
+      if (fact._tag !== "ConsoleMessage") return []
+      const realm = Option.getOrUndefined(fact.realm)
+      const before = h.facts.slice(0, index)
+      const added = before.some((each) => each._tag === "RealmAdded" && each.realm === realm)
+      const removed = before.some((each) => each._tag === "RealmRemoved" && each.realm === realm)
+      return [[fact.message.text, added && !removed]]
+    })
+  /** The iframe is restored on the session kept for it, which has reported its context. */
+  const restoredOnKept = Effect.fnUntraced(function*(h: Harness) {
+    yield* reportedThenLeft(h, true)
+    yield* hear(h, "kept-child", created)
+    yield* goBack(h)
+  })
+
+  it.live("lists the iframes a restored iframe added, at any depth, on later restores", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* restoredOnKept(h)
+        yield* addIframe(h, "inner", "child", "kept-child")
+        yield* hear(h, "inner", createdIn(9, "inner"), consoledIn(9, "inner 0", 8))
+        yield* addIframe(h, "innermost", "inner", "inner")
+        yield* hear(h, "innermost", createdIn(11, "innermost"), consoledIn(11, "innermost 0", 9))
+        const all = [child, innerUrl, "https://innermost.test/"]
+        assert.deepStrictEqual(h.frames(), all)
+        for (const [turn, auto] of [[1, "third-child"], [2, "fourth-child"]] as const) {
+          yield* leave(h, turn === 1 ? "again-child" : "third-child")
+          assert.deepStrictEqual(h.frames(), [])
+          yield* hear(h, "inner", consoledIn(9, `inner ${turn}`, 10 * turn))
+          yield* hear(h, "innermost", consoledIn(11, `innermost ${turn}`, 10 * turn + 1))
+          const realms = h.realms()
+          yield* goBack(h, auto)
+          assert.deepStrictEqual(h.frames(), all)
+          // The page's realm and one for each of the three iframes
+          assert.strictEqual(h.realms(), realms + 4)
+        }
+        assert.deepStrictEqual(
+          withRealms(h),
+          ["inner 0", "innermost 0", "inner 1", "innermost 1", "inner 2", "innermost 2"].map((text) => [text, true])
+        )
+      })
+    ))
+
+  it.live("lists a same-site frame a restored iframe moved to another site on the next restore", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const same = "https://child.test/same"
+        h.attaching.held = ["kept-child Page.getFrameTree"]
+        yield* reportedThenLeft(h, true)
+        yield* answerTree(h, node("child", child, node("inner", same)))
+        yield* hear(h, "kept-child", created)
+        yield* goBack(h)
+        assert.deepStrictEqual(h.frames(), [child, same])
+        yield* attachAdded(h, "inner", "child", "kept-child")
+        yield* hear(h, "kept-child", ["Page.frameDetached", { frameId: "inner", reason: "swap" }])
+        yield* hear(
+          h,
+          "inner",
+          ["Page.frameNavigated", {
+            frame: { ...frameInfo("inner", "loader-inner", innerUrl), parentId: "child" },
+            type: "Navigation"
+          }],
+          createdIn(9, "inner")
+        )
+        yield* leave(h, "again-child")
+        yield* answerTree(h, node("child", child))
+        yield* hear(h, "inner", consoledIn(9, "inner 1", 10))
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual(h.frames(), [child, innerUrl])
+        assert.deepStrictEqual(withRealms(h), [["inner 1", true]])
+      })
+    ))
+
+  it.live("lists an iframe added before the page's restore commits on later restores", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* reportedThenLeft(h, true)
+        yield* hear(h, "kept-child", created)
+        yield* h.leaveAndReturn
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "again-child",
+          waitingForDebugger: false,
+          targetInfo: { targetId: "child", type: "iframe", title: "", url: child, attached: true, parentFrameId: "T1" }
+        })
+        yield* addIframe(h, "inner", "child", "kept-child")
+        yield* hear(h, "inner", createdIn(9, "inner"))
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [child, innerUrl])
+        yield* leave(h, "again-child")
+        yield* hear(h, "inner", consoledIn(9, "inner 1", 10))
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual(h.frames(), [child, innerUrl])
+        assert.deepStrictEqual(withRealms(h), [["inner 1", true]])
+      })
+    ))
+
+  it.live("lists an added iframe whose setup was unanswered as the page was left", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* restoredOnKept(h)
+        h.attaching.held = ["inner Page.getFrameTree"]
+        yield* addIframe(h, "inner", "child", "kept-child")
+        yield* hear(h, "inner", createdIn(9, "inner"))
+        const setup = yield* h.pendingRead
+        yield* leave(h, "again-child")
+        yield* hear(h, "inner", consoledIn(9, "inner 1", 10))
+        yield* goBack(h, "third-child")
+        yield* h.browser.receive({ id: setup, sessionId: "inner", result: { frameTree: node("inner", innerUrl) } })
+        yield* h.settle
+        // The read made as the iframe was cached again
+        yield* h.browser.receive({
+          id: yield* h.pendingRead,
+          sessionId: "inner",
+          result: { frameTree: node("inner", innerUrl) }
+        })
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [child, innerUrl])
+        assert.deepStrictEqual(withRealms(h), [["inner 1", true]])
+      })
+    ))
+
+  it.live("doesn't list an added iframe whose session detached while it was cached", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* restoredOnKept(h)
+        yield* addIframe(h, "inner", "child", "kept-child")
+        yield* leave(h, "again-child")
+        yield* detach(h, "inner", "kept-child")
+        const asked = attaches(h).length
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual(h.frames(), [child])
+        assert.strictEqual(attaches(h).length, asked)
+        yield* h.listing
+      })
+    ))
+
   it.live("reports once a frame added and one navigated after the iframe is left again", () =>
     run((h) =>
       Effect.gen(function*() {
