@@ -637,7 +637,7 @@ export const attaching = (
                   yield* page.activate
                   // Chromium blocks a popup from a page that has had no input
                   yield* page.keyboard.press("a")
-                  const open = [
+                  const open: ReadonlyArray<Effect.Effect<unknown, unknown>> = [
                     page.evaluateInMainWorld((url) => {
                       window.open(url)
                     }, url),
@@ -649,7 +649,9 @@ export const attaching = (
                     const popup = yield* (yield* opened.pipe(Deadline.within("5 seconds"))).control
                     yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"), Deadline.within("5 seconds"))
                     assert.strictEqual(
-                      yield* page.evaluateInMainWorld(() => 1 + 1).pipe(Deadline.within("1 second")),
+                      yield* page.evaluateInMainWorld(() =>
+                        1 + 1
+                      ).pipe(Deadline.within("1 second")),
                       2
                     )
                     yield* popup.close()
