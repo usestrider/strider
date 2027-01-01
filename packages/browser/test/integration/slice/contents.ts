@@ -72,9 +72,9 @@ import { garbage } from "./garbage.ts"
 import { leaveFromPage } from "./leaveFromPage.ts"
 import { overlays } from "./overlays.ts"
 import { pageConstructors } from "./pageConstructors.ts"
+import { pageTraversal } from "./pageTraversal.ts"
 import { scriptTags } from "./scriptTags.ts"
 import * as SharedContext from "./sharedContext.ts"
-import { pageTraversal } from "./pageTraversal.ts"
 import { subframeHistory } from "./subframeHistory.ts"
 
 const timeout = 60_000
