@@ -27070,6 +27070,68 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("lists a kept iframe below a same-site frame of another where the page commits before the detach", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const middle = "https://child.test/middle"
+        const sameSite = node("middle", middle)
+        const inside = node("child", child, sameSite)
+        h.attaching.held = ["kept-child Page.getFrameTree"]
+        yield* route(h)
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* hear(
+          h,
+          "child",
+          ["Page.frameAttached", { frameId: "middle", parentFrameId: "child" }],
+          ["Page.frameNavigated", { frame: { ...sameSite.frame, parentId: "child" }, type: "Navigation" }]
+        )
+        yield* h.attachIframe("inner", "middle", "child")
+        yield* h.settle
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "L2",
+          url,
+          navigationType: "differentDocument"
+        })
+        yield* detach(h, "inner", "child")
+        yield* detach(h, "child")
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", url), type: "Navigation" })
+        yield* answerTree(h, inside)
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "again-inner",
+          waitingForDebugger: false,
+          targetInfo: {
+            targetId: "inner",
+            type: "iframe",
+            title: "",
+            url: "https://inner.test/",
+            attached: true,
+            parentFrameId: "middle"
+          }
+        }, "kept-child")
+        yield* hear(h, "kept-inner", ["Runtime.executionContextCreated", context(7, "inner")])
+        yield* goBack(h)
+        const all = [child, middle, "https://inner.test/"]
+        assert.deepStrictEqual(h.frames(), all)
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "L2",
+          url,
+          navigationType: "differentDocument"
+        })
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", url), type: "Navigation" })
+        yield* h.settle
+        // The frames are gone from the model by the time the idle session detaches
+        assert.deepStrictEqual(h.frames(), [])
+        yield* detach(h, "again-child")
+        yield* answerTree(h, inside)
+        yield* hear(h, "kept-inner", consoled("after 2", 8))
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual({ frames: h.frames(), messages: h.messages() }, { frames: all, messages: ["after 2"] })
+      })
+    ))
+
   it.live("lists a restored iframe with its document where the tree read after a second leave isn't answered", () =>
     run((h) =>
       Effect.gen(function*() {
