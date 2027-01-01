@@ -61,7 +61,7 @@ it.effect("leaves a socket's frames unobserved when only its HTTP URL matches th
     })
   ))
 
-it.effect("matches script connections to HTTP-filtered handshakes from their own pages", () =>
+it.effect("matches script connections to handshakes from their own pages filtered by ws: URL", () =>
   harness(() =>
     Effect.gen(function*() {
       const context = yield* Browser.newContext()
