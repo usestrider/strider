@@ -501,8 +501,8 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
 
 /**
  * Gives a restored page's documents the channel of each host bridge that reconnects: Firefox 158 keeps a restored
- * document's globals, but a channel it held from before sends nothing. It announces a restored iframe's realm before
- * the frame is added, so each document's is asked for.
+ * document's globals, but a channel it held from before sends nothing. A restored iframe's realm joins its document as
+ * the frame is added, or once Firefox is asked for it, so each document's is asked for.
  */
 const restored = (state: State.State, document: L1Target.DocumentId) =>
   Effect.suspend(() => {

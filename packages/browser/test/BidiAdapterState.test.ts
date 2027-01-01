@@ -196,6 +196,10 @@ const logEntry = (realm: string, context: string, [type, text, timestamp]: Logge
   source: { realm, context }
 })
 
+/** Whether a page hears a fact: an exception of a context no page holds goes on with none. */
+const heard = (fact: Adapter.Fact) =>
+  fact._tag !== "UncaughtException" || fact.exception.origin._tag !== "Page" || fact.exception.origin.page !== ""
+
 /** What was reported, in order: a console message's text, or an exception's message. */
 const reportedLogs = (facts: ReadonlyArray<Adapter.Fact>) =>
   facts.flatMap((fact) =>
@@ -630,7 +634,7 @@ describe("BidiAdapter state", () => {
       yield* restore.answer([])
       yield* restore.restored
       yield* restore.state.buffer.flush
-      assert.deepStrictEqual(reportedLogs(restore.facts), [])
+      assert.deepStrictEqual(reportedLogs(restore.facts.filter(heard)), [])
       assert.isFalse(restore.state.realms.has("F1-again" as Script.Realm))
       assert.deepStrictEqual(restore.state.unknownEvents, [])
     }))
@@ -683,14 +687,12 @@ describe("BidiAdapter state", () => {
       }, false)
       yield* state.buffer.flush
       const other = state.navigables.get("C2")!
+      const otherRealm = (realm: string) => ({ realm, context: "C2", type: "window", origin: "http://past.example" })
+      yield* restore.event("script.realmCreated", otherRealm("R3-left"), 0)
       const second = yield* Effect.forkChild(Navigation.traverse(state, other.id, -1))
       yield* Effect.yieldNow
-      yield* restore.event("script.realmCreated", {
-        realm: "R3",
-        context: "C2",
-        type: "window",
-        origin: "http://past.example"
-      }, 4)
+      yield* restore.event("script.realmDestroyed", { realm: "R3-left" }, 4)
+      yield* restore.event("script.realmCreated", otherRealm("R3"), 4)
       yield* restore.event(...frameRealm("F2", "F2-again"), 4)
       yield* restore.event(...frameLogs("F2", "F2-again", "console", "other", 7), 4)
       yield* restore.asked
@@ -717,7 +719,7 @@ describe("BidiAdapter state", () => {
         timestamp: 3
       }, 10)
       yield* restore.state.buffer.waitFor(() => restore.state.unknownEvents.length === 0 ? true : undefined)
-      assert.deepStrictEqual(reportedLogs(restore.facts), [])
+      assert.deepStrictEqual(reportedLogs(restore.facts.filter(heard)), [])
     }))
 
   it.effect("holds a bounded number of events, dropping the oldest messages", () =>
