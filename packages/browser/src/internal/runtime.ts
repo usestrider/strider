@@ -1406,7 +1406,7 @@ export type FrameBox = {
   readonly height: number
 }
 
-type FrameSamples = ReadonlyArray<Engine.MeasureSamples | undefined>
+type FrameSamples = ReadonlyArray<Engine.StabilitySamples | undefined>
 
 /** What earlier rounds saw of the iframes on the way. */
 export interface FrameEvidence {
@@ -2067,7 +2067,7 @@ const sampleFrames = Effect.fnUntraced(function*(
     )
   }, { concurrency: "unbounded" })
   const seen: Array<FrameBox> = []
-  const samples: Array<Engine.MeasureSamples | undefined> = []
+  const samples: Array<Engine.StabilitySamples | undefined> = []
   let moving: Extract<Engine.Response, { _tag: "NotReady" }> | undefined
   for (const [index, { answer, gone }] of answers.entries()) {
     if (answer?._tag === "Ready" && answer.box !== undefined) {
@@ -2603,6 +2603,12 @@ export const sendCooperative = <E, R>(
   options?: { readonly final?: boolean; readonly held?: FrameEvidence | undefined }
 ): Effect.Effect<Answer | { readonly _tag: "Restart" } | Navigating, SendFailure | E, R> => {
   const waitForNavigation = options?.final !== true
+  const handlerRunsNow = Effect.map(
+    Operation.current,
+    (record) => Option.getOrElse(Option.map(record, (each) => each.handlerRuns), () => 0)
+  )
+  // As the first round found it, before this call's checks could run a handler
+  let handlerRuns: number | undefined
   return routingOrNavigating<Answer | { readonly _tag: "Restart" }, E, R>(
     runtime,
     page,
@@ -2616,6 +2622,7 @@ export const sendCooperative = <E, R>(
         SendFailure | E,
         R
       > {
+        handlerRuns ??= yield* handlerRunsNow
         if (routed._tag === "Answer") return { response: routed.response, routed: routed.routed }
         const destination = routed.routed
         const stale = replaced(destination.document, last)
@@ -2795,16 +2802,22 @@ export const sendCooperative = <E, R>(
           R
         > {
           const budget = yield* BrowserClock.left(at)
+          // A round routed again after a handler ran starts its stability count over
+          let sent = request
+          if (sent.op === "act" && (yield* handlerRunsNow) !== handlerRuns) {
+            const { samples: _samples, ...fresh } = sent
+            sent = fresh
+          }
           const current = {
             ...retarget(
-              request.op === "act" && prepared._tag === "Prepared" &&
+              sent.op === "act" && prepared._tag === "Prepared" &&
                 (prepared.clip !== undefined || prepared.frameOrigin !== undefined)
                 ? {
-                  ...request,
+                  ...sent,
                   ...(prepared.clip === undefined ? {} : { clip: prepared.clip }),
                   ...(prepared.frameOrigin === undefined ? {} : { frameOrigin: prepared.frameOrigin })
                 }
-                : request,
+                : sent,
               last,
               routed._tag === "Missing"
             ),

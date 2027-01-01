@@ -3490,7 +3490,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       // its answer says whether it did
       const inRound = Engine.appliesInRound(action)
       // Where the cycle of scroll alignments for a covered target stands, carried from round to round
-      let alignment = 0
+      let alignment: number | undefined
+      // What the attempt's last round sampled of a target that hasn't held still yet, for its next one to go on from.
+      // The check under the input permit neither takes it nor leaves it: it goes by its own token or fresh samples
+      let samples: Engine.StabilitySamples | undefined
       // The attempt the rounds belong to: one ends when its last check isn't ready, and the next runs the page's
       // `noWaitAfter` locator handlers again
       let attempt = {}
@@ -3506,6 +3509,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         reportAs?: string,
         held?: Runtime.FrameEvidence
       ) => {
+        const handlerRuns = record.handlerRuns
         const call = Effect.suspend(() => {
           return owner.page.execution.action(
             owner.runtime,
@@ -3532,7 +3536,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               apply,
               ...(sample ? { sample: true } : {}),
               ...(stability === undefined ? {} : { stability }),
-              ...(alignment === 0 ? {} : { alignment })
+              ...(alignment === undefined ? {} : { alignment }),
+              ...(samples === undefined || final ? {} : { samples })
             },
             id,
             budget.at,
@@ -3543,6 +3548,8 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
         }).pipe(
           Effect.tap((answer) =>
             Effect.sync(() => {
+              // A handler that ran in the round may have moved the page, however the round then ended
+              if (record.handlerRuns !== handlerRuns) samples = undefined
               if (apply && inRound) {
                 // A native fill's Ready response confirms only preparation; its input is still unsent.
                 // Until this response arrives, the applying round may itself have changed the value.
@@ -3625,10 +3632,13 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
               return yield* Effect.fail(this.final(operation, response.final, id))
             case "NotReady":
               if (response.alignment !== undefined) alignment = response.alignment
+              // A round that checked nothing and sampled nothing leaves the count as it was
+              if (response.samples !== undefined || response.checked) samples = response.samples
               for (const reason of response.history) record.observe(reason)
               // A round cut short before it checked anything adds nothing to what was seen
               return response.checked ? notReady(response.reason) : Option.none<Ready>()
             case "Ready": {
+              samples = undefined
               if (answer.routed.hops.length === 0 || response.point === null) {
                 return Option.some<Ready>({
                   response,
@@ -4343,6 +4353,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           )
           if (outcome !== "again") return extra.result === undefined ? undefined as A : extra.result(outcome.done)
           attempt = {}
+          samples = undefined
         }
       })
       const outcome = attempts.pipe(
