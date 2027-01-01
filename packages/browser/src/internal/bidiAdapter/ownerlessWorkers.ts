@@ -1,7 +1,7 @@
 /**
- * The dedicated workers Firefox 158 announces naming no owner: one still running as a session subscribes, before every
- * window realm, and one still running in a page restored from the back/forward cache, just before that page's window.
- * Such a worker is held, unreported, until `script.getRealms` names the owner.
+ * The dedicated workers Firefox 158 announces naming no owner, just before their own page's window: one still running
+ * as a session subscribes, and one still running in a page restored from the back/forward cache. Such a worker is held,
+ * unreported, until `script.getRealms` names the owner.
  *
  * One announced while connecting is named from every page's and iframe's realms, once the tree is known and before the
  * connect ends (`adopt`). One announced during a restore is named with the restored page's tree, its iframes' with the
@@ -103,15 +103,7 @@ export const settle = Effect.fnUntraced(function*(
  * none of them names. A read that fails names none of its context's.
  */
 export const adopt = Effect.fnUntraced(function*(state: State) {
-  const held = Array.from(state.ownerlessWorkers.values())
-  if (held.length === 0) return
+  if (state.ownerlessWorkers.size === 0) return
   yield* Preloads.realmsOf(state, Array.from(state.navigables.keys()))
-  yield* state.buffer.run(() => {
-    // One a restore under way may own is left for it to settle
-    for (const worker of held) {
-      if (state.ownerlessWorkers.get(worker.realm) === worker && worker.candidates.size === 0) {
-        state.ownerlessWorkers.delete(worker.realm)
-      }
-    }
-  })
+  yield* state.buffer.run(() => state.ownerlessWorkers.clear())
 })

@@ -685,7 +685,10 @@ export interface State extends Kit.Ending {
   readonly releasedEvents: Array<HeldEvent>
   /** Events about contexts not held, received while a page is restored: any page restored may own them. */
   readonly unknownEvents: Array<HeldEvent>
-  /** The dedicated workers announced with no owner while connecting or restoring, until it is known (`ownerlessWorkers.ts`). */
+  /**
+   * The dedicated workers announced with no owner while connecting or restoring, until it is known
+   * (`ownerlessWorkers.ts`).
+   */
   readonly ownerlessWorkers: Map<Script.Realm, OwnerlessWorker>
   /** Set while held events are applied, which are not held again. */
   replaying: boolean

@@ -110,14 +110,9 @@ const openTabs = (endpoint: string, tabs: ReadonlyArray<{ readonly url: string; 
     ws.close()
   })
 
-/** A document that starts a worker of each source, and resolves `window.ready` once each has posted a message. */
-const withWorkers = (sources: ReadonlyArray<string>, body = "") =>
-  `${body}<script>window.ready = Promise.all([${
-    sources.map((source) =>
-      `new Promise((up) => { (window.w ??= []).push(${worker(source)}); w.at(-1).onmessage = up })`
-    )
-      .join(",")
-  }])</script>`
+/** A document that starts a worker, and resolves `window.ready` once it has posted a message. */
+const withWorker = `<script>const w = ${worker(`postMessage("up"); ${idle}`)}; ` +
+  `window.ready = new Promise((up) => w.onmessage = up)</script>`
 
 it.live(
   "lists the workers pages already had once connected",
@@ -139,7 +134,7 @@ it.live(
           `<script>const w = ${worker(nested)}; ` +
           `window.ready = Promise.all([frameUp, new Promise((up) => w.onmessage = up)])</script>`
       )
-      const second = page(origin, withWorkers([`postMessage("up"); ${idle}`]))
+      const second = page(origin, withWorker)
       yield* openTabs(endpoint, [{ url: first }, { url: second, after: `setTimeout(() => alert("x"), 0)` }])
       const context = yield* Layer.build(
         startable.attach(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
