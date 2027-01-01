@@ -48,6 +48,10 @@ const dedicatedWorkerFixture = (url: string, port: number): string | undefined =
       return "<script>new Worker('/inner.js').onmessage = () => { document.title = 'ready' }</script>"
     case "/nested-workers":
       return "<script>new Worker('/outer.js').onmessage = () => { document.title = 'ready' }</script>"
+    case "/other-worker":
+      return "<script>new Worker('/other.js').onmessage = () => { document.title = 'ready' }</script>"
+    case "/other.js":
+      return "postMessage('ready')"
     case "/outer.js":
       return "new Worker('/inner.js').onmessage = () => postMessage('ready')"
     case "/inner.js":
@@ -809,6 +813,55 @@ describe("connecting to a Chromium that has a dedicated worker", () => {
         const pages = yield* Effect.forEach(yield* context.pages, (page) => page.control)
         const listed = yield* Effect.forEach(pages, (page) => page.workers.pipe(Deadline.within("3 seconds")))
         assert.deepStrictEqual(listed.flat(), [])
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    60_000
+  )
+
+  it.live(
+    "a page lists only the workers of the document it shows, as others are in the back/forward cache",
+    () =>
+      Effect.gen(function*() {
+        const origin = yield* serve
+        const { endpoint } = yield* startable.start
+        const first = yield* client(endpoint)
+        const opened = yield* (yield* first.defaultContext.control).newPage
+        // Each document is marked, so that going back to it shows whether it was restored from the cache
+        for (const path of ["/nested-workers", "/other-worker"]) {
+          yield* opened.goto(origin + path, { waitUntil: "load" })
+          yield* opened.evaluateInMainWorld((marked) =>
+            new Promise<void>((resolve) => {
+              Reflect.set(window, "marked", marked)
+              const ready = () => document.title === "ready" ? resolve() : setTimeout(ready, 10)
+              ready()
+            }), path)
+        }
+        yield* opened.goto(`${origin}/plain`, { waitUntil: "load" })
+
+        /** The one page a new client finds at `path`, its workers' paths, and the read of them. */
+        const connected = Effect.fnUntraced(function*(path: string) {
+          const context = yield* (yield* client(endpoint)).defaultContext.control
+          const pages = yield* Effect.forEach(yield* context.pages, (page) => page.control)
+          const urls = yield* Effect.forEach(pages, (page) => page.url)
+          const page = pages[urls.findIndex((url) => String(url) === origin + path)]!
+          const workers = page.workers.pipe(
+            Deadline.within("5 seconds"),
+            Effect.map((workers) => workers.map((worker) => new URL(String(worker.url)).pathname).sort())
+          )
+          return { page, workers }
+        })
+        const { page, workers } = yield* connected("/plain")
+        assert.deepStrictEqual(yield* workers, [], "on the page with none")
+        const marked = page.evaluateInMainWorld(() => Reflect.get(window, "marked") as string | undefined)
+        yield* page.back()
+        assert.strictEqual(yield* marked, "/other-worker", "restored")
+        assert.deepStrictEqual(yield* workers, ["/other.js"])
+        yield* page.back()
+        assert.strictEqual(yield* marked, "/nested-workers", "restored")
+        assert.deepStrictEqual(yield* workers, ["/inner.js", "/outer.js"])
+        yield* page.forward()
+        assert.strictEqual(yield* marked, "/other-worker", "restored")
+        assert.deepStrictEqual(yield* workers, ["/other.js"])
+        assert.deepStrictEqual(yield* (yield* connected("/other-worker")).workers, ["/other.js"])
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     60_000
   )
