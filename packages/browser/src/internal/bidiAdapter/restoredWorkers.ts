@@ -31,8 +31,9 @@ export const hold = (state: State, info: Script.RealmInfo, received: number | un
 }
 
 /**
- * Reads the restored page's realms, if a worker that may be the page's is waiting for its owner. Only for a page whose window has been
- * announced: Firefox gives a window it has no handler for yet one without the session's subscriptions.
+ * Reads the restored page's realms, if a worker that may be the page's is waiting for its owner. Only for a page
+ * whose window has been announced: Firefox gives a window it has no handler for yet one without the session's
+ * subscriptions.
  */
 export const read = (state: State, navigable: NavigableEntry) =>
   Effect.suspend(() => {

@@ -68,6 +68,7 @@ import {
   status,
   supports
 } from "./capabilities.ts"
+import { leaveFromPage } from "./leaveFromPage.ts"
 import { navigationFailure } from "./navigationFailure.ts"
 import * as SharedContext from "./sharedContext.ts"
 
@@ -3880,9 +3881,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               })
               assert.strictEqual(count, 42)
               const intervening = yield* BrowserWorker.next(page)
-              yield* page.goto(
-                fixtureUrl(origin, "<script>window.other = new Worker('/worker.js')</script>")
-              )
+              yield* leaveFromPage(page, fixtureUrl(origin, "<script>window.other = new Worker('/worker.js')</script>"))
               const other = yield* intervening
               const closed = yield* worker.closed
 
