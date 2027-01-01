@@ -8419,6 +8419,52 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
+        for (const parent of ["its page's", "its parent iframe's", "a same-site parent iframe's"] as const) {
+          const crossSiteParent = parent === "its parent iframe's"
+          it.effect(`routes an iframe that moves to ${parent} site while the page is restored`, () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              // Only a parent on another site has a session of its own while the page is cached.
+              const third = crossSite.replace(/\/\/[^:/]+/, "//third.localhost")
+              const next = fixtureUrl(
+                crossSiteParent ? crossSite : origin,
+                `<script>onpageshow = () => fetch("/probe-routed").then((r) => r.text()).then((t) => console.log("fetched " + t))</script>`
+              )
+              const mover = fixtureUrl(
+                crossSiteParent ? third : crossSite,
+                `<script>onpageshow = event => { if (event.persisted) location.replace(${
+                  JSON.stringify(next)
+                }) }</script>`
+              )
+              const attribute = (url: string) =>
+                url.replaceAll("&", "&amp;").replaceAll("\"", "&quot;")
+              const outer = parent === "its page's"
+                ? mover
+                : fixtureUrl(crossSiteParent ? crossSite : origin, `<iframe src="${attribute(mover)}"></iframe>`)
+              // Busy as it is shown again, so the iframe moves before the restore lists it
+              const framed = fixtureUrl(
+                origin,
+                `<iframe src="${attribute(outer)}"></iframe><script>onpageshow = event => {
+                  if (!event.persisted) return
+                  const end = performance.now() + 700
+                  while (performance.now() < end);
+                }</script>`
+              )
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.route("**/probe-routed", () =>
+                  Route.fulfill(HttpServerResponse.text("routed")))
+                yield* page.goto(framed, { waitUntil: "load" })
+                yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+                const fetched = yield* ConsoleMessage.next(page, { text: /^fetched/ }).pipe(
+                  Deadline.within("3 seconds")
+                )
+                yield* page.back({ waitUntil: "load" })
+                assert.strictEqual((yield* fetched).text, "fetched routed")
+              }))
+            }), timeout)
+        }
+
         it.effect("keeps only the new document of a restored iframe that moves to its parent's renderer", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
