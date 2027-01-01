@@ -120,7 +120,7 @@ it was cached: it takes the clock's time and mode, and each timer that came due 
 too, as with `setTime`. The page's own `pageshow` runs before that, and so can a running clock's timer that came due
 in real time while the page was cached, even if the clock was paused meanwhile. A timer that fires as the clock catches
 up reads the clock's time and mode now, not those it would have read when it came due. With a context's clock,
-`page.back()` also waits for a clock operation still running in another page, up to its own deadline. Firefox doesn't
+`page.back()` also waits for a clock operation still running in another page, up to its own deadline. WebKit doesn't
 catch up a page that restores itself, such as by `history.back()`. A clock removed and installed again while the
 page was cached is taken as the new one, with what passed since that install: what the removed one did meanwhile
 isn't applied.
