@@ -61,6 +61,15 @@ const setup = () => {
 }
 
 describe("WebSocket shim observation", () => {
+  it("reports the URL the browser's socket has", async () => {
+    const { context, holder, settled, reports } = setup()
+    holder.observe("bridge", "watch", "console")
+    // The stand-in keeps the URL as given, which tells it apart from the one the shim resolves.
+    vm.runInContext(`new WebSocket("socket")`, context)
+    await settled()
+    assert.deepStrictEqual(reports().map((report) => report.url), ["socket"])
+  })
+
   it("reports a socket's open, frames both ways and close, and leaves its traffic unchanged", async () => {
     const { context, holder, sent, settled, reports } = setup()
     holder.observe("bridge", "watch", "console")
