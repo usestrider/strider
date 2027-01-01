@@ -26956,6 +26956,110 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       ))
   }
 
+  /** A dedicated worker of the page, attached on `sessionId`, with its context announced. */
+  const workerOn = Effect.fnUntraced(function*(h: Harness, sessionId: string, targetId = "W") {
+    yield* h.emit("Target.attachedToTarget", {
+      sessionId,
+      waitingForDebugger: false,
+      targetInfo: {
+        targetId,
+        type: "worker",
+        title: "",
+        url: `${url}worker.js`,
+        attached: true,
+        parentFrameId: "T1"
+      }
+    })
+    yield* h.settle
+    yield* hear(h, sessionId, [
+      "Runtime.executionContextCreated",
+      { context: { id: 7, uniqueId: `${targetId}-7`, origin: "https://page.test", name: "" } }
+    ])
+  })
+  const workerGone = (h: Harness, sessionId: string, targetId = "W") =>
+    h.emit("Target.detachedFromTarget", { sessionId, targetId }).pipe(Effect.andThen(h.settle))
+  const destroyTarget = (h: Harness, targetId = "W") =>
+    h.browser.receive({ method: "Target.targetDestroyed", params: { targetId } }).pipe(Effect.andThen(h.settle))
+  const logged3 = (text: string) => [consoled(text, 5), threw(`Uncaught ${text}`, 6), entry(`${text} load`, 7)] as const
+
+  it.live("reports once what a worker's session before reported", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* workerOn(h, "W1")
+        yield* hear(h, "W1", ...logged3("early"))
+        yield* workerGone(h, "W1")
+        yield* workerOn(h, "W2")
+        yield* hear(h, "W2", ...logged3("early"), consoled("new", 8), threw("Uncaught new", 9), entry("new load", 10))
+        assert.deepStrictEqual(h.messages(), ["early", "early load", "new", "new load"])
+        assert.deepStrictEqual(thrown(h), ["early", "new"])
+      })
+    ))
+
+  it.live("reports each of a worker's messages with the same time and content, once", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const twins = [consoled("twin", 5), consoled("twin", 5), entry("load", 7), entry("load", 7)] as const
+        yield* workerOn(h, "W1")
+        yield* hear(h, "W1", ...twins)
+        yield* workerGone(h, "W1")
+        yield* workerOn(h, "W2")
+        yield* hear(h, "W2", ...twins)
+        assert.deepStrictEqual(h.messages(), ["twin", "twin", "load", "load"])
+      })
+    ))
+
+  it.live("reports the same message of two workers for each", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* workerOn(h, "W1", "W")
+        yield* workerOn(h, "V1", "V")
+        yield* hear(h, "W1", ...logged3("same"))
+        yield* hear(h, "V1", ...logged3("same"))
+        assert.deepStrictEqual(h.messages(), ["same", "same load", "same", "same load"])
+        assert.deepStrictEqual(thrown(h), ["same", "same"])
+      })
+    ))
+
+  it.live("doesn't repeat the page's message after a worker logs more than is remembered", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const pageContext = ["Runtime.executionContextCreated", context(7, "T1")] as const
+        yield* hear(h, "P", pageContext, consoled("page", 1))
+        yield* workerOn(h, "W1")
+        for (let i = 0; i < 10_001; i++) yield* h.emit(...consoled("worker", i + 2), "W1")
+        yield* h.settle
+        yield* hear(h, "P", ["Runtime.executionContextsCleared", {}], pageContext, consoled("page", 1))
+        assert.strictEqual(h.messages().filter((text) => text === "page").length, 1)
+      })
+    ))
+
+  it.live("doesn't repeat what a worker said where its target ends before its new session has replayed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* workerOn(h, "W1")
+        yield* hear(h, "W1", ...logged3("early"))
+        yield* workerGone(h, "W1")
+        yield* workerOn(h, "W2")
+        yield* destroyTarget(h)
+        yield* hear(h, "W2", ...logged3("early"))
+        assert.deepStrictEqual(h.messages(), ["early", "early load"])
+        assert.deepStrictEqual(thrown(h), ["early"])
+      })
+    ))
+
+  it.live("forgets what a worker said once its target is destroyed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* workerOn(h, "W1")
+        yield* hear(h, "W1", ...logged3("early"))
+        yield* workerGone(h, "W1")
+        yield* destroyTarget(h)
+        yield* workerOn(h, "W2")
+        yield* hear(h, "W2", ...logged3("early"))
+        assert.deepStrictEqual(h.messages(), ["early", "early load", "early", "early load"])
+      })
+    ))
+
   it.live("reports what a cached iframe's session hears before the restore", () =>
     run((h) =>
       Effect.gen(function*() {
