@@ -167,6 +167,82 @@ describe("CDP page resynchronization", () => {
     ))
 })
 
+describe("CDP attached popup", () => {
+  // Chromium holds a popup that can access its opener for any client that auto-attaches, and reports it not waiting
+  // when that client didn't ask it to wait
+  it.effect.each([
+    { title: "resumes one that can access its opener", canAccessOpener: true, existing: false, resumes: 1 },
+    { title: "leaves one that can't access its opener", canAccessOpener: false, existing: false, resumes: 0 },
+    { title: "leaves one that existed before the connection", canAccessOpener: true, existing: true, resumes: 0 }
+  ])("$title", ({ canAccessOpener, existing, resumes }) =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const commands: Array<Sent> = []
+        const attach = browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: {
+              targetId: "T1",
+              type: "page",
+              title: "",
+              url: "",
+              attached: true,
+              openerId: "T0",
+              canAccessOpener
+            },
+            waitingForDebugger: false
+          }
+        })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.sessionId === "S1") {
+              commands.push(command)
+              // A held popup's renderer answers nothing until it's resumed
+              if (!existing && resumes > 0) continue
+            }
+            if (existing && command.method === "Target.setAutoAttach" && command.sessionId === undefined) {
+              yield* attach
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: { id: "T1", loaderId: "L1", url: "", securityOrigin: "://", mimeType: "text/html" }
+                }
+              }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect(browser.transport, { ownership: "attached", sink: () => Effect.void })
+        if (!existing) yield* attach
+        yield* drain
+        const methods = commands.map((command) => command.method)
+        assert.include(methods, "Page.enable")
+        assert.lengthOf(methods.filter((method) => method === "Runtime.runIfWaitingForDebugger"), resumes)
+        if (resumes > 0) {
+          const resumed = methods.indexOf("Runtime.runIfWaitingForDebugger")
+          for (const setup of ["Page.enable", "Network.enable", "Page.getFrameTree", "Runtime.enable"]) {
+            assert.isBelow(methods.indexOf(setup), resumed, setup)
+            assert.include(methods, setup)
+          }
+        }
+      }).pipe(Effect.scoped)
+    ))
+})
+
 describe("CDP target discovery", () => {
   // A cross-site iframe the back/forward cache holds with no session is told of as evicted by its target's end alone
   it.effect("discovers iframe targets, whose ends tell of evictions", () =>

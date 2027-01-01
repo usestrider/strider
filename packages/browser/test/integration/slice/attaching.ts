@@ -621,6 +621,46 @@ export const attaching = (
           }), timeout)
 
         if (name === "Chromium") {
+          // Chromium holds these popups for any client that auto-attaches, while reporting them as not waiting
+          it.effect("returns from opening a popup that can access its opener, and drives both", () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+              yield* Effect.scoped(Effect.gen(function*() {
+                const browser = yield* Browser.Browser
+                yield* byHeading(browser, "First")
+                const url = fixtureUrl(origin, "<h1>Popup</h1>")
+                const opener = fixtureUrl(origin, `<a target="_blank" rel="opener" href="${url}">Open</a>`)
+                for (const context of [yield* browser.defaultContext.control, yield* Browser.newContext()]) {
+                  const page = yield* context.newPage
+                  yield* page.goto(opener, { waitUntil: "load" })
+                  yield* page.activate
+                  // Chromium blocks a popup from a page that has had no input
+                  yield* page.keyboard.press("a")
+                  const open = [
+                    page.evaluateInMainWorld((url) => {
+                      window.open(url)
+                    }, url),
+                    page.getByRole("link", { name: "Open" }).click()
+                  ]
+                  for (const step of open) {
+                    const opened = yield* Popup.next(page)
+                    yield* step.pipe(Deadline.within("5 seconds"))
+                    const popup = yield* (yield* opened.pipe(Deadline.within("5 seconds"))).control
+                    yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"), Deadline.within("5 seconds"))
+                    assert.strictEqual(
+                      yield* page.evaluateInMainWorld(() => 1 + 1).pipe(Deadline.within("1 second")),
+                      2
+                    )
+                    yield* popup.close()
+                    yield* page.activate
+                  }
+                }
+              })).pipe(Effect.provide(attached))
+            }), timeout)
+        }
+
+        if (name === "Chromium") {
           it.effect("lists an empty context another client created as observed when attaching", () =>
             Effect.gen(function*() {
               const { origin } = yield* site
