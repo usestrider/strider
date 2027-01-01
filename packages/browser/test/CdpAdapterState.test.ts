@@ -27443,6 +27443,24 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("keeps an ended iframe's log when a resync still shows the page being left", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* traversalBegun(h)
+        yield* endedAfterLogging(h)
+        h.trees.held = false
+        h.trees.current = { frame: frameInfo("T1", "L2", url) }
+        yield* resync(h)
+        assert.deepStrictEqual(h.messages(), [])
+        h.trees.held = true
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        h.trees.current = tree()
+        yield* restored(h)
+        assert.deepStrictEqual(h.messages(), ["leaving"])
+      })
+    ))
+
   it.live("reports what an iframe logged that ends before a restore commits with no contexts cleared", () =>
     run((h) =>
       Effect.gen(function*() {
