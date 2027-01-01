@@ -8,6 +8,8 @@ import type { Matcher } from "./urlPattern.ts"
 export const install = (secret?: string) => {
   const global = globalThis as any
   const Native = global.WebSocket
+  // A page can replace its global `URL`, as with `var URL`.
+  const NativeURL = global.URL
   const debug = global.console.debug.bind(global.console)
   const stringify = global.JSON.stringify.bind(global.JSON)
   const microtask = global.queueMicrotask.bind(global)
@@ -309,7 +311,7 @@ export const install = (secret?: string) => {
   const parse = (input: string, base: string): URL | undefined => {
     let url: URL
     try {
-      url = new global.URL(input, base)
+      url = new NativeURL(input, base)
     } catch {
       return undefined
     }
@@ -375,22 +377,27 @@ export const install = (secret?: string) => {
       if (secret !== undefined && input === secret) return holder as any
       this.id = `${++next}`
       setState(this, { route: undefined, native: undefined, queues: { page: pool(), server: pool() } })
-      // The URL the standard gives the socket, against the base of the document the window has now: a popup's window
-      // can outlive its blank document, and a blank document's `location.href` can be empty.
-      const url = parse(
-        String(input),
-        baseURI === undefined || global.document === undefined ? global.location.href : baseURI.call(global.document)
-      )
+      // Converted once, so the browser's constructor gets what the shim read.
+      const given = `${input}`
+      let url: URL | undefined
       // The newest matching route of the highest rank: a page's routes come before its context's.
       let route: typeof routes[number] | undefined
-      if (url !== undefined) {
+      // With no route, nothing can be bypassed, and what the URL is stays the browser's to say.
+      if (routes.length > 0) {
+        // The URL the standard gives the socket, against the base of the document the window has now: a popup's
+        // window can outlive its blank document, and a blank document's `location.href` can be empty.
+        url = parse(
+          given,
+          baseURI === undefined || global.document === undefined ? global.location.href : baseURI.call(global.document)
+        )
+        // Refused here: the browser might read it as a URL a route answers, and connect to it.
+        if (url === undefined) throw new global.DOMException("Invalid WebSocket URL", "SyntaxError")
         for (const each of routes) {
           if (each.match(url.href) && (route === undefined || each.rank >= route.rank)) route = each
         }
       }
-      // A URL no socket can have is the browser's to refuse, with its own error.
       if (url === undefined || route === undefined) {
-        const native = new Native(input, protocols)
+        const native = new Native(given, protocols)
         if (observers.length === 0) return native
         const offered = protocols === undefined ? [] : typeof protocols === "string" ? [protocols] : [...protocols]
         return watch(native, native.url, offered.map(String))
@@ -648,7 +655,7 @@ export const install = (secret?: string) => {
         if (socket.readyState === 1) {
           socket.fire(
             "message",
-            new global.MessageEvent("message", { data: value, origin: new global.URL(socket.url).origin })
+            new global.MessageEvent("message", { data: value, origin: new NativeURL(socket.url).origin })
           )
         }
       } else P(socket).native?.send(value)
