@@ -8440,25 +8440,16 @@ document.getElementById("form").addEventListener("submit", (event) => {
               )
               yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
               yield* page.back({ waitUntil: "load" })
+              // Their URLs first: an evaluation in a document the iframe is about to leave ends with its process
               const tree = yield* page.frames.waitFor((tree) =>
-                tree.children.length === 2
+                tree.children.map((child) =>
+                  child.url
+                ).sort().join() === [back, next].sort().join()
               )
               const texts = yield* Effect.forEach(tree.children, (child) =>
                 Effect.flatMap(page.frameById(child.id), (frame) =>
-                  frame.evaluate(() => document.querySelector("p")?.textContent).pipe(
-                    Effect.repeat({
-                      until: (text) =>
-                        text !== undefined,
-                      schedule: Schedule.spaced("10 millis")
-                    })
-                  )))
+                  frame.evaluate(() => document.querySelector("p")?.textContent)))
               assert.deepStrictEqual([...texts].sort(), ["back", "next"])
-              assert.deepStrictEqual(
-                (yield* page.frames).children.map((child) =>
-                  child.url
-                ).sort(),
-                [back, next].sort()
-              )
             }))
           }), timeout)
 
