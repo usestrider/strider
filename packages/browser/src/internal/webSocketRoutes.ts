@@ -310,15 +310,11 @@ const catchUp = (runtime: Runtime.Runtime, { live, secret }: Restores) => (page:
         ? Effect.void
         : Handlers.report("Bringing a restored document's WebSockets up to date failed", cause)
     const adapter = runtime.model.adapter
-    return Effect.forEach(documents, (document) =>
-      Effect.gen(function*() {
-        for (const each of live) {
-          if (each.page === undefined || each.page.id === page.id) {
-            yield* each.install(page, document).pipe(Effect.catchCause(report))
-          }
-        }
-        // After the installations, and read as it is sent, so that a removal made since the restore began is in it
-        const sweep = adapter.realm(document, { _tag: "Main" }).pipe(
+    // Read as it is sent, so that a removal made since the restore began is in it
+    const sweep = <E, R>(realm: Effect.Effect<Target.RealmId, E, R>) =>
+      runtime.model.inPage(
+        page,
+        realm.pipe(
           Effect.flatMap((realm) =>
             adapter.evaluate(realm, {
               functionDeclaration: `() => { ${Shim.find(secret)}?.retain(${
@@ -331,8 +327,23 @@ const catchUp = (runtime: Runtime.Runtime, { live, secret }: Restores) => (page:
             })
           )
         )
-        yield* runtime.model.inPage(page, sweep).pipe(Effect.catchCause(report))
-      }), { concurrency: "unbounded", discard: true })
+      ).pipe(Effect.catchCause(report))
+    // A dedicated worker lasts through the restore in its realm, and its init script doesn't run in it again
+    const workers = Effect.forEach(
+      state.workers,
+      (worker) => sweep(Effect.succeed(worker.realm)),
+      { concurrency: "unbounded", discard: true }
+    )
+    return Effect.forEach(documents, (document) =>
+      Effect.gen(function*() {
+        for (const each of live) {
+          if (each.page === undefined || each.page.id === page.id) {
+            yield* each.install(page, document).pipe(Effect.catchCause(report))
+          }
+        }
+        // After the installations, so that it takes out what they put in for a registration removed meanwhile
+        yield* sweep(adapter.realm(document, { _tag: "Main" }))
+      }), { concurrency: "unbounded", discard: true }).pipe(Effect.andThen(workers))
   })
 
 /** The context's restore registry, made with its restore step the first time. */

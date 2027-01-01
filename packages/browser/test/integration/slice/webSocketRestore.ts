@@ -164,5 +164,40 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
             "got routed"
           )
         }).pipe(Effect.scoped))
+
+      // Only Chromium runs an init script in workers
+      if (name === "Chromium") {
+        it.effect("a restored page's dedicated worker loses a route removed while the page was cached", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const registration = yield* page.routeWebSocket("**/ws", answering("routed"), {
+              ...consent,
+              workers: true
+            })
+            yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              const code = `onmessage = () => {
+                const socket = new WebSocket("ws://${location.host}/ws")
+                socket.onopen = () => socket.send("ping")
+                socket.onmessage = (event) => postMessage("got " + event.data)
+                setTimeout(postMessage, 2000, "no answer")
+              }`
+              ;(window as any).worker = new Worker(URL.createObjectURL(new Blob([code])))
+            })
+            const asked = page.evaluateInMainWorld(() =>
+              new Promise<string>((resolve) => {
+                const { worker } = window as any
+                worker.onmessage = (event: MessageEvent) => resolve(event.data)
+                worker.postMessage("ask")
+              })
+            )
+            assert.strictEqual(yield* asked, "got routed")
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            yield* registration.remove
+            yield* back(page)
+            assert.strictEqual(yield* asked, "got ping")
+          }).pipe(Effect.scoped))
+      }
     })
   })
