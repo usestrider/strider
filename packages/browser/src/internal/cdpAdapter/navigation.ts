@@ -107,7 +107,7 @@ const listRestored = (
   state.buffer.later(Effect.forkIn(work, state.cleanupScope))
 }
 
-type About = Pick<Deferrable, "frame" | "commits" | "restarts" | "attaches">
+type About = Pick<Deferrable, "frame" | "starts" | "commits" | "restarts" | "attaches">
 
 /**
  * Keeps an event about a frame from the session of a cached iframe, whose frames aren't listed, to fold once it is
@@ -186,7 +186,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       Moving.sync(state)
     })
     .on(Page.frameStartedNavigating, function started(params, event) {
-      if (keepUntilRestored(params, event, started, { frame: params.frameId })) return
+      const starts = isSameDocument(params.navigationType) ? undefined : params.loaderId
+      if (keepUntilRestored(params, event, started, { frame: params.frameId, starts })) return
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
       if (frame === undefined) return keepUnlisted(params, event, started, { frame: params.frameId })

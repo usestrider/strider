@@ -164,7 +164,8 @@ Code run by `eval` that names no source URL has no URL, so its frames' `url` is 
 A line or column is `0` where the browser doesn't know it, as for the native `eval` frame WebKit reports. A worker's
 message has no `frame`, and on WebKit no message has one, since WebKit names no frame for a console message.
 Firefox sends a dedicated worker's messages as if its frame wrote them, so while a frame has a worker running, its
-messages have no `frame` there either, nor do a replaced document's late messages if it had one (`console.frame`).
+messages have no `frame` there either, nor do a page's while it is restored with one until the worker's owner is known,
+nor a replaced document's late messages if it had one (`console.frame`).
 
 On Chromium, a message Strider first hears of after the document that wrote it is gone, as when its frame was
 removed, or loaded another document, before Strider connected, has no `frame` and no arguments. Chromium keeps it
