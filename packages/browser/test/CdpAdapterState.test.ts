@@ -27292,6 +27292,24 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("gives an attached iframe the frame a tree read lists for it", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        // Attached under a parent the model has yet to list, which the tree then has with the frame still in it
+        yield* attachAdded(h, "late", "same", "P")
+        h.trees.current = tree(node("same", undefined, node("late")))
+        yield* resync(h)
+        yield* hear(h, "late", entry("blocked", 9))
+        const late = h.facts.flatMap((fact) =>
+          fact._tag === "DocumentCommitted" && fact.url === `${url}late` ? [fact.navigable] : []
+        )
+        assert.deepStrictEqual(
+          h.facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [Option.getOrUndefined(fact.message.frame)] : []),
+          [late.at(-1)]
+        )
+      })
+    ))
+
   it.live("lists an added iframe whose setup was unanswered as the page was left", () =>
     run((h) =>
       Effect.gen(function*() {

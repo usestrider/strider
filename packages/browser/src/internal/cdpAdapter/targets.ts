@@ -965,18 +965,11 @@ const endWorkers = (state: State, parent: TargetEntry) => {
 const keepAttached = (state: State, target: TargetEntry, { loaderId, page }: KeptFrame) => {
   for (const inside of state.targets.values()) {
     if (inside.kind !== "iframe" || inside.attachedBy !== target || inside.kept !== undefined) continue
-    // One attached before the model listed its parent, as while the page's restore was yet to commit, was never given
-    // its frame, which the target's session has listed as its own since
-    const frame = inside.frame ?? state.frames.get(inside.targetId)
-    if (inside.frame === undefined && frame !== undefined) {
-      frame.owner = inside
-      Object.assign(inside, { frame })
-    }
     const sessionId = inside.session.key as string
     const kept: KeptFrame = {
       page,
       targetId: inside.targetId,
-      parentFrameId: frame?.parent?.frameId,
+      parentFrameId: inside.frame?.parent?.frameId,
       loaderId,
       session: inside.session,
       target: inside,
@@ -1003,8 +996,6 @@ const keepAttached = (state: State, target: TargetEntry, { loaderId, page }: Kep
 const cacheAgain = (state: State, kept: KeptFrame) => {
   const target = kept.target
   if (target === undefined || target.ended || target.cached === true) return
-  // First, since a frame one of them has yet to be given isn't this session's to list
-  keepAttached(state, target, kept)
   // Before the iframes inside this one hand their frames to this session
   kept.frames = target.frame === undefined || target.frame.removed ? undefined : listedFrames(target, target.frame)
   // The iframes inside this one, at any depth, were left with it: those whose parent frame is this session's, which may
@@ -1012,6 +1003,7 @@ const cacheAgain = (state: State, kept: KeptFrame) => {
   // doesn't detach as the page is left, so it has no signal of its own: neither one kept before, whose idle session
   // stays, nor one attached since, which has no entry yet. The frame entries say whose the parent is even where the
   // page's commit has removed the frames
+  keepAttached(state, target, kept)
   for (const inside of state.keptFrames.values()) {
     if (inside.target?.frame?.parent?.owner === target) cacheAgain(state, inside)
   }
@@ -1502,11 +1494,11 @@ const installTree = (
 ): void => {
   const visit = (node: Page.FrameTree, parent: FrameEntry | undefined) => {
     let frame = state.frames.get(node.frame.id)
-    if (frame === undefined) {
-      if (parent === undefined) return
-      frame = addFrame(state, node.frame.id, parent, target)
-    }
-    frame.owner = target
+    // One added may be another session's already (`addFrame`), as where the tree is read as the frame moves to a
+    // renderer of its own, which is attached before the parent's tree leaves it out
+    if (frame !== undefined) frame.owner = target
+    else if (parent === undefined) return
+    else frame = addFrame(state, node.frame.id, parent, target)
     if (frame.document?.loaderId !== node.frame.loaderId) {
       const navigation = state.navigations.get(node.frame.loaderId)
       const document = commit(

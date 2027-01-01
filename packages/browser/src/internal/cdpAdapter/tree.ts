@@ -592,8 +592,18 @@ export const newFrame = (options: {
   removed: false
 })
 
+/**
+ * Adds a frame under `parent`, owned by `owner`, the session that lists it. An iframe's session attached before the
+ * model listed its parent, as while the page's restore was yet to commit, has no frame yet: the frame is its own. One
+ * whose document is cached gets its frame back as it is restored (`adopt`).
+ */
 export const addFrame = (state: State, frameId: string, parent: FrameEntry, owner: TargetEntry): FrameEntry => {
-  const frame = newFrame({ frameId, id: state.ids.navigable(), page: parent.page, parent, owner })
+  const attached = state.targetsById.get(frameId)
+  const frameless = attached?.kind === "iframe" && attached.frame === undefined && attached.cached !== true
+    ? attached
+    : undefined
+  const frame = newFrame({ frameId, id: state.ids.navigable(), page: parent.page, parent, owner: frameless ?? owner })
+  if (frameless !== undefined) Object.assign(frameless, { frame })
   parent.children.add(frame)
   state.frames.set(frameId, frame)
   state.navigables.set(frame.id, frame)
