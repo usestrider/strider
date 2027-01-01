@@ -119,9 +119,10 @@ export const capabilities = (
       entry("pauseOnStart.workers", "unsupported", ["preload scripts don't run in workers"]),
       entry("initScripts.workers", "unsupported", ["WebDriver BiDi's preload scripts run in documents only"]),
       entry("initScripts.reusedWindow", "partial", [
-        "a same-origin iframe's or popup's first document keeps its initial `about:blank` window, and WebDriver " +
-        "BiDi runs preload scripts only in a new window, so a script runs once, in the blank document: what it put " +
-        "on `window` carries over, but the loaded document gets no run of its own"
+        "a same-origin iframe's first document, and that of a same-origin popup that keeps its opener, keep the " +
+        "window of their initial `about:blank` one, and WebDriver BiDi runs preload scripts only in a new window, so " +
+        "a script runs once, in the blank document: what it put on `window` carries over, but the loaded document " +
+        "gets no run of its own"
       ]),
       entry("network.serviceWorkers", "unsupported", ["service and shared workers aren't attached"]),
       entry("pauseOnStart.popups", "supported", [

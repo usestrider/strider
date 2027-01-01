@@ -25,10 +25,14 @@
  * declarations aren't globals there, as they are on Chromium and WebKit: assign to `window` to share something. A
  * function script's declarations are its own on every backend, since it runs as a call.
  *
- * On Firefox a same-origin iframe's or popup's first document keeps the window of the blank `about:blank` document
- * the frame starts with, and Firefox runs a script only in a new window, so the script runs once, in that blank
- * document, reading its URL as `about:blank`. What it put on `window` carries over to the loaded document, but
- * what it did to `document` doesn't, and the loaded document gets no run of its own (`initScripts.reusedWindow`).
+ * On Firefox and Chromium, some same-origin first documents keep the window of the blank `about:blank` document
+ * their iframe or popup starts with, and both browsers run a script only in a new window. So the script runs once,
+ * in that blank document, where `document.URL` is `about:blank`: what it put on `window` carries over to the loaded
+ * document, but what it did to `document`, such as a listener it added there, doesn't (`initScripts.reusedWindow`).
+ * On both, this is a popup that keeps its opener, as one from `window.open(url)` or a link with `rel="opener"` does,
+ * not a `noopener` one, which a `target="_blank"` link opens by default. Of iframes, it's every same-origin one on
+ * Firefox, and on Chromium one whose window or document the page reads while it is still blank, as through
+ * `contentWindow`.
  *
  * Launched stock WebKit installs context init scripts as soon as it discovers a popup. They reach its initial URL
  * load on a best-effort basis. A synchronous `window.open("about:blank")` creates its first document before

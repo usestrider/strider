@@ -495,6 +495,12 @@ when it ends, moving the enclosing dispatch as far as its own went.
 earlier script's listeners, requests, captured references, or clock. So scripts are an explicitly ordered bundle per
 world and document. Removing a script affects future documents only, and nothing that ran is rolled back.
 
+**A document that keeps its blank window gets no second run of an init script.** Chromium and Firefox run init scripts
+as they make a window, and some same-origin popups and iframes load their first document into the window of their
+initial `about:blank`. Strider reports that as `initScripts.reusedWindow`: partial, rather than running the scripts
+again. Rejected, on Chromium: evaluating them at `frameNavigated`, which the page's own script can beat; and a debugger
+pause at each script's first statement, which costs a round trip a script and runs the init script twice in one window.
+
 **Changing init scripts adds before it removes.** Chromium's and Firefox's protocols can't replace a registered script
 in one step, and a document created between a removal and an add runs none of the scripts, bindings, routes, or clock
 in force. So the replacement is added first, and the scripts keep a record in each document of which started, so a
