@@ -26893,6 +26893,21 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("lists no frame an ended kept iframe had added where its new document hasn't committed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "child" }, "kept-child")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
+        h.trees.current = tree(node("child", child))
+        yield* h.answerTree
+        assert.strictEqual(h.facts.slice(since).filter((fact) => fact._tag === "FrameAdded").length, 1)
+      })
+    ))
+
   it.live("gives a frame added by a kept iframe during pageshow its realm, and its message once", () =>
     run((h) =>
       Effect.gen(function*() {
