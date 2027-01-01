@@ -1490,7 +1490,11 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           })
           yield* context.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
           yield* context.clock.install({ mode: "fixed", at: "2027-01-01T08:00:00Z" })
-          yield* context.routeWebSocket("**/socket", (connection) => connection.open({}), { implementation: "script" })
+          // Stock WebKit arms a script route before a page's first script only with `bestEffort`
+          yield* context.routeWebSocket("**/socket", (connection) => connection.open({}), {
+            implementation: "script",
+            ...(name === "WebKit" ? { timing: "bestEffort" } : {})
+          })
           // Kept on the document: a window can outlive its initial empty one
           yield* context.addInitScript(() => {
             const seen = {
@@ -1518,7 +1522,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           }))()</script>`
           const page = yield* context.newPage
           const report = page.evaluateInMainWorld(() => (window as any).report as Promise<Record<string, any>>)
-          const check = (got: Record<string, any>) => {
+          const check = (got: Record<string, any>, viewport: boolean) => {
             const { seen, ...rest } = got
             assert.deepStrictEqual(rest, {
               sum: 5,
@@ -1528,15 +1532,15 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             })
             assert.deepStrictEqual(
               [
-                seen.width,
-                seen.height,
+                viewport ? seen.width : null,
+                viewport ? seen.height : null,
                 userAgent ? seen.userAgent : null,
                 locale ? seen.locale : null,
                 timezone ? seen.offset : null
               ],
               [
-                641,
-                479,
+                viewport ? 641 : null,
+                viewport ? 479 : null,
                 userAgent ? "strider-first-document" : null,
                 locale ? "fr-FR" : null,
                 timezone ? -540 : null
@@ -1544,9 +1548,12 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             )
           }
           yield* page.setContent(html)
-          check(yield* report)
+          // As their scripts start, a new page's first document is not yet laid out on Firefox, and has the window's own
+          // size on stock WebKit. Both have the viewport by the time it has been filled
+          check(yield* report, name === "Chromium")
+          assert.deepStrictEqual(yield* page.evaluateInMainWorld(() => [innerWidth, innerHeight]), [641, 479])
           yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
-          check(yield* report)
+          check(yield* report, true)
         })))
 
       it.effect("runs a context's init script once in a window.open() popup of a same-origin URL", () =>
@@ -1555,8 +1562,9 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           if (!(yield* supports("popups.opener"))) return
           const { origin } = yield* site
           const context = yield* Browser.newContext()
+          // On the window, which Chromium and Firefox keep from the popup's initial empty document
           yield* context.addInitScript(() => {
-            ;((document as any).ran ??= []).push("once")
+            ;((window as any).ran ??= []).push("once")
           })
           const page = yield* context.newPage
           yield* page.goto(fixtureUrl(origin, "<p>ready</p>"), { waitUntil: "load" })
@@ -1568,7 +1576,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
                 addEventListener("message", (event) => resolve(event.data), { once: true })
                 window.open(url)
               }),
-            fixtureUrl(origin, "<script>opener.postMessage(document.ran, '*')</script>")
+            fixtureUrl(origin, "<script>opener.postMessage(window.ran, '*')</script>")
           )
           assert.deepStrictEqual(ran, ["once"])
         })))
