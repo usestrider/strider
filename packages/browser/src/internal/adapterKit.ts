@@ -934,11 +934,9 @@ export const applyHeaderChange = (
 
 /** Headers from a protocol's record of them, each value as a string. */
 export const headersOf = (headers: unknown): Headers.Headers => {
-  const record: Record<string, string> = {}
-  if (typeof headers === "object" && headers !== null) {
-    for (const [name, value] of Object.entries(headers)) record[name] = String(value)
-  }
-  return Headers.fromInput(record)
+  if (typeof headers !== "object" || headers === null) return Headers.empty
+  // Object.fromEntries defines each name as the record's own, `__proto__` too
+  return Headers.fromInput(Object.fromEntries(Object.entries(headers).map(([name, value]) => [name, String(value)])))
 }
 
 const methods = new Set(NetworkRequest.Method.literals as ReadonlyArray<string>)
