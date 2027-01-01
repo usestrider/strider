@@ -601,7 +601,9 @@ export interface PageEntry {
   incoming?: Incoming | undefined
   /**
    * What cached iframes' sessions that ended during a traversal had heard, before either record above existed to take
-   * it: each hands it to the first one there is (`handOverEnded`). Dropped where the page isn't restored.
+   * it: each hands it to the first one there is (`handOverEnded`). Dropped where the page isn't restored, where its
+   * main frame commits another document other than by a restore, as a resync's tree can even of a restored one, and as
+   * the page ends.
    */
   endedEarly?: Array<(restore: Restoring) => void> | undefined
   /** Out-of-process frames attached while a restore may be under way, each to be attached once it is over. */

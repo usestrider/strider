@@ -1383,10 +1383,9 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
 
 /**
  * Keeps the messages a cached iframe's ended session heard with what its page's session holds, once the page has a
- * record of the restore, so that they are reported
- * once the frames are listed, before anything that session hears later, and in the order received, the starts of
- * replays among them. Only those of the restored document are: a traversal that ends without restoring it, or that
- * restores another history entry's, drops them.
+ * record of the restore, so that they are reported once the frames are listed, before anything that session hears
+ * later, and in the order received, the starts of replays among them. Only those of the restored document are: a
+ * traversal that ends without restoring it, or that restores another history entry's, drops them.
  */
 const keepOutlived = (state: State, target: TargetEntry, heard: ReadonlyArray<Deferrable>) => {
   const page = target.page
@@ -1602,6 +1601,9 @@ const installTree = (
     } else if (parent === undefined) return
     else frame = addFrame(state, node.frame.id, parent, target)
     if (frame.document?.loaderId !== node.frame.loaderId) {
+      // Another document for the page, even a restored one: a resync lists no cached iframes, so what ended ones had
+      // said would otherwise wait for a later restore
+      if (frame.parent === undefined) frame.page.endedEarly = undefined
       const navigation = state.navigations.get(node.frame.loaderId)
       const document = commit(
         state,

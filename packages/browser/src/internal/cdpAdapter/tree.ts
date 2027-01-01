@@ -321,6 +321,8 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   releaseReserved(state, page.id)
   if (page.ended) return
   page.ended = true
+  // `crashedTargets` can keep the page for some time
+  page.endedEarly = undefined
   state.endedPages.set(page.id, reason)
   if (reason._tag === "PageCrashed") {
     state.crashedTargets.set(page.targetId, page)
