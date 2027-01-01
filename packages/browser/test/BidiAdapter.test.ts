@@ -207,6 +207,7 @@ describe("the dedicated workers pages already had when BiDi connects", () => {
     readonly workers?: ReadonlyArray<string>
     readonly owned?: Readonly<Record<string, ReadonlyArray<string>>>
     readonly refused?: string
+    readonly disconnect?: boolean
     /** Ends while the realms are being read. */
     readonly ends?: string
   }) {
@@ -226,6 +227,10 @@ describe("the dedicated workers pages already had when BiDi connects", () => {
         }
         if (command.method === "script.getRealms") {
           const context = String(command.params!.context)
+          if (options.disconnect) {
+            yield* browser.lose("lost during worker lookup")
+            return
+          }
           asked.push(context)
           if (context === options.refused) {
             yield* browser.receive({ type: "error", id: command.id, error: "unknown error", message: "refused" })
@@ -267,6 +272,16 @@ describe("the dedicated workers pages already had when BiDi connects", () => {
     Effect.gen(function*() {
       const { reported } = yield* connect({ workers: ["W1", "W2"], owned: { C1: ["W1"], C2: ["W2"] } })
       assert.deepStrictEqual(reported(), [["W1.js", true], ["W2.js", true]])
+    }))
+
+  it.effect("fail the handshake if the connection is lost while reading the workers", () =>
+    Effect.gen(function*() {
+      const result = yield* Effect.result(connect({ workers: ["W1"], disconnect: true }))
+      assert.strictEqual(result._tag, "Failure")
+      if (result._tag !== "Failure") return
+      const error = result.failure
+      assert.strictEqual(error.reason._tag, "ConnectionFailed")
+      assert.include(error.message, "lost during worker lookup")
     }))
 
   it.effect("cost no script.getRealms where none was running", () =>
