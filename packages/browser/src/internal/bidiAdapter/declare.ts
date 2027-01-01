@@ -119,16 +119,12 @@ const recordKey = (state: State) => {
   return key
 }
 
-/** The secret a session's routing preload scripts find a document's shim with, made once per session. */
-const secrets = new WeakMap<State, string>()
-
 /**
  * Registers WebSocket routing's preload scripts, one for each scope, with the routes of that scope. A document
  * shares one routing holder among them, so the host reaches every route through it, whatever order they run in and
  * whichever registration they come from: a reconciliation adds the new scripts before it removes the old, so a
- * document created in between runs both. Each script asks the constructor of a shim already in the document for its
- * holder with a secret only the session's scripts hold, and installs a shim only if none answers; nothing is put on
- * the page global. Each then removes from the holder the routes the host no longer had when it was registered, so an
+ * document created in between runs both. Each declaration takes the holder of a shim already in the document, and
+ * installs a shim only if there is none (`Shim.join`). Each script then removes from the holder the routes the host no longer had when it was registered, so an
  * older script's run leaves none behind once the newer scripts have run.
  */
 const addRoutingScripts = Effect.fnUntraced(function*(
@@ -139,11 +135,6 @@ const addRoutingScripts = Effect.fnUntraced(function*(
   next: Array<State["preloads"][number]>,
   declaring?: Adapter.RegistrationId
 ) {
-  let secret = secrets.get(state)
-  if (secret === undefined) {
-    secret = `strider-routing:${crypto.randomUUID()}`
-    secrets.set(state, secret)
-  }
   const groups = new Map<string, Array<(typeof entries)[number]>>()
   for (const entry of entries) {
     if (entry.declaration.hostBridge === undefined) continue
@@ -165,10 +156,9 @@ const addRoutingScripts = Effect.fnUntraced(function*(
     const bindings = bridges.map((bridge, index) => `globalThis[${JSON.stringify(bridge.name)}] = sends[${index}];`)
       .join("\n")
     const body = routes.map((route) => route.declaration.source).join("\n")
-    const prologue = routing ? Shim.join(secret) : `let ${Shim.holder};`
     const epilogue = routing ? Shim.retain(live) : ""
     const add = state.send(Script.addPreloadScript({
-      functionDeclaration: `(...sends) => { ${prologue} ${bindings} ${body} ${epilogue} }`,
+      functionDeclaration: `(...sends) => { let ${Shim.holder}; ${bindings} ${body} ${epilogue} }`,
       arguments: bridges.map(HostBridge.channel),
       ...where
     }))

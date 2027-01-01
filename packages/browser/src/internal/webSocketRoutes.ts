@@ -31,6 +31,7 @@ import * as InitScripts from "./initScripts.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import * as Redaction from "./redaction.ts"
+import * as Restoration from "./restoration.ts"
 import * as Runtime from "./runtime.ts"
 import * as UrlPattern from "./urlPattern.ts"
 import * as Watchable from "./watchable.ts"
@@ -197,7 +198,9 @@ export const installation = (runtime: Runtime.Runtime, options: {
   /** How long, in milliseconds, the removal waits for the step under way. */
   readonly budget: number
 }) => {
-  let underWay: { readonly done: Deferred.Deferred<void>; readonly page: Model.PageEntry | undefined } | undefined
+  type Step = { readonly done: Deferred.Deferred<void>; readonly page: Model.PageEntry | undefined }
+  // Several where a page is restored while the registration's other documents are still being installed in
+  const underWay = new Set<Step>()
   let passed = false
   const report = (cause: Cause.Cause<unknown>) =>
     gone(Option.getOrUndefined(Cause.findErrorOption(cause)))
@@ -212,11 +215,15 @@ export const installation = (runtime: Runtime.Runtime, options: {
       Effect.suspend((): Effect.Effect<Option.Option<A>, E, R> => {
         if (!options.inForce()) return Effect.succeedNone
         const done = Deferred.makeUnsafe<void>()
-        underWay = { done, page }
+        const step = { done, page }
+        underWay.add(step)
         return send.pipe(
           Effect.asSome,
           Effect.tapCause((cause) => passed ? report(cause) : Effect.void),
-          Effect.ensuring(Deferred.succeed(done, undefined))
+          Effect.ensuring(Effect.suspend(() => {
+            underWay.delete(step)
+            return Deferred.succeed(done, undefined)
+          }))
         )
       }),
     /**
@@ -250,24 +257,92 @@ export const installation = (runtime: Runtime.Runtime, options: {
           )
       }).pipe(Operation.detached),
     /**
-     * Waits, for the removal, for the step under way, as long as for the reply to a command and no longer than
-     * `budget`, and not at all for a document with a dialog open, which can't answer under it. Gives the page of one
-     * that hasn't answered by then.
+     * Waits, for the removal, for each step under way, as long as for the reply to a command and no longer than
+     * `budget`, and not at all for a document with a dialog open, which can't answer under it. Gives the pages of
+     * those that haven't answered by then.
      */
     settled: Effect.gen(function*() {
-      const step = underWay
-      if (step === undefined) {
-        passed = true
-        return undefined
-      }
+      const stuck: Array<Model.PageEntry> = []
       const clock = yield* BrowserClock.CurrentClock
-      const blocked = step.page !== undefined && Option.isSome((yield* step.page.state.get).dialog)
-      const millis = blocked ? 0 : Math.min(options.budget, Duration.toMillis(yield* Protocol.CommandTimeout))
-      const answered = yield* Deferred.await(step.done).pipe(BrowserClock.timeoutOn(clock, millis))
+      yield* Effect.forEach([...underWay], (step) =>
+        Effect.gen(function*() {
+          const blocked = step.page !== undefined && Option.isSome((yield* step.page.state.get).dialog)
+          const millis = blocked ? 0 : Math.min(options.budget, Duration.toMillis(yield* Protocol.CommandTimeout))
+          const answered = yield* Deferred.await(step.done).pipe(BrowserClock.timeoutOn(clock, millis))
+          if (Option.isNone(answered) && step.page !== undefined) stuck.push(step.page)
+        }), { concurrency: "unbounded", discard: true })
       passed = true
-      return Option.isNone(answered) ? step.page : undefined
+      return stuck
     })
   }
+}
+
+/** What a registration has in a context's documents, which a page restored from the back/forward cache catches up on. */
+export interface Restorable {
+  readonly token: string
+  /** The page the registration is for, or none for the whole context. */
+  readonly page: Model.PageEntry | undefined
+  /** Puts the registration in place in a restored document of `page`, over whatever the document still has of it. */
+  readonly install: (page: Model.PageEntry, document: Target.DocumentId) => Effect.Effect<void, unknown>
+}
+
+interface Restores {
+  /** What the shims of this context's documents answer to, so that one is found in a restored document. */
+  readonly secret: string
+  /** The registrations in force, in the order they were made. */
+  readonly live: Set<Restorable>
+}
+
+const restores = new WeakMap<Model.ContextEntry, Restores>()
+
+/**
+ * Brings a restored page's documents up to the routes and observations registered now: those registered are put in
+ * place with a new reference and channel, in the order they were made, and then the others are removed.
+ */
+const catchUp = (runtime: Runtime.Runtime, { live, secret }: Restores) => (page: Model.PageEntry) =>
+  Effect.flatMap(page.state.get, (state) => {
+    const documents = [
+      ...(state.status._tag === "Open" ? [state.status.document.id] : []),
+      ...state.frames.flatMap((frame) => Option.toArray(frame.document))
+    ]
+    const report = (cause: Cause.Cause<unknown>) =>
+      gone(Option.getOrUndefined(Cause.findErrorOption(cause)))
+        ? Effect.void
+        : Handlers.report("Bringing a restored document's WebSockets up to date failed", cause)
+    const adapter = runtime.model.adapter
+    return Effect.forEach(documents, (document) =>
+      Effect.gen(function*() {
+        for (const each of live) {
+          if (each.page === undefined || each.page.id === page.id) {
+            yield* each.install(page, document).pipe(Effect.catchCause(report))
+          }
+        }
+        // After the installations, and read as it is sent, so that a removal made since the restore began is in it
+        const sweep = adapter.realm(document, { _tag: "Main" }).pipe(
+          Effect.flatMap((realm) =>
+            adapter.evaluate(realm, {
+              functionDeclaration: `() => { ${Shim.find(secret)}?.retain(${
+                JSON.stringify(Array.from(live, (each) => each.token))
+              }) }`,
+              arguments: [],
+              awaitPromise: false,
+              result: "value",
+              userActivation: false
+            })
+          )
+        )
+        yield* runtime.model.inPage(page, sweep).pipe(Effect.catchCause(report))
+      }), { concurrency: "unbounded", discard: true })
+  })
+
+/** The context's restore registry, made with its restore step the first time. */
+export const restoresOf = (runtime: Runtime.Runtime, entry: Model.ContextEntry): Restores => {
+  let found = restores.get(entry)
+  if (found === undefined) {
+    restores.set(entry, found = { secret: `strider-routing:${crypto.randomUUID()}`, live: new Set() })
+    Restoration.addStep(entry, catchUp(runtime, found))
+  }
+  return found
 }
 
 /**
@@ -456,7 +531,16 @@ export const register = <E, R>(
     // The shim matches as the route does, so it gets the same matcher
     const shimPattern = matcher
     const rank: Shim.Rank = page === undefined ? 0 : 1
-    const source = Shim.source(name, token, shimPattern, transport, rank, adapter.info.protocol === "bidi")
+    const restoring = restoresOf(runtime, entry)
+    const source = Shim.source(
+      name,
+      token,
+      shimPattern,
+      transport,
+      rank,
+      restoring.secret,
+      adapter.info.protocol === "bidi"
+    )
     const allocation = Allocation.make()
     const accounting = allocation.budget
     const connections = new Map<string, Connection>()
@@ -1183,6 +1267,8 @@ export const register = <E, R>(
       name,
       token,
       scope: bridgeScope,
+      // The shim takes the channel off `window`, and the restore step hands it the new one
+      reconnects: true,
       captured: (realm, handle, isAlive) =>
         Effect.suspend(() => {
           if (!accepting || destroying.has(realm) || isAlive?.() === false) {
@@ -1402,6 +1488,7 @@ export const register = <E, R>(
     const cleanup = Effect.gen(function*() {
       if (!live) return
       live = false
+      restoring.live.delete(restorable)
       const acknowledged = new Set<Target.RealmId>()
       const goneRealms = new Map<Target.RealmId, Target.CloseReason>()
       const removeFrom = Effect.fnUntraced(function*(realm: Target.RealmId) {
@@ -1448,8 +1535,7 @@ export const register = <E, R>(
       yield* Queue.clear(incoming)
       // Then so that no document opened from here on runs the script, and out of those that did meanwhile
       yield* unregister
-      const stuck = yield* installing.settled
-      if (stuck !== undefined) removal.gaveUp(stuck)
+      for (const stuck of yield* installing.settled) removal.gaveUp(stuck)
       // Listed after unregistering, so that a popup opened until then is among them
       yield* Runtime.announcedPages(runtime, declarationTarget)
       yield* removal.since(yield* pagesNow)
@@ -1462,6 +1548,62 @@ export const register = <E, R>(
     yield* registration.addFinalizer
     yield* intake
     yield* faultIntake
+    const installInto = (each: Model.PageEntry, document: Target.DocumentId, reconnect: string) =>
+      adapter.realm(document, { _tag: "Main" }).pipe(
+        Effect.flatMap((realm) => {
+          const evaluation = Effect.suspend(() => {
+            const old = shims.get(realm)
+            return adapter.evaluate(realm, {
+              functionDeclaration: `(old) => {
+                  const holder = old ?? ${Shim.join(restoring.secret)};
+                  ${reconnect}
+                  holder.add(${JSON.stringify(name)}, ${JSON.stringify(token)}, ${JSON.stringify(shimPattern)}, ${
+                JSON.stringify(transport)
+              }, ${rank});
+                  return holder;
+                }`,
+              arguments: old === undefined ? [] : [{ _tag: "Handle", handle: old.handle }],
+              awaitPromise: false,
+              result: "handle",
+              userActivation: false
+            })
+          }).pipe(
+            Effect.flatMap((result) =>
+              result._tag === "Value" && "handle" in result.value && result.value.handle !== undefined
+                ? Effect.as(
+                  installing.keep(realm, result.value.handle, bridge.captured(realm, result.value.handle)),
+                  true
+                )
+                : Effect.succeed(false)
+            )
+          )
+          return BoundedAdapter.following(
+            installing.step(evaluation, each).pipe(inTurnIn(entry, realm)),
+            "the call into the page",
+            runtime.model.scope
+          )
+        }),
+        Effect.mapError(mapped),
+        Effect.flatMap((installed) =>
+          Option.isNone(installed) || installed.value ? Effect.void : Effect.fail(
+            fail(
+              new Reason.BackendFailure({
+                kind: "Rejected",
+                method: "WebSocketRoute.install",
+                hint: "Installation did not return a handle"
+              })
+            )
+          )
+        ),
+        Effect.catch((error) => error._tag === "TargetGone" ? Effect.void : Effect.fail(error))
+      )
+    const restorable: Restorable = {
+      token,
+      page,
+      install: (each, document) =>
+        installInto(each, document, `holder.reconnect(${JSON.stringify(token)}, ${JSON.stringify(name)});`)
+    }
+    restoring.live.add(restorable)
     yield* Effect.gen(function*() {
       yield* installing.step(
         adapter.declare(declarationTarget, {
@@ -1487,53 +1629,7 @@ export const register = <E, R>(
         ]
         for (const document of documents) {
           if (!live) return
-          yield* adapter.realm(document, { _tag: "Main" }).pipe(
-            Effect.flatMap((realm) => {
-              const evaluation = Effect.suspend(() => {
-                const old = shims.get(realm)
-                return adapter.evaluate(realm, {
-                  functionDeclaration: `(old) => {
-                  const holder = old ?? (${Shim.install.toString()})();
-                  holder.add(${JSON.stringify(name)}, ${JSON.stringify(token)}, ${JSON.stringify(shimPattern)}, ${
-                    JSON.stringify(transport)
-                  }, ${rank});
-                  return holder;
-                }`,
-                  arguments: old === undefined ? [] : [{ _tag: "Handle", handle: old.handle }],
-                  awaitPromise: false,
-                  result: "handle",
-                  userActivation: false
-                })
-              }).pipe(
-                Effect.flatMap((result) =>
-                  result._tag === "Value" && "handle" in result.value && result.value.handle !== undefined
-                    ? Effect.as(
-                      installing.keep(realm, result.value.handle, bridge.captured(realm, result.value.handle)),
-                      true
-                    )
-                    : Effect.succeed(false)
-                )
-              )
-              return BoundedAdapter.following(
-                installing.step(evaluation, each).pipe(inTurnIn(entry, realm)),
-                "the call into the page",
-                runtime.model.scope
-              )
-            }),
-            Effect.mapError(mapped),
-            Effect.flatMap((installed) =>
-              Option.isNone(installed) || installed.value ? Effect.void : Effect.fail(
-                fail(
-                  new Reason.BackendFailure({
-                    kind: "Rejected",
-                    method: "WebSocketRoute.install",
-                    hint: "Installation did not return a handle"
-                  })
-                )
-              )
-            ),
-            Effect.catch((error) => error._tag === "TargetGone" ? Effect.void : Effect.fail(error))
-          )
+          yield* installInto(each, document, "")
         }
       }
     }).pipe(Effect.onError(() => remove))

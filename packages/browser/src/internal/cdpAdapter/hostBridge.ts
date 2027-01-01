@@ -280,10 +280,15 @@ export const prepare = Effect.fnUntraced(
                   for (const realm of known.values()) bridge.failed(realm)
                 },
                 onSuccess: ({ targetInfos }) => {
-                  const callback = targetInfos.some((info) => info.targetId === target.targetId)
-                    ? bridge.failed
-                    : bridge.ended
-                  for (const realm of known.values()) callback(realm)
+                  const listed = targetInfos.some((info) => info.targetId === target.targetId)
+                  // A realm that has gone, as a cached frame's with its session, has ended rather than failed
+                  const live = new Set(
+                    Array.from(state.realms.values()).flatMap((realm) => realm.ended ? [] : [realm.id])
+                  )
+                  for (const realm of known.values()) {
+                    if (listed && live.has(realm)) bridge.failed(realm)
+                    else bridge.ended(realm)
+                  }
                 }
               })
             )

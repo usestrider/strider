@@ -784,7 +784,8 @@ export interface HostBridge {
   readonly scope: Scope.Scope
   /**
    * Whether a document restored from the back/forward cache is given the channel again, where the restore cuts it off
-   * (BiDi). One whose page script takes the channel off `window` as it starts leaves this unset.
+   * (BiDi). The channel is put back on `window`, so a page script that takes it from there as it starts needs the
+   * host to hand it the new one as well, once the document is restored.
    * @default false
    */
   readonly reconnects?: boolean | undefined

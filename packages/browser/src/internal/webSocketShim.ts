@@ -1,9 +1,9 @@
 import type { Matcher } from "./urlPattern.ts"
 
 /**
- * Main-world constructor shim. This function is serialized; it must not close over host code. Given a secret,
- * constructing the shim's `WebSocket` with that secret returns the holder, so every preload script of the same
- * document that holds the secret shares it, without anything on the page global.
+ * Main-world constructor shim. This function is serialized; it must not close over host code. Given a secret, the
+ * shim answers `find`'s event of that name with its holder, so every script of the same document that holds the
+ * secret shares it, without anything on the page global.
  */
 export const install = (secret?: string) => {
   const global = globalThis as any
@@ -138,6 +138,67 @@ export const install = (secret?: string) => {
     emit(observer, { type: "ready", id: "" })
   }
   // Reports keep each socket's order, past the asynchronous reading of a Blob.
+  /**
+   * Gives a registration of a restored document the channel the host put back, and starts its limits afresh. A
+   * route's sockets from before the document was left are unknown to the host now: one still waiting for the handler
+   * is offered to it again, and one already decided ends as a native one the browser cut off does. One opened since
+   * may have been offered over a channel the restore cut, so it is offered again too; the host ignores a repeat.
+   */
+  const reconnect = (token: string, name: string) => {
+    const observer = observers.find((each) => each.token === token)
+    const route = routes.find((each) => each.token === token)
+    const each = observer ?? route
+    if (each === undefined) return
+    if (each.transport === "binding") {
+      if (typeof global[name] === "function") each.binding = global[name]
+      hide(name)
+    }
+    if (observer !== undefined) {
+      observer.lifecycle = 0
+      observer.lost = false
+      for (const state of watchedById.values()) state.flows.delete(token)
+      return
+    }
+    route!.failed = false
+    for (const socket of sockets.values()) {
+      if (P(socket).route !== route || socket.readyState === 3) continue
+      if (socket.stale) {
+        socket.stale = false
+        if (!socket.pending) {
+          socket.endTerminals()
+          P(socket).native?.close()
+          socket.readyState = 3
+          socket.fire("error", new global.Event("error"))
+          socket.closed(1006, "", false, false)
+          sockets.delete(socket.id)
+          continue
+        }
+        // The host that now hears of it grants it anew
+        P(socket).queues = { page: pool(), server: pool() }
+      }
+      if (socket.pending) emit(route!, { type: "create", id: socket.id, url: socket.url, protocols: socket.protocols })
+    }
+  }
+  /**
+   * A document restored from the back/forward cache: the sockets it had are from before, and no observation hears
+   * more of those it watched.
+   */
+  const restored = (event: any) => {
+    if (!event.persisted) return
+    for (const state of watchedById.values()) state.observers = []
+    watchedById.clear()
+    for (const socket of sockets.values()) socket.stale = true
+  }
+  const answer = (event: any) => {
+    event.detail.holder = holder
+  }
+  // Added again with each socket and command, as `document.open` drops a window's listeners
+  const listen = () => {
+    try {
+      addListener.call(global, "pageshow", restored)
+      if (secret !== undefined) addListener.call(global, secret, answer)
+    } catch {}
+  }
   const report = (state: Watched, message: any, to?: Array<(typeof observers)[number]>) => {
     state.chain = state.chain.then(async () => {
       const resolved = typeof message === "function" ? await message() : message
@@ -222,6 +283,7 @@ export const install = (secret?: string) => {
     return result
   }
   const watch = (native: any, url: string, protocols: Array<string>) => {
+    listen()
     const state: Watched = {
       id: `observed-${++watchedNext}`,
       observers: observers.slice(),
@@ -347,11 +409,12 @@ export const install = (secret?: string) => {
     nativeTerminals = Promise.resolve()
     nativeError = false
     nativeClosed = false
+    /** From before the document was last restored. */
+    stale = false
     terminalEnded = false
     terminalWait: (() => void) | undefined
     constructor(input: string | URL, protocols?: string | Array<string>) {
       super()
-      if (secret !== undefined && input === secret) return holder as any
       this.id = `${++next}`
       setState(this, { route: undefined, native: undefined, queues: { page: pool(), server: pool() } })
       const url = new global.URL(String(input), global.location.href)
@@ -388,6 +451,7 @@ export const install = (secret?: string) => {
       }
       this.url = url.href
       this.protocols = offered
+      listen()
       P(this).route = route
       // Rejected constructors keep no entry in the shim's lookup table.
       if (route.failed || pendingConstructors >= 16) {
@@ -535,6 +599,7 @@ export const install = (secret?: string) => {
     }
   }
   const dispatch = async (token: string, command: any) => {
+    listen()
     if (command.type === "observedLifecycle") {
       // The host acknowledges `count` lifecycle reports it took.
       const observer = observers.find((each) => each.token === token)
@@ -686,6 +751,7 @@ export const install = (secret?: string) => {
       activate()
       observe(...args)
     },
+    reconnect,
     /** Removes the routes and observers the host no longer has, which an earlier revision's preload script added. */
     retain: (tokens: Array<string>) => {
       for (const each of [...routes, ...observers]) {
@@ -699,6 +765,14 @@ export const install = (secret?: string) => {
   const nativeConstructor = global.Object.getOwnPropertyDescriptor(Native.prototype, "constructor")
   global.Object.defineProperty(Native.prototype, "constructor", { value: Mock, configurable: true, writable: true })
   global.WebSocket = Mock
+  listen()
+  if (secret !== undefined) {
+    // Each target keeps its listeners where the other loses them: `performance` through `document.open`, and the
+    // window where Firefox loads a same-origin document into its frame's first window, which gets a new `performance`
+    try {
+      addListener.call(global.performance, secret, answer)
+    } catch {}
+  }
   return Object.freeze(holder)
 }
 
@@ -717,9 +791,10 @@ export const source = (
   pattern: Matcher,
   transport: "binding" | "console",
   rank: Rank,
+  secret: string,
   bidi = false
 ) =>
-  `${holder} ??= (${install.toString()})();
+  `${holder} ??= ${join(secret)};
   ${
     bidi ?
       `globalThis[${JSON.stringify(name)}](${holder});` :
@@ -730,8 +805,14 @@ export const source = (
   },${rank});`
 
 /** An observation's preload script, as `source` writes a route's: it shares the realm's shim with every route. */
-export const observeSource = (name: string, token: string, transport: "binding" | "console", bidi = false) =>
-  `${holder} ??= (${install.toString()})();
+export const observeSource = (
+  name: string,
+  token: string,
+  transport: "binding" | "console",
+  secret: string,
+  bidi = false
+) =>
+  `${holder} ??= ${join(secret)};
   ${
     bidi ?
       `globalThis[${JSON.stringify(name)}](${holder});` :
@@ -742,17 +823,14 @@ export const observeSource = (name: string, token: string, transport: "binding" 
 /** Whether an init script's source is a route's, as `source` writes it. */
 export const isRoute = (script: string) => script.startsWith(`${holder} ??=`)
 
-/**
- * What a routing preload script declares its holder with: the one a shim already in the document answers to the
- * secret with, or a new shim that answers to it. A secret that isn't a URL makes the browser's own constructor
- * throw without connecting.
- */
-export const join = (secret: string) =>
-  `let ${holder} = (() => { try { const found = new globalThis.WebSocket(${
+/** The holder of the shim already in the document that answers to `secret`, or `undefined`. */
+export const find = (secret: string) =>
+  `(() => { const box = {}; for (const target of [globalThis.performance, globalThis]) { try { target.dispatchEvent(new globalThis.CustomEvent(${
     JSON.stringify(secret)
-  }); if (typeof found?.dispatch === "function") return found } catch {} return (${install.toString()})(${
-    JSON.stringify(secret)
-  }) })();`
+  }, { detail: box })) } catch {} if (box.holder) break } return box.holder })()`
+
+/** An expression for the document's holder: the one `find` gets, or a new shim's, which answers to `secret`. */
+export const join = (secret: string) => `(${find(secret)} ?? (${install.toString()})(${JSON.stringify(secret)}))`
 
 /** What a routing preload script ends with: only the routes the host has when it was registered stay. */
 export const retain = (tokens: ReadonlyArray<string>) => `${holder}.retain(${JSON.stringify(tokens)});`
