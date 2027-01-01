@@ -8142,12 +8142,18 @@ document.getElementById("form").addEventListener("submit", (event) => {
                   HttpServerResponse.text("answered", { headers: { "access-control-allow-origin": "*" } })
                 ))
               yield* page.goto(fixtureUrl(origin, `<iframe src="${outer}"></iframe>`), { waitUntil: "load" })
-              const added = page.frames.waitFor((tree) => tree.children[0]?.children[0]?.children.length === 1).pipe(
+              const added = page.frames.waitFor((tree) =>
+                tree.children[0]?.children[0]?.children.length === 1
+              ).pipe(
                 Deadline.within("1 second")
               )
               const heard = (text: string) =>
                 ConsoleMessage.history(page).pipe(
-                  Effect.map((history) => history.entries.filter((message) => message.text === text).length)
+                  Effect.map((history) =>
+                    history.entries.filter((message) =>
+                      message.text === text
+                    ).length
+                  )
                 )
               const once = (text: string) =>
                 heard(text).pipe(
@@ -8663,9 +8669,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() =>
-                  Reflect.get(window, "innerGlobal") ?? null
-                ),
+                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
                 null
               )
               assert.strictEqual(

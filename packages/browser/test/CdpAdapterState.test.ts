@@ -27257,10 +27257,19 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           targetInfo: { targetId: "child", type: "iframe", title: "", url: child, attached: true, parentFrameId: "T1" }
         })
         yield* addIframe(h, "inner", "child", "kept-child")
-        yield* hear(h, "inner", createdIn(9, "inner"))
         yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
         yield* h.restore
         yield* h.settle
+        // Held for the debugger until now, the added iframe loads after
+        yield* hear(
+          h,
+          "inner",
+          ["Page.frameNavigated", {
+            frame: { ...frameInfo("inner", "loader-inner", innerUrl), parentId: "child" },
+            type: "Navigation"
+          }],
+          createdIn(9, "inner")
+        )
         assert.deepStrictEqual(h.frames(), [child, innerUrl])
         yield* leave(h, "again-child")
         yield* hear(h, "inner", consoledIn(9, "inner 1", 10))
@@ -27274,24 +27283,23 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     run((h) =>
       Effect.gen(function*() {
         yield* restoredOnKept(h)
-        h.attaching.held = ["inner Page.getFrameTree"]
+        h.attaching.held = ["inner Runtime.enable"]
         yield* addIframe(h, "inner", "child", "kept-child")
         yield* hear(h, "inner", createdIn(9, "inner"))
-        const setup = yield* h.pendingRead
+        const enable = yield* h.pendingRead
         yield* leave(h, "again-child")
         yield* hear(h, "inner", consoledIn(9, "inner 1", 10))
         yield* goBack(h, "third-child")
-        yield* h.browser.receive({ id: setup, sessionId: "inner", result: { frameTree: node("inner", innerUrl) } })
-        yield* h.settle
-        // The read made as the iframe was cached again
-        yield* h.browser.receive({
-          id: yield* h.pendingRead,
-          sessionId: "inner",
-          result: { frameTree: node("inner", innerUrl) }
-        })
+        yield* h.browser.receive({ id: enable, sessionId: "inner", result: {} })
         yield* h.settle
         assert.deepStrictEqual(h.frames(), [child, innerUrl])
         assert.deepStrictEqual(withRealms(h), [["inner 1", true]])
+        // Set up by now, it is listed on the restore after too
+        yield* leave(h, "third-child")
+        yield* hear(h, "inner", consoledIn(9, "inner 2", 20))
+        yield* goBack(h, "fourth-child")
+        assert.deepStrictEqual(h.frames(), [child, innerUrl])
+        assert.deepStrictEqual(withRealms(h), [["inner 1", true], ["inner 2", true]])
       })
     ))
 

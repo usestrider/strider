@@ -334,7 +334,10 @@ const attached = (
       const frame = known ??
         (parentFrame === undefined ? undefined : addFrame(state, info.targetId, parentFrame, created))
       const under = created.page === undefined ? undefined : state.navigables.get(created.page.id)?.document?.loaderId
-      const target = { ...created, frame, attachedBy: parent, under }
+      // Under a session that may be kept through the cache, this one may be too (`keepAttached`), and Chromium reports
+      // its contexts only once
+      const contexts = parent?.contexts === undefined ? undefined : new Map<string, Deferrable>()
+      const target = { ...created, frame, attachedBy: parent, under, contexts }
       // Chromium's own attach of a restored iframe that was left alone
       const remembered = state.keptFrames.get(info.targetId)
       if (remembered !== undefined && remembered.arrived !== undefined) {
@@ -954,6 +957,39 @@ const endWorkers = (state: State, parent: TargetEntry) => {
 }
 
 /**
+ * Keeps each iframe Chromium attached under a target's kept session, as one the target's document added once restored.
+ * Chromium doesn't detach it as the page is left, so `keep` never sees it: its one session is both the one kept and the
+ * one whose detach says the iframe is gone. It is cached with the target, whose document it is in, whatever the page
+ * showed as it attached.
+ */
+const keepAttached = (state: State, target: TargetEntry, { loaderId, page }: KeptFrame) => {
+  for (const inside of state.targets.values()) {
+    if (inside.kind !== "iframe" || inside.attachedBy !== target || inside.kept !== undefined) continue
+    // One attached before the model listed its parent, as while the page's restore was yet to commit, was never given
+    // its frame, which the target's session has listed as its own since
+    const frame = inside.frame ?? state.frames.get(inside.targetId)
+    if (inside.frame === undefined && frame !== undefined) {
+      frame.owner = inside
+      Object.assign(inside, { frame })
+    }
+    const sessionId = inside.session.key as string
+    const kept: KeptFrame = {
+      page,
+      targetId: inside.targetId,
+      parentFrameId: frame?.parent?.frameId,
+      loaderId,
+      session: inside.session,
+      target: inside,
+      explicit: sessionId,
+      // Nothing is to be asked for
+      asked: true
+    }
+    Object.assign(inside, { kept, under: loaderId })
+    state.keptFrames.set(inside.targetId, kept)
+  }
+}
+
+/**
  * A restored iframe's idle session detached: its page was left again, or the iframe moved to its parent's renderer. The
  * kept session, still attached, isn't told of a page being left; for a move, its own detach follows.
  *
@@ -967,12 +1003,15 @@ const endWorkers = (state: State, parent: TargetEntry) => {
 const cacheAgain = (state: State, kept: KeptFrame) => {
   const target = kept.target
   if (target === undefined || target.ended || target.cached === true) return
+  // First, since a frame one of them has yet to be given isn't this session's to list
+  keepAttached(state, target, kept)
   // Before the iframes inside this one hand their frames to this session
   kept.frames = target.frame === undefined || target.frame.removed ? undefined : listedFrames(target, target.frame)
   // The iframes inside this one, at any depth, were left with it: those whose parent frame is this session's, which may
-  // be a same-site frame below this one. Each one's idle session is a child of this one's kept session, which Chromium
-  // doesn't detach as the page is left, so it has no signal of its own. The frame entries say whose the parent is even
-  // where the page's commit has removed the frames
+  // be a same-site frame below this one. Each one's sessions are children of this one's kept session, which Chromium
+  // doesn't detach as the page is left, so it has no signal of its own: neither one kept before, whose idle session
+  // stays, nor one attached since, which has no entry yet. The frame entries say whose the parent is even where the
+  // page's commit has removed the frames
   for (const inside of state.keptFrames.values()) {
     if (inside.target?.frame?.parent?.owner === target) cacheAgain(state, inside)
   }
