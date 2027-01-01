@@ -27293,6 +27293,133 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  /** A traversal starts and the iframe is attached again, with the page's session yet to clear its contexts. */
+  const traversalBegun = Effect.fnUntraced(function*(h: Harness) {
+    yield* cached(h)
+    h.trees.held = true
+    yield* h.emit("Page.frameStartedNavigating", {
+      frameId: "T1",
+      loaderId: "traversal",
+      url,
+      navigationType: "historyDifferentDocument"
+    })
+    yield* h.emit("Target.attachedToTarget", {
+      sessionId: "again-child",
+      waitingForDebugger: false,
+      targetInfo: { targetId: "child", type: "iframe", title: "", url: child, attached: true, parentFrameId: "T1" }
+    })
+  })
+  /** The iframe's pageshow logs, and its session ends. */
+  const endedAfterLogging = Effect.fnUntraced(function*(h: Harness, moved?: string) {
+    yield* h.emit("Runtime.executionContextCreated", context(7, "child"), "kept-child")
+    yield* h.emit("Runtime.consoleAPICalled", consoleCall("leaving", 7, 2), "kept-child")
+    if (moved !== undefined) {
+      yield* h.emit("Page.frameStartedNavigating", {
+        frameId: "child",
+        loaderId: "moved",
+        url: moved,
+        navigationType: "differentDocument"
+      }, "kept-child")
+    }
+    yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
+  })
+  const restored = Effect.fnUntraced(function*(h: Harness) {
+    yield* h.restore
+    yield* h.settle
+    yield* h.answerTree
+  })
+
+  it.live("lists the move of an iframe that ends before the page clears contexts, after what it logged", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* traversalBegun(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        yield* endedAfterLogging(h, moved)
+        yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        h.trees.current = tree()
+        yield* restored(h)
+        const start = h.facts.slice(since).find((fact) => fact._tag === "NavigationStarted" && fact.url === moved)
+        if (start?._tag !== "NavigationStarted") return assert.fail("no pending navigation for the move")
+        const ends = () =>
+          h.facts.slice(since).filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === start.navigation)
+        assert.strictEqual(ends().length, 0)
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "moved", moved), parentId: "T1" },
+          type: "Navigation"
+        })
+        yield* h.emit("Runtime.executionContextCreated", context(8, "child"))
+        yield* h.emit("Runtime.consoleAPICalled", consoleCall("moved", 8, 10))
+        yield* h.settle
+        assert.strictEqual(ends().length, 1)
+        assert.deepStrictEqual(h.messages(), ["leaving", "moved"])
+      })
+    ))
+
+  it.live("reports at once what the leaving page logs after an iframe ends before it clears contexts", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* h.emit("Runtime.executionContextCreated", context(1, "T1"))
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "traversal",
+          url,
+          navigationType: "historyDifferentDocument"
+        })
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "again-child",
+          waitingForDebugger: false,
+          targetInfo: { targetId: "child", type: "iframe", title: "", url: child, attached: true, parentFrameId: "T1" }
+        })
+        yield* endedAfterLogging(h)
+        yield* h.emit("Runtime.consoleAPICalled", consoleCall("page", 1, 3))
+        yield* h.settle
+        assert.deepStrictEqual(h.messages(), ["page"])
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        h.trees.current = tree()
+        yield* restored(h)
+        assert.deepStrictEqual(h.messages(), ["page", "leaving"])
+      })
+    ))
+
+  it.live("reports nothing of an iframe that ends before a traversal is aborted", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* traversalBegun(h)
+        yield* endedAfterLogging(h)
+        yield* h.emit("Network.loadingFailed", {
+          requestId: "traversal",
+          type: "Document",
+          timestamp: 1,
+          errorText: "net::ERR_ABORTED"
+        })
+        yield* h.emit("Page.frameStoppedLoading", { frameId: "T1" })
+        yield* h.settle
+        assert.deepStrictEqual(h.ended().slice(-1), ["Failed"])
+        assert.deepStrictEqual(h.messages(), [])
+        yield* goBack(h, "third-child")
+        h.trees.current = tree()
+        yield* h.answerTree
+        assert.deepStrictEqual(h.messages(), [])
+      })
+    ))
+
+  it.live("reports what an iframe logged that ends before a restore commits with no contexts cleared", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* traversalBegun(h)
+        yield* endedAfterLogging(h)
+        assert.deepStrictEqual(h.messages(), [])
+        h.trees.current = tree()
+        yield* restored(h)
+        assert.deepStrictEqual(h.messages(), ["leaving"])
+      })
+    ))
+
   it.live("reports what a kept iframe logged, threw, and had logged for it before it moved, ahead of what follows", () =>
     run((h) =>
       Effect.gen(function*() {
