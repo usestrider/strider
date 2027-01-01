@@ -27778,6 +27778,30 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("keeps a new call with no context when only the first call of its time was forgotten", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const first = consoled("first", 5)
+        const other = [first[0], { ...consoled("other", 5)[1], executionContextId: 9 }] as const
+        const isolated = ["Runtime.executionContextCreated", {
+          context: {
+            ...context(9, "child").context,
+            name: "extension",
+            auxData: { frameId: "child", isDefault: false, type: "isolated" }
+          }
+        }] as const
+        yield* reportedThenLeft(h, false, first, isolated, other)
+        // The next page pushes the first call out of the last 10,000, but their shared time remains.
+        const more = Array.from({ length: 9_999 }, (_, i) => consoled("away", i + 6))
+        yield* hear(h, "P", ["Runtime.executionContextCreated", context(7, "T1")], ...more)
+        while (h.messages().length < more.length + 2) yield* h.settle
+        // The last call came in pagehide after the iframe's session detached.
+        h.attaching.replays["again-child Runtime.enable"] = [created, isolated, first, other, gone("hidden", 5)]
+        yield* goBack(h)
+        assert.include(h.messages().slice(more.length + 2), "hidden")
+      })
+    ))
+
   it.live("reports a call sent with no context as the page's, with no realm or frame", () =>
     run((h) =>
       Effect.gen(function*() {
