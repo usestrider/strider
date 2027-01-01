@@ -15,7 +15,7 @@ import * as Sizes from "../requestSizes.ts"
 import * as Timing from "../requestTiming.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
-import { bytesOf, fieldsOf, headersOf, resourceType } from "./mapping.ts"
+import { bytesOf, fieldsOf, headersOf, reportedUrl, resourceType } from "./mapping.ts"
 import { dropHeld, settleDataResponse, settleDropped } from "./navigation.ts"
 import { continued, pause, requestSnapshot, settled } from "./obligations.ts"
 import {
@@ -193,7 +193,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const snapshot = new NetworkRequest.NetworkRequest({
         hop: request.hop,
         method: Kit.methodOf(data.method),
-        url: Urls.reportedSent(data.url),
+        url: Urls.reportedSent(reportedUrl(data)),
         ...HeaderFields.of(fieldsOf(data.headers)),
         resourceType: resourceType(data),
         initiator: navigable === undefined
@@ -244,7 +244,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       request.fromCache = params.response.fromCache
       const response = new NetworkResponse.NetworkResponse({
         hop: request.hop,
-        url: Urls.reportedSent(params.response.url),
+        url: Urls.reportedSent(reportedUrl(params.request, params.response.url)),
         status: Math.min(599, Math.max(100, params.response.status || 200)) as NetworkResponse.StatusCode,
         statusText: params.response.statusText,
         httpVersion: Option.fromUndefinedOr(params.response.protocol || undefined),

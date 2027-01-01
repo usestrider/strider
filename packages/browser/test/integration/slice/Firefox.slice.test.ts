@@ -46,8 +46,8 @@ import { storageReplacement } from "./storageReplacement.ts"
 import { styleTags } from "./styleTags.ts"
 import { tooling } from "./tooling.ts"
 import { toolkit } from "./toolkit.ts"
-import { webSocketHandshake } from "./webSocketHandshake.ts"
 import { webauthn } from "./webauthn.ts"
+import { webSocketHandshake } from "./webSocketHandshake.ts"
 import { webSocketRestore } from "./webSocketRestore.ts"
 
 // This file's Firefox writes the crash reports of a content process it kills, kept when a test fails

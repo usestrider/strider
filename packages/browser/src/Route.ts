@@ -800,6 +800,7 @@ export interface FromHarOptions {
  * - Its response is fulfilled as recorded, a redirect as a redirect. The body is replayed decoded, so the headers
  *   that describe its encoding or length are dropped, as is a `Set-Cookie` whose value the export redacted.
  * - An entry that failed without a response fails the request.
+ * - An entry answered 101, a WebSocket's handshake, answers no request, as a route can't switch protocols.
  * - A request no entry matches is aborted, or falls through with `notFound: "fallthrough"`.
  * - The route's pattern decides which requests the HAR answers.
  *

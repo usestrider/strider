@@ -140,7 +140,10 @@ export const webSocketHandshake = (name: "Firefox", backend: Layer.Layer<Browser
           )
           const page = yield* SharedContext.newPage
           yield* page.goto(served.http)
-          yield* page.route("**/ws", yield* Route.fromHar(har, { notFound: "fallthrough" }).pipe(Effect.provide(NodeFileSystem.layer)))
+          yield* page.route(
+            "**/ws",
+            yield* Route.fromHar(har, { notFound: "fallthrough" }).pipe(Effect.provide(NodeFileSystem.layer))
+          )
           assert.isTrue(yield* page.evaluateInMainWorld(opens, `${served.ws}/ws`))
           const requests = (yield* NetworkRequest.history(page)).entries
             .filter((request) => request.resourceType === "webSocket")
