@@ -9560,7 +9560,7 @@ describe("CDP iframes handed back to their page's session", () => {
     Effect.gen(function*() {
       const harness = yield* setup()
       const child = yield* harness.moving
-      harness.commits("child", "T1", child)
+      harness.commits("child", "T1", child, "document")
       yield* harness.delivered
       assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.disable"])
     }).pipe(Effect.scoped))
@@ -20156,7 +20156,7 @@ describe("CDP carried header lifetime", () => {
     })
     /** The frame moves, and the browser's session waits for the request's redirects. */
     const moving = Effect.suspend(() => {
-      state.moves.set("T1", { target, page, done: true, loader: "moved", waiting: new Map([["R", "T1"]]) })
+      state.moves.set("T1", { target, page, done: true, opened: 0, loader: "moved", waiting: new Map([["R", "T1"]]) })
       Moving.sync(state)
       return settle
     })

@@ -24,6 +24,8 @@ export interface Move {
   done: boolean
   /** The new document's loader id, which is its request's network id. */
   readonly loader: string
+  /** When the document request's pause was received: what the iframe's session said before isn't about this move. */
+  readonly opened: number
   /**
    * The new document's and its frames' requests reported before the parent's session intercepted the document, and not
    * yet answered or ended, each with its frame's id. They were made under the old loaders, as are their redirects, so
@@ -103,7 +105,12 @@ const ownerOf = (state: State, frameId: string, move: Move): TargetEntry | undef
 }
 
 /** A pause on a page's or frame's own session: remembers it, and opens a move for an iframe's own document. */
-export const ownPause = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams): void => {
+export const ownPause = (
+  state: State,
+  target: TargetEntry,
+  params: Fetch.RequestPausedParams,
+  received: number
+): void => {
   if (params.responseStatusCode !== undefined || params.responseErrorReason !== undefined) return
   if (
     target.kind === "iframe" && target.page !== undefined && params.resourceType === "Document" &&
@@ -116,6 +123,7 @@ export const ownPause = (state: State, target: TargetEntry, params: Fetch.Reques
       page: target.page,
       done: false,
       loader: params.networkId,
+      opened: received,
       waiting: new Map(),
       unlisted: target.cached === true && target.kept !== undefined
         ? { page: target.page, parent: target.kept.parentFrameId, under: target.kept.loaderId }
@@ -187,18 +195,18 @@ export const settled = (state: State, frameId: string): void => {
   sync(state)
 }
 
-/** The frame committed in a session of its own, so it moved nowhere the parent's session has to reach. */
-export const stayed = (state: State, frameId: string): void => {
+/**
+ * The iframe's own session reported a commit in it, so it went nowhere the parent's session has to reach. Only the
+ * commit of a move's own document ends the move. A cached session's commit is heard, and folds again as the iframe is
+ * listed, which can be after a later load has opened a move.
+ */
+export const committed = (state: State, frameId: string, loaderId: string): void => {
   state.handedBackUnlisted.delete(frameId)
-  if (state.moves.delete(frameId)) sync(state)
+  if (state.moves.get(frameId)?.loader === loaderId) end(state, frameId)
 }
 
-/**
- * The session kept for a cached iframe said its frame committed. The commit is folded only once the iframe is listed,
- * and the new document's, unlike the cached one's restore, ends the move at once.
- */
-export const committedCached = (state: State, frameId: string, loaderId: string): void => {
-  if (state.moves.get(frameId)?.loader === loaderId) stayed(state, frameId)
+const end = (state: State, frameId: string): void => {
+  if (state.moves.delete(frameId)) sync(state)
 }
 
 /** A frame that was never listed was removed. */
@@ -224,11 +232,13 @@ export const dropUnlisted = (state: State, page: PageEntry, under?: string): voi
   sync(state)
 }
 
-/** The iframe's own session saw its navigation end with nothing committed, so it stays where it was. */
-export const stopped = (state: State, target: TargetEntry, frameId: string): void => {
+/**
+ * The iframe's own session saw its navigation end with nothing committed, so it stays where it was. The report names no
+ * load, and folds again as `committed`'s does, so it ends only a move opened before it was received.
+ */
+export const stopped = (state: State, target: TargetEntry, frameId: string, received: number): void => {
   const move = state.moves.get(frameId)
+  if (move?.target !== target || received < move.opened) return
   // A cached iframe that isn't listed has no owner, and the load its own session reports is its own
-  if (move?.target === target && (state.frames.get(frameId)?.owner ?? (move.unlisted && target)) === target) {
-    stayed(state, frameId)
-  }
+  if ((state.frames.get(frameId)?.owner ?? (move.unlisted && target)) === target) end(state, frameId)
 }

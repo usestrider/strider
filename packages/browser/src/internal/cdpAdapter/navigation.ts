@@ -212,12 +212,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
     })
     .on(Page.frameStoppedLoading, function stopped(params, event) {
-      if (event.target?.cached === true) Moving.stopped(event.state, event.target, params.frameId)
+      if (event.target?.cached === true) Moving.stopped(event.state, event.target, params.frameId, event.received)
       if (keepUntilRestored(params, event, stopped, { frame: params.frameId })) return
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
       if (frame === undefined) return keepUnlisted(params, event, stopped, { frame: params.frameId })
-      if (event.target !== undefined) Moving.stopped(state, event.target, params.frameId)
+      if (event.target !== undefined) Moving.stopped(state, event.target, params.frameId, received)
       // A frame stops loading once no navigation request is left on it, so one a newer navigation replaced has
       // already ended. A document request aborted before any response, as for a URL whose scheme the browser
       // won't load, then ended its navigation. A download is decided from a response, so it isn't one of these.
@@ -242,7 +242,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Page.frameNavigated, function navigated(params, event) {
       if (event.target?.cached === true && event.target.targetId === params.frame.id) {
-        Moving.committedCached(event.state, params.frame.id, params.frame.loaderId)
+        Moving.committed(event.state, params.frame.id, params.frame.loaderId)
       }
       if (keepUntilRestored(params, event, navigated, { frame: params.frame.id, commits: params.frame.loaderId })) {
         return
@@ -287,7 +287,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         )
       }
       // A frame that committed in a session of its own moved nowhere the parent's session has to reach
-      if (target.kind === "iframe" && target.frame?.frameId === f.id) Moving.stayed(state, f.id)
+      if (target.kind === "iframe" && target.frame?.frameId === f.id) Moving.committed(state, f.id, f.loaderId)
       // A page left again takes the iframes its restore had yet to list
       if (frame.parent === undefined) Moving.dropUnlisted(state, frame.page, f.loaderId)
       // The page's commit ends the incoming document's lead
