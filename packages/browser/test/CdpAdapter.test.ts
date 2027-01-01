@@ -5778,6 +5778,13 @@ describe("Chromium screenshot viewport containment", () => {
         { ...clip, scale: 1 }
       ],
       [
+        // Here the visual viewport, which isn't floored, is half a device pixel past the layout viewport
+        "a left-to-right page scrolled far down at a device pixel ratio of 1.25",
+        scrolled({ layout: [0, 12499352], visual: [0, 9999482], size: [488, 500], deviceWidth: 610 }),
+        { clip },
+        { ...clip, scale: 1 }
+      ],
+      [
         // Under Chromium's fractional scroll offsets, which the raw layout viewport floors
         "a left-to-right page at a fractional scroll",
         scrolled({ layout: [33, 40], visual: [33.7, 40.7], size: [500, 500] }),
@@ -5828,6 +5835,40 @@ describe("Chromium screenshot viewport containment", () => {
         yield* Fiber.join(pending)
       }).pipe(onTestClock))
   }
+
+  // CSS positions are 32-bit floats, so the farther a page is scrolled, the more device pixels they are off by
+  it.effect("measures a long way from the scrollable area's edge at a device pixel ratio of 1.1", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(true)
+      const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+      assert(ready._tag === "PageReady")
+      const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+        format: "png",
+        quality: Option.none(),
+        fullPage: false,
+        scale: "device",
+        omitBackground: false,
+        clipScale: 1,
+        clip: Option.some(clip)
+      }))
+      const layout = yield* Queue.take(h.preparation)
+      yield* h.browser.receive({
+        id: layout.id,
+        sessionId: layout.sessionId,
+        result: scrolled({
+          layout: [0, 412433],
+          visual: [0, -1624560.875],
+          size: [484.5454406738281, 500],
+          deviceWidth: 533
+        })
+      })
+      yield* replyScreenshotGeometry(h)
+      const capture = yield* Queue.take(h.captures)
+      // 2199450 device pixels
+      assert.approximately((capture.params?.clip as { y: number }).y, clip.y + 1999499.94, 0.1)
+      yield* replyCapture(h.browser, capture)
+      yield* Fiber.join(pending)
+    }).pipe(onTestClock))
 
   // A Chromium that no longer sends the deprecated fields
   const { layoutViewport: _layout, visualViewport: _visual, ...undeprecated } = metrics
