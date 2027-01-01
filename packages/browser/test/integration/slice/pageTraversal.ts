@@ -1,7 +1,7 @@
 /** `history.back()` and `history.forward()` a page calls itself, restoring documents from the back/forward cache. */
 import { assert } from "@effect/vitest"
 import type { Page } from "@usestrider/browser"
-import { PageNavigation } from "@usestrider/browser"
+import { Deadline, PageNavigation } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import { site } from "../adapter/harness.ts"
 import { leaveFromPage } from "./leaveFromPage.ts"
@@ -103,6 +103,34 @@ export const pageTraversal = <R>(
       timeout
     )
   }
+
+  it.effect(
+    "follows history.back() when the page sets location.href in the same turn",
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin, requested } = yield* site
+        const page = yield* newPage
+        const first = `${origin}/hello`
+        yield* page.goto(first, { waitUntil: "load" })
+        yield* page.evaluateInMainWorld(() => {
+          addEventListener("pageshow", (event) => {
+            if (event.persisted) void fetch("/shown")
+          })
+        })
+        yield* leaveFromPage(page, `${origin}/child`)
+        yield* page.evaluateInMainWorld(() => {
+          setTimeout(() => {
+            history.back()
+            location.href = "/landed"
+          })
+        })
+        // The server sees the cached document running again even if Firefox reports no commit.
+        yield* requested("/shown").pipe(Effect.timeout("5 seconds"))
+        yield* page.url.waitFor((url) => url === first).pipe(Deadline.within("5 seconds"))
+        assert.strictEqual(yield* page.evaluate(() => location.href), first)
+      })),
+    timeout
+  )
 
   it.effect(
     "supersedes a goto the page's own history.back() overtakes",
