@@ -382,6 +382,8 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
 type LaunchOptions = Adapter.ConnectOptions & {
   readonly exited?: Effect.Effect<unknown, unknown> | undefined
   readonly launched?: Launch.Launched | undefined
+  /** Internal timer seam, passed to the protocol client (`ProtocolClient.Options`). */
+  readonly replyClock?: Clock.Clock | undefined
 }
 
 /**
@@ -397,12 +399,7 @@ type LaunchOptions = Adapter.ConnectOptions & {
 export const connect = Effect.fnUntraced(
   function*(
     transport: Transport.Transport,
-    options: Adapter.ConnectOptions & {
-      readonly exited?: Effect.Effect<unknown, unknown> | undefined
-      readonly launched?: Launch.Launched | undefined
-      /** Internal timer seam, passed to the protocol client (`ProtocolClient.Options`). */
-      readonly replyClock?: Clock.Clock | undefined
-    }
+    options: LaunchOptions
   ) {
     const cleanupScope = yield* Effect.scope
     const buffer = yield* Kit.makeFactBuffer(options.sink)
