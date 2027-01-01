@@ -76,6 +76,26 @@ describe("Firefox adapter, BiDi only", () => {
                 result: "handle",
                 userActivation: false
               })
+            // Pass the same nodes back by their shared ids, both directly and inside the two DOM collections.
+            const nodes = yield* adapter.evaluate(realm, {
+              functionDeclaration:
+                "() => [document.documentElement, document.querySelectorAll('html'), document.children]",
+              arguments: [],
+              awaitPromise: false,
+              result: "value",
+              userActivation: false
+            })
+            assert(nodes._tag === "Value" && nodes.value.type === "array")
+            for (const key of ["ordinary", "constructor"]) {
+              const same = yield* call(
+                `(arg) => {
+                  const [node, list, collection] = arg.${key}
+                  return node === document.documentElement && list[0] === node && collection[0] === node
+                }`,
+                [{ _tag: "Value", value: { type: "object", value: [[key, nodes.value]] } }]
+              )
+              assert.deepStrictEqual(same, { _tag: "Value", value: { type: "boolean", value: true } }, key)
+            }
             // A released handle isn't sent as an empty reference
             const held = yield* call("() => ({ answer: 42 })")
             assert(held._tag === "Value" && held.value.type === "object" && held.value.handle !== undefined)

@@ -104,7 +104,7 @@ export const add = (
         new Declaration.TimingUnsupported({
           needed: "beforeAuthorScript",
           hint:
-            "Attached Chromium does not pause new popups; use bestEffort if weaker timing is acceptable, or register on an existing page for its later documents"
+            "Attached Chromium does not pause every new popup or tab; use bestEffort if weaker timing is acceptable, or register on an existing page for its later documents"
         })
       ))
     }

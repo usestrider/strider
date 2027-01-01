@@ -858,8 +858,13 @@ const applyCache = (state: State, target: TargetEntry) => {
 // past the removal's own wait, and the add in place of the removed script waits until it is answered.
 const scriptLock = (target: TargetEntry) => target.scriptLock ??= Semaphore.makeUnsafe(1)
 
-const applyScripts = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry) {
-  const write = scriptLock(target).withPermits(1)(writeScripts(state, target, page)).pipe(
+export const applyScripts = Effect.fnUntraced(function*(
+  state: State,
+  target: TargetEntry,
+  page: PageEntry,
+  runImmediately?: boolean
+) {
+  const write = scriptLock(target).withPermits(1)(writeScripts(state, target, page, undefined, runImmediately)).pipe(
     Operation.detached
   )
   // A connection already tearing down cannot own a new fiber; its commands end with its transport.
@@ -914,7 +919,20 @@ const removeScript = (target: TargetEntry, identifier: string, key?: string) =>
 // Chromium has no command that replaces a script, and a document created between a removal and an add would get
 // neither. So the new bundle is added before the old one is removed, and a document that runs both runs each script
 // once, as shared bundles do.
-const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry, setup?: Setup) {
+//
+// `Page.addScriptToEvaluateOnNewDocument` reaches only documents made after it, and a new tab has its blank document,
+// main world included, before its setup reaches it, even paused. So a page target's first configuration also runs each
+// script in that document (`runImmediately`). On a page that isn't held, that write comes after the initial sync
+// (`targets.ts`): a script runs as it is added, and may wait on a pause the sync holds. A later write doesn't pass
+// `runImmediately`, since an init script added to a page is for its later documents, and neither does a frame's: one
+// paused has no document, and would answer only once it resumes.
+const writeScripts = Effect.fnUntraced(function*(
+  state: State,
+  target: TargetEntry,
+  page: PageEntry,
+  setup?: Setup,
+  runImmediately = false
+) {
   const bundles = state.registry.bundles(placement(page), true)
   // No removal depends on another, so each is sent whatever becomes of the rest, all at once, and the first failure
   // is the write's
@@ -949,6 +967,7 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
     const previous = target.scripts.get(key)
     const command = Page.addScriptToEvaluateOnNewDocument({
       source: bundle.source,
+      ...(runImmediately ? { runImmediately } : {}),
       ...(bundle.world._tag === "Isolated" ? { worldName: WorldNames.wire(state.worlds, bundle.world.name) } : {})
     })
     const record = (identifier: string) => {
@@ -1830,7 +1849,13 @@ export const configureWorker = (
   ]
 }
 
-/** What a new page or frame gets before its scripts run: the declarations in force for its page. */
+/**
+ * What a new page or frame gets before its scripts run: the declarations in force for its page. The bundles are
+ * written last. In a new page's blank document each runs as it is added (`writeScripts`), so everything a script
+ * can set off, such as a request a route is to see, has to be in force by then. A page that isn't held for the
+ * debugger gets none here: its events are held while this runs, a pause its script waits on with them, so the gate
+ * writes them once its sync is over (`targets.ts`).
+ */
 export const configureTarget = Effect.fnUntraced(
   function*(state: State, target: TargetEntry, page: PageEntry, setup?: Setup) {
     if (setup === undefined) {
@@ -1924,11 +1949,8 @@ export const configureTarget = Effect.fnUntraced(
         })
       ], { concurrency: "unbounded", discard: true })
     }
-    if (setup === undefined) yield* applyScripts(state, target, page)
-    else {
-      yield* scriptLock(target).takeScoped(1)
-      yield* writeScripts(state, target, page, setup)
-    }
+    // Taken here and written under last, so a script declared from here on waits for the gate to end
+    if (setup !== undefined) yield* scriptLock(target).takeScoped(1)
     yield* eitherSession(applyIntercepts(state, target, page, setup?.send))
     if (setup === undefined) yield* keepBodies(state, target, placement(page))
     else {
@@ -1946,7 +1968,12 @@ export const configureTarget = Effect.fnUntraced(
       const command = Page.setInterceptFileChooserDialog({ enabled: true })
       yield* setup === undefined ? liveRenderer(target)(command) : setup.send(command)
     }
-    if (setup === undefined) target.configured = true
+    // A page target is configured once, so this, or the gate's write after its sync, is its first write of scripts
+    if (setup !== undefined) yield* writeScripts(state, target, page, setup, target.kind === "page")
+    else if (target.kind !== "page") {
+      yield* applyScripts(state, target, page)
+      target.configured = true
+    }
   }
 )
 

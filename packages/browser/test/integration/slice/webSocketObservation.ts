@@ -529,7 +529,7 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
           Effect.gen(function*() {
             const { origin } = yield* site
             const page = yield* Browser.newPage()
-            // A context's script can't run before the page's own scripts on WebKit or an attached Chromium
+            // A context's script isn't guaranteed to run before the page's own scripts on WebKit or an attached Chromium
             const recording = yield* Har.record(page.context, {
               content: "embed",
               webSocketFrames: { implementation: "script", timing: "bestEffort" }

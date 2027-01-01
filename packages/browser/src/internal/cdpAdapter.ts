@@ -129,7 +129,9 @@ export const capabilities = (
         ownership === "launched" ? "supported" : "unsupported",
         ownership === "launched"
           ? []
-          : ["Chromium pauses popups only browser-wide, so an attached browser's popups aren't paused"]
+          : [
+            "Chromium pauses popups only browser-wide, so an attached browser isn't asked to: it holds only those that can access their opener"
+          ]
       ),
       entry("input.native", "supported"),
       entry("upload.folders", "supported", [
