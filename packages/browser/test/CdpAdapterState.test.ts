@@ -27271,11 +27271,24 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           createdIn(9, "inner")
         )
         assert.deepStrictEqual(h.frames(), [child, innerUrl])
+        // A log entry names no context: it is about its session's frame
+        yield* hear(h, "inner", entry("blocked", 9))
+        const inner = h.facts.flatMap((fact) =>
+          fact._tag === "DocumentCommitted" && fact.url === innerUrl ? [fact.navigable] : []
+        )
+        assert.deepStrictEqual(
+          h.facts.flatMap((fact) =>
+            fact._tag === "ConsoleMessage" && fact.message.text === "blocked"
+              ? [Option.getOrUndefined(fact.message.frame)]
+              : []
+          ),
+          [inner.at(-1)]
+        )
         yield* leave(h, "again-child")
         yield* hear(h, "inner", consoledIn(9, "inner 1", 10))
         yield* goBack(h, "third-child")
         assert.deepStrictEqual(h.frames(), [child, innerUrl])
-        assert.deepStrictEqual(withRealms(h), [["inner 1", true]])
+        assert.deepStrictEqual(withRealms(h), [["blocked", false], ["inner 1", true]])
       })
     ))
 
