@@ -3,13 +3,18 @@
  * document takes the interception of the iframe's own session, which ends with the move, and the parent's reaches it
  * only once sent after its commit. Until then the browser's session intercepts, from the pause of the iframe's
  * document request on: it sees every page's requests, and continues those that aren't the moved frame's.
+ *
+ * An iframe can move while its page is being restored, before the restore has listed it: its document request pauses
+ * on the session kept for it, and its frame is known only by that session's record (`KeptFrame`). A move opened then
+ * routes the frame's requests through its parent's session. As the session ends, `State.handedBackUnlisted` records
+ * that the frame went back to its parent, for the commit there to read once something has listed it.
  */
 import * as Effect from "effect/Effect"
 import * as Fetch from "../../cdp/Fetch.ts"
 import type * as Network from "../../cdp/Network.ts"
 import * as Protocol from "../../protocol/Protocol.ts"
 import * as Urls from "../urls.ts"
-import { type FrameEntry, type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
+import { type PageEntry, placement, type State, type TargetEntry } from "./state.ts"
 
 export interface Move {
   /** The iframe's session when its document request paused. */
@@ -25,6 +30,17 @@ export interface Move {
    * only the browser's session pauses them.
    */
   readonly waiting: Map<string, string>
+  /** For an iframe not listed since the restore that brought it back, until it is. */
+  unlisted?: Unlisted | undefined
+}
+
+/** Where an iframe a restore has yet to list belongs. */
+export interface Unlisted {
+  readonly page: PageEntry
+  /** The frame it is a child of. */
+  readonly parent: string | undefined
+  /** The loader of the page's document the iframe is in, which the restore commits again. */
+  readonly under: string | undefined
 }
 
 const patterns = (state: State, page: PageEntry) => state.registry.intercepts(placement(page)).request
@@ -42,9 +58,14 @@ export const sync = (state: State): void => {
   const held = holding(state)
   for (const [frameId, move] of state.moves) {
     // A frame that has gone takes its requests with it, whether or not the browser reports their end
-    for (const [requestId, from] of move.waiting) if (!state.frames.has(from)) move.waiting.delete(requestId)
+    for (const [requestId, from] of move.waiting) {
+      if (!state.frames.has(from) && !state.moves.has(from)) move.waiting.delete(requestId)
+    }
     const frame = state.frames.get(frameId)
-    if (move.page.ended || frame === undefined || frame.removed || (move.done && move.waiting.size === 0 && !held)) {
+    // Once listed, it goes as any frame does. Until then it lasts while there is a session to route it through
+    if (frame !== undefined) move.unlisted = undefined
+    const gone = frame === undefined ? ownerOf(state, frameId, move) === undefined : frame.removed
+    if (move.page.ended || gone || (move.done && move.waiting.size === 0 && !held)) {
       state.moves.delete(frameId)
     }
   }
@@ -70,20 +91,35 @@ export const sync = (state: State): void => {
   )
 }
 
+/** The session that owns a moving frame now, or its parent's while it isn't listed. */
+const ownerOf = (state: State, frameId: string, move: Move): TargetEntry | undefined => {
+  const frame = state.frames.get(frameId)
+  if (frame !== undefined) return frame.owner
+  const parent = move.unlisted?.parent
+  if (parent === undefined) return undefined
+  // The parent can be a restored iframe not listed either
+  const kept = state.keptFrames.get(parent)?.target
+  return state.frames.get(parent)?.owner ?? (kept?.ended === true ? undefined : kept)
+}
+
 /** A pause on a page's or frame's own session: remembers it, and opens a move for an iframe's own document. */
 export const ownPause = (state: State, target: TargetEntry, params: Fetch.RequestPausedParams): void => {
   if (params.responseStatusCode !== undefined || params.responseErrorReason !== undefined) return
   if (
     target.kind === "iframe" && target.page !== undefined && params.resourceType === "Document" &&
     params.networkId !== undefined &&
-    target.frame?.frameId === params.frameId && patterns(state, target.page).length > 0
+    (target.frame?.frameId === params.frameId || (target.cached === true && target.targetId === params.frameId)) &&
+    patterns(state, target.page).length > 0
   ) {
     state.moves.set(params.frameId, {
       target,
       page: target.page,
       done: false,
       loader: params.networkId,
-      waiting: new Map()
+      waiting: new Map(),
+      unlisted: target.cached === true && target.kept !== undefined
+        ? { page: target.page, parent: target.kept.parentFrameId, under: target.kept.loaderId }
+        : undefined
     })
     sync(state)
   }
@@ -92,22 +128,22 @@ export const ownPause = (state: State, target: TargetEntry, params: Fetch.Reques
   state.ownPauses.set(params.networkId, params.frameId)
 }
 
-/** The frame a move is open for, at or above `frameId`. */
+/** The id of the frame a move is open for, at or above `frameId`. */
 const movedFrame = (state: State, frameId: string | undefined) => {
-  let frame: FrameEntry | undefined = frameId === undefined ? undefined : state.frames.get(frameId)
-  while (frame !== undefined && !state.moves.has(frame.frameId)) frame = frame.parent
-  return frame
+  let id = frameId
+  while (id !== undefined && !state.moves.has(id)) id = state.frames.get(id)?.parent?.frameId
+  return id
 }
 
 /** A request a page's or frame's session reports, whose redirects the browser's session may have to pause. */
 export const reported = (state: State, params: Network.RequestWillBeSentParams): void => {
   if (state.moves.size === 0 || params.frameId === undefined) return
-  const frame = movedFrame(state, params.frameId)
-  if (frame === undefined) return
-  const move = state.moves.get(frame.frameId)!
+  const moved = movedFrame(state, params.frameId)
+  if (moved === undefined) return
+  const move = state.moves.get(moved)!
   // The frame's own requests are the new document's by their loader: the old document's aren't waited for
   if (move.done || params.requestId === move.loader) return
-  if (params.frameId === frame.frameId && params.loaderId !== move.loader) return
+  if (params.frameId === moved && params.loaderId !== move.loader) return
   if (!Urls.answeredLocally(params.request.url)) move.waiting.set(params.requestId, params.frameId)
 }
 
@@ -136,9 +172,11 @@ export const failed = (state: State, requestId: string): void => {
  */
 export const movedTo = (state: State, params: Fetch.RequestPausedParams): TargetEntry | undefined => {
   const own = params.networkId !== undefined && state.ownPauses.delete(params.networkId)
-  const frame = movedFrame(state, params.frameId)
-  if (frame === undefined || own) return undefined
-  return frame.owner === state.moves.get(frame.frameId)!.target ? undefined : frame.owner
+  const moved = movedFrame(state, params.frameId)
+  if (moved === undefined || own) return undefined
+  const move = state.moves.get(moved)!
+  const owner = ownerOf(state, moved, move)
+  return owner === move.target ? undefined : owner
 }
 
 /** The parent's session intercepts the frame's new document now. */
@@ -151,12 +189,46 @@ export const settled = (state: State, frameId: string): void => {
 
 /** The frame committed in a session of its own, so it moved nowhere the parent's session has to reach. */
 export const stayed = (state: State, frameId: string): void => {
+  state.handedBackUnlisted.delete(frameId)
   if (state.moves.delete(frameId)) sync(state)
+}
+
+/**
+ * The session kept for a cached iframe said its frame committed. The commit is folded only once the iframe is listed,
+ * and the new document's, unlike the cached one's restore, ends the move at once.
+ */
+export const committedCached = (state: State, frameId: string, loaderId: string): void => {
+  if (state.moves.get(frameId)?.loader === loaderId) stayed(state, frameId)
+}
+
+/** A frame that was never listed was removed. */
+export const removedUnlisted = (state: State, frameId: string): void => {
+  if (state.frames.has(frameId)) return
+  state.handedBackUnlisted.delete(frameId)
+  state.moves.delete(frameId)
+  // Also drops a move of a frame inside it, which has no parent left to route it through
+  sync(state)
+}
+
+/**
+ * Forgets what is kept of a page's iframes not listed yet, but of those in its document `under`: the page was left
+ * again, or, with none named, the restore has no frame tree to list them from.
+ */
+export const dropUnlisted = (state: State, page: PageEntry, under?: string): void => {
+  const dropped = (unlisted: Unlisted | undefined) =>
+    unlisted?.page === page && (under === undefined || unlisted.under !== under)
+  for (const [frameId, unlisted] of state.handedBackUnlisted) {
+    if (dropped(unlisted)) state.handedBackUnlisted.delete(frameId)
+  }
+  for (const [frameId, move] of state.moves) if (dropped(move.unlisted)) state.moves.delete(frameId)
+  sync(state)
 }
 
 /** The iframe's own session saw its navigation end with nothing committed, so it stays where it was. */
 export const stopped = (state: State, target: TargetEntry, frameId: string): void => {
-  if (state.moves.get(frameId)?.target === target && state.frames.get(frameId)?.owner === target) {
+  const move = state.moves.get(frameId)
+  // A cached iframe that isn't listed has no owner, and the load its own session reports is its own
+  if (move?.target === target && (state.frames.get(frameId)?.owner ?? (move.unlisted && target)) === target) {
     stayed(state, frameId)
   }
 }

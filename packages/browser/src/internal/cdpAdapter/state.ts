@@ -36,7 +36,7 @@ import type * as Timing from "../requestTiming.ts"
 import * as Retired from "../retired.ts"
 import * as SetupWait from "../setupWait.ts"
 import * as WorldNames from "../worldNames.ts"
-import { type Move, sync } from "./moving.ts"
+import { type Move, sync, type Unlisted } from "./moving.ts"
 
 // ── Entries ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -661,7 +661,8 @@ export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
   pendingSetup?: TargetEntry | undefined
   /**
    * Set as the frame goes back to its parent's session, when its own session ends or a restored iframe's idle one does.
-   * It lasts until the parent's session reports a commit, or `adopt` lists the frame again.
+   * A session that ends while the iframe is cached finds no frame to set it on: {@link State.handedBackUnlisted}
+   * records that one. It lasts until the parent's session reports a commit, or `adopt` lists the frame again.
    */
   handedBack?: boolean | undefined
   document: DocumentEntry | undefined
@@ -1741,6 +1742,12 @@ export interface State extends Kit.Ending {
   /** The iframes whose requests the browser's session intercepts while they may move, by frame id (`Moving`). */
   readonly moves: Map<string, Move>
   /**
+   * The iframes whose sessions ended while they were cached, by frame id, as by moving to their parent's renderer
+   * during a restore (`handedBack`, for a frame not listed then). Each lasts until its parent's or own session reports a
+   * commit, or the frame or page goes.
+   */
+  readonly handedBackUnlisted: Map<string, Unlisted>
+  /**
    * The requests of moving frames that a page's or frame's session paused, by network id, each with its frame's id,
    * until the browser's session pauses them too, they are answered or finish, their frame or its move goes, or the
    * request history drops them (`retire`). A failure keeps them: it can be reported before that pause.
@@ -1956,6 +1963,7 @@ export const make = (options: {
     unreported: new Map(),
     moves: new Map(),
     ownPauses: new Map(),
+    handedBackUnlisted: new Map(),
     browserIntercepts: "",
     undecidedPauses: new Map(),
     routeFailed: new Set(),

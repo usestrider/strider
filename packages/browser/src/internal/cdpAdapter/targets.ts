@@ -1391,9 +1391,11 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
     for (const kept of state.keptFrames.values()) {
       if (kept.page === target.page) state.keptFrames.delete(kept.targetId)
     }
+    if (target.page !== undefined) Moving.dropUnlisted(state, target.page)
   }
   if (target.kind === "iframe") {
-    // One that goes while still cached, as by moving to its parent's renderer during a restore, is never adopted: what
+    // One that goes while still cached, as by moving to its parent's renderer during a restore, is never adopted. It
+    // may have no frame yet to mark as handed back, which is recorded for the commit on its parent's session. What
     // it said of its frames is kept with the rest of what the restore kept, marked as this session's. The session has
     // ended, so of that only the start of the last load it started on the iframe still counts, as that of the move,
     // and only while it is under way (`restoreFrames`)
@@ -1404,6 +1406,13 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
       ;(target.page?.restoring ?? target.page?.incoming)?.unlisted.push(...heard)
       // So that they fold rather than being kept again
       target.cached = false
+      if (reason.why === "detached" && target.kept !== undefined && !target.kept.page.ended) {
+        state.handedBackUnlisted.set(target.targetId, {
+          page: target.kept.page,
+          parent: target.kept.parentFrameId,
+          under: target.kept.loaderId
+        })
+      }
     }
     if (target.kept !== undefined && state.keptFrames.get(target.targetId) === target.kept) {
       state.keptFrames.delete(target.targetId)
@@ -1798,7 +1807,8 @@ export const restoreFrames = (
         return state.buffer.flush
       }))
     ),
-    // A read that fails leaves the restore with no same-site frames
+    // A read that fails leaves the restore with no same-site frames, and may leave a moved iframe never listed
+    Effect.tapError(() => state.control.run(Effect.sync(() => Moving.dropUnlisted(state, page)))),
     Effect.ignore,
     Effect.ensuring(state.control.run(Effect.suspend(() => {
       over()

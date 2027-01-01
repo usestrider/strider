@@ -177,6 +177,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       )
     })
     .on(Page.frameDetached, function detached(params, event) {
+      if (params.reason !== "swap") Moving.removedUnlisted(event.state, params.frameId)
       if (keepUntilRestored(params, event, detached, { frame: params.frameId })) return
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
@@ -211,6 +212,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
     })
     .on(Page.frameStoppedLoading, function stopped(params, event) {
+      if (event.target?.cached === true) Moving.stopped(event.state, event.target, params.frameId)
       if (keepUntilRestored(params, event, stopped, { frame: params.frameId })) return
       const { state, received } = event
       const frame = state.frames.get(params.frameId)
@@ -239,6 +241,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
     })
     .on(Page.frameNavigated, function navigated(params, event) {
+      if (event.target?.cached === true && event.target.targetId === params.frame.id) {
+        Moving.committedCached(event.state, params.frame.id, params.frame.loaderId)
+      }
       if (keepUntilRestored(params, event, navigated, { frame: params.frame.id, commits: params.frame.loaderId })) {
         return
       }
@@ -269,8 +274,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       // A frame that joined its parent's renderer committed there under its own session's interception, which ended
       // with that session. The parent's reaches only a document committed before the command
-      if (frame.handedBack === true && target === frame.parent?.owner) {
+      if (
+        (frame.handedBack === true || state.handedBackUnlisted.has(f.id)) && target === frame.parent?.owner
+      ) {
         frame.handedBack = undefined
+        state.handedBackUnlisted.delete(f.id)
         const moved = frame
         state.buffer.later(
           handBackIntercepts(state, target, frame.page).pipe(
@@ -280,6 +288,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       // A frame that committed in a session of its own moved nowhere the parent's session has to reach
       if (target.kind === "iframe" && target.frame?.frameId === f.id) Moving.stayed(state, f.id)
+      // A page left again takes the iframes its restore had yet to list
+      if (frame.parent === undefined) Moving.dropUnlisted(state, frame.page, f.loaderId)
       // The page's commit ends the incoming document's lead
       const incoming = frame.parent === undefined ? frame.page.incoming : undefined
       if (incoming !== undefined) frame.page.incoming = undefined
