@@ -53,14 +53,6 @@ export const decoder = String.raw`((BigIntType, DateType, RegExpType, SetType, M
 })(BigInt, Date, RegExp, Set, Map)`
 
 /**
- * Reconstructs value arguments while leaving remote handles and nodes untouched. The handles nested in values come
- * after the arguments, one past the last kind. The callback is constructed
- * outside the wrapper's scope so its free names (including an arrow's arguments) resolve in the realm.
- */
-export const call = (fn: string): string =>
-  `((fn, decode) => function(kinds, ...args) { const refs = args.slice(kinds.length); return Reflect.apply(fn, this, args.slice(0, kinds.length).map((arg, i) => kinds[i] === "v" ? decode(arg, refs) : arg)) })((${fn}), ${decoder})`
-
-/**
  * Makes one argument in the realm from its encoded form, for a protocol that can't build every object itself. The
  * handles and nodes nested in it are the arguments after it.
  */
