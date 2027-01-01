@@ -363,16 +363,17 @@ describe("WebSocket shim admission and conversion", () => {
     assert.strictEqual(vm.runInContext("instances.filter(ws=>ws.readyState===3).length", context), 17)
   })
 
-  // A window or worker with no route's socket, reporting each routed URL and each one given to the browser's socket.
-  const resolving = () => {
+  // A window or worker before any socket, its shim given one route that matches every URL. Records the URL of each
+  // socket routed, and of each one left to the browser's constructor, which refuses it.
+  class Document {
+    constructor(readonly base: string) {}
+    get baseURI() {
+      return this.base
+    }
+  }
+  const resolving = (globals: object = {}) => {
     const routed: Array<string> = []
     const native: Array<string> = []
-    class Node {
-      constructor(readonly base: string) {}
-      get baseURI() {
-        return this.base
-      }
-    }
     const context = vm.createContext({
       URL,
       EventTarget,
@@ -381,7 +382,6 @@ describe("WebSocket shim admission and conversion", () => {
       Blob,
       ArrayBuffer,
       queueMicrotask,
-      Node,
       // oxlint-disable-next-line typescript/no-extraneous-class -- the stand-in refuses every URL
       WebSocket: class Native {
         constructor(url: string) {
@@ -395,26 +395,42 @@ describe("WebSocket shim admission and conversion", () => {
           const message = JSON.parse(object.payload)
           if (message.type === "create") routed.push(message.url)
         }
-      }
-    })
+      },
+      ...globals
+    }) as vm.Context & { document?: object | undefined }
     const holder = vm.runInContext(`(${install.toString()})()`, context)
     holder.add("bridge", "token", UrlPattern.matcherOf("", "**"), "console", 0)
     const connect = (url: string): void => vm.runInContext(`new WebSocket(${JSON.stringify(url)})`, context)
-    return { context, Node, routed, native, connect }
+    return { context, routed, native, connect }
   }
 
   it("resolves a URL against the base URL of the document it has then, and without one its location", () => {
-    const { Node, connect, context, routed } = resolving()
+    const { connect, context, routed } = resolving({ document: new Document("http://example.com/first/") })
     connect("socket")
-    context.document = new Node("http://example.com/first/")
+    context.document = new Document("http://example.com/second/")
     connect("socket")
-    context.document = new Node("http://example.com/second/")
+    context.document = undefined
     connect("socket")
     assert.deepStrictEqual(routed, [
-      "ws://example.com/location/socket",
       "ws://example.com/first/socket",
-      "ws://example.com/second/socket"
+      "ws://example.com/second/socket",
+      "ws://example.com/location/socket"
     ])
+  })
+
+  it("installs in a page that declares its own Node, and resolves against its document's base URL", () => {
+    const { connect, routed } = resolving({
+      document: new Document("http://example.com/base/"),
+      Node: function Node() {}
+    })
+    connect("socket")
+    assert.deepStrictEqual(routed, ["ws://example.com/base/socket"])
+  })
+
+  it("installs where `document` is a plain object, as a worker's script may define, and uses the location", () => {
+    const { connect, routed } = resolving({ document: {}, Node: function Node() {} })
+    connect("socket")
+    assert.deepStrictEqual(routed, ["ws://example.com/location/socket"])
   })
 
   it("gives a URL no socket can have to the browser's constructor, which refuses it", () => {

@@ -864,8 +864,9 @@ for (const [name, backend] of backends) {
           Effect.gen(function*() {
             const { origin } = yield* site
             const page = yield* Browser.newPage()
-            // The form takes the place of `document.baseURI`
-            const html = `<base href="/deep/er/"><form name="baseURI"></form>
+            // The form takes the place of `document.baseURI`, and the page's `Node` that of the DOM's
+            const html = `<script>function Node(value) { this.value = value }</script>
+            <base href="/deep/er/"><form name="baseURI"></form>
             <iframe srcdoc="<p>srcdoc</p>"></iframe><iframe></iframe>`
             const url = `${origin}/fixture?html=${encodeURIComponent(html)}`
             // Each socket's URL, or the name of what its constructor threw, in the page and its two frames
@@ -891,7 +892,6 @@ for (const [name, backend] of backends) {
               implementation: "script",
               ...(name === "WebKit" ? { timing: "bestEffort" } : {})
             })
-            yield* page.goto(url, { waitUntil: "load" })
             const routed = yield* read
             assert.deepStrictEqual(routed.map((realm) => realm.native), [false, false, false])
             const socket = origin.replace("http:", "ws:")
