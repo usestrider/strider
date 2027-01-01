@@ -2832,6 +2832,47 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  it.effect("never substitutes undefined for a nested handle released while making another argument", () =>
+    Effect.gen(function*() {
+      const started = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<void>()
+      let calls = 0
+      const { commands, realm, state } = yield* withPage({
+        "script.callFunction": Effect.suspend(() => {
+          const handle = `made-${++calls}`
+          return Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Deferred.await(answer)),
+            Effect.as({ type: "success", realm: "R1", result: { type: "object", handle } })
+          )
+        }),
+        "script.disown": {}
+      })
+      const handle = state.ids.handle()
+      state.handles.set(handle, { handle: "held" as Script.Handle, realm: realm.bidi })
+      const evaluation = yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "(_, second) => second.constructor",
+        arguments: [
+          { _tag: "Value", value: { type: "object", value: [["constructor", { type: "null" }]] } },
+          { _tag: "Value", value: { type: "object", value: [["constructor", { type: "object", handle }]] } }
+        ],
+        awaitPromise: false,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.result, Effect.forkChild)
+      yield* Deferred.await(started)
+      yield* Evaluation.releaseHandles(state, [handle])
+      yield* Deferred.succeed(answer, undefined)
+      const result = yield* Fiber.join(evaluation)
+      const second = commands.filter((command) => command.method === "script.callFunction")[1]
+      if (second === undefined) {
+        assert(result._tag === "Failure")
+        assert.strictEqual(result.failure.reason._tag, "Gone")
+      } else {
+        const params = second.params as { readonly arguments: ReadonlyArray<unknown> }
+        assert.deepStrictEqual(params.arguments[1], { handle: "held" })
+      }
+    }))
+
   it.effect("sends an argument with no key Firefox refuses as it is, in one call", () =>
     Effect.gen(function*() {
       const { commands, realm, state } = yield* withPage({
