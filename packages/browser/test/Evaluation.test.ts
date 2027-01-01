@@ -809,10 +809,9 @@ describe("Evaluation argument reconstruction", () => {
   })
 
   it("puts the handles passed after the arguments in place in a value, at any depth", () => {
-    const call = new Function(`return (${Argument.call("(value, node) => [value, node]")})`)()
-    const [first, second, node] = [{}, {}, {}]
-    const [value, passed] = call(
-      ["v", "h"],
+    const make = new Function(`return (${Argument.make})`)()
+    const [first, second] = [{}, {}]
+    const value = make(
       {
         type: "object",
         value: [
@@ -821,19 +820,17 @@ describe("Evaluation argument reconstruction", () => {
           ["set", { type: "set", value: [{ type: "handle", index: 0 }] }]
         ]
       },
-      node,
       first,
       second
     )
-    assert.strictEqual(passed, node)
     assert.strictEqual(value.foo, first)
     assert.strictEqual(value.list[0], second)
     assert.isTrue(value.set.has(first))
   })
 
   it("copies own __proto__ keys as data without changing the object prototype", () => {
-    const call = new Function(`return (${Argument.call("value => value")})`)()
-    const value = call(["v"], {
+    const make = new Function(`return (${Argument.make})`)()
+    const value = make({
       type: "object",
       value: [["__proto__", { type: "string", value: "data" }]]
     })

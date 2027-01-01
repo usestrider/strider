@@ -1227,6 +1227,11 @@ export const worldHeld = (state: State, id: L1Target.DocumentId, world: Adapter.
   )
 }
 
+/** An argument a call of its own makes: what `Argument.make` is passed. */
+interface Making {
+  readonly make: Array<Runtime.CallArgument>
+}
+
 const runEvaluate = Effect.fnUntraced(function*(
   state: State,
   id: L1Target.RealmId,
@@ -1248,6 +1253,8 @@ const runEvaluate = Effect.fnUntraced(function*(
   // Install cleanup before acquiring the first node. Each interruptible wire wait returns into the mask,
   // so its object ids are recorded before interruption can skip ownership registration.
   const nodes = new Map<string, string>()
+  // The arguments made in calls of their own
+  const made = new Set<string>()
   const resultIds = new Set<string>()
   let cleanup: Fiber.Fiber<void> | undefined
   const releaseObjects = (ids: ReadonlySet<string>): Effect.Effect<Fiber.Fiber<void> | undefined> =>
@@ -1270,7 +1277,7 @@ const runEvaluate = Effect.fnUntraced(function*(
       return Effect.forkIn(work, state.cleanupScope, { startImmediately: true })
     })
   const handoff = Effect.suspend(() => {
-    const ids = new Set([...nodes.values(), ...resultIds])
+    const ids = new Set([...nodes.values(), ...made, ...resultIds])
     return releaseObjects(ids).pipe(
       Effect.tap((fiber) =>
         Effect.sync(() => {
@@ -1300,95 +1307,114 @@ const runEvaluate = Effect.fnUntraced(function*(
         }).pipe(on, Effect.mapError(failed), restore)
         if (object.objectId !== undefined) nodes.set(argument.node.binding, object.objectId)
       }
-      // Decide from values, never callback source: ordinary engine requests are strings (or have no arguments).
-      const reconstruct = call.arguments.some((local) => local._tag === "Value" && requiresDecoder(local.value))
+      const send = (params: Runtime.CallFunctionOnParams) =>
+        Runtime.callFunctionOn(params).pipe(
+          on,
+          Effect.catch((error) => {
+            const reason = error.reason
+            if (
+              reason._tag !== "Rejected" || reason.method !== "Runtime.callFunctionOn" ||
+              !((reason.code === -32000 &&
+                (reason.description === "Inspected target navigated or closed" ||
+                  reason.description === "Execution context was destroyed.")) ||
+                // A call naming a context a frame's process swap destroyed before it ran
+                (reason.code === -32602 && reason.description === "uniqueContextId not found"))
+            ) return Effect.fail(error)
+            // CDP can reject before contexts-cleared or target-detached reaches the fold. Wait for that
+            // evidence before reporting Gone; only the engine's caller may reroute, never this evaluation.
+            // Keep the command's original deadline while those lifecycle events catch up.
+            if (reason.description === "Inspected target navigated or closed") {
+              return state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
+                BrowserClock.until(at),
+                Effect.flatMap((ended) =>
+                  Effect.fail(
+                    Option.isSome(ended) ? error : new Protocol.ProtocolError({
+                      reason: new Protocol.NoReply({ method: reason.method, timeout })
+                    })
+                  )
+                )
+              )
+            }
+            // "Execution context was destroyed." and "uniqueContextId not found" arrive after the destroy event
+            // on the wire, and are no evidence by themselves: fold the events received before the reply, then
+            // fail at once. `failed` reports Gone only if the realm ended, and the rejection otherwise.
+            return state.buffer.run(() => {}).pipe(
+              BrowserClock.until(at),
+              Effect.flatMap((folded) =>
+                Effect.fail(
+                  Option.isSome(folded) ? error : new Protocol.ProtocolError({
+                    reason: new Protocol.NoReply({ method: reason.method, timeout })
+                  })
+                )
+              )
+            )
+          }),
+          Effect.mapError(failed),
+          inRealm,
+          restore
+        )
       const handle = (handle: Adapter.HandleId): Runtime.CallArgument | undefined => {
         const entry = state.handles.get(handle)
         return entry === undefined ? undefined : { objectId: entry.objectId as Runtime.RemoteObjectId }
       }
-      // The handles nested in values, passed after the arguments
-      const references: Array<Runtime.CallArgument> = []
-      const reply = yield* Effect.forEach(call.arguments, (local) =>
-        Kit.argument<Runtime.CallArgument>(local, {
+      // Every handle and node is looked up before anything more is sent, so one released meanwhile isn't lost
+      const args = yield* Effect.forEach(call.arguments, (local) =>
+        Kit.argument<Runtime.CallArgument | Making>(local, {
           ids: state.ids,
           realm: id,
           value: (value) => {
-            if (!reconstruct) return value.type === "undefined" ? {} : { value: Kit.plain(value) }
-            const decoded = Kit.withReferences(value, references.length)
-            for (const nested of decoded.handles) references.push(handle(nested) ?? {})
-            return { value: decoded.value }
+            // Decided from values, never callback source: ordinary engine requests are strings
+            if (!requiresDecoder(value)) return value.type === "undefined" ? {} : { value: Kit.plain(value) }
+            const encoded = Kit.withReferences(value)
+            // An expression can't refer to a handle, so an argument that holds one is made by a call
+            if (encoded.handles.length > 0) {
+              return { make: [{ value: encoded.value }, ...encoded.handles.map((nested) => handle(nested)!)] }
+            }
+            // Chromium evaluates this as an expression, as it does a `value`'s JSON, before it calls the function
+            return { unserializableValue: `(${Argument.decoder})(${JSON.stringify(encoded.value)})` }
           },
           handle,
           node: (node) => {
             const objectId = nodes.get(node.binding)
             return objectId === undefined ? undefined : { objectId: objectId as Runtime.RemoteObjectId }
           }
-        })).pipe(
-          Effect.flatMap((args) =>
-            Runtime.callFunctionOn({
-              functionDeclaration: reconstruct ? Argument.call(call.functionDeclaration) : call.functionDeclaration,
-              uniqueContextId: realm.uniqueId,
-              arguments: reconstruct ?
-                [
-                  { value: call.arguments.map((argument) => argument._tag === "Value" ? "v" : "h") },
-                  ...args,
-                  ...references
-                ] :
-                args,
-              awaitPromise: call.awaitPromise,
-              userGesture: call.userActivation,
-              ...(call.group === undefined ? {} : { objectGroup: call.group }),
-              returnByValue: false,
-              serializationOptions: call.result === "value"
-                ? { serialization: "deep", maxDepth: 64 }
-                : { serialization: "idOnly" }
-            }).pipe(
-              on,
-              Effect.catch((error) => {
-                const reason = error.reason
-                if (
-                  reason._tag !== "Rejected" || reason.method !== "Runtime.callFunctionOn" ||
-                  !((reason.code === -32000 &&
-                    (reason.description === "Inspected target navigated or closed" ||
-                      reason.description === "Execution context was destroyed.")) ||
-                    // A call naming a context a frame's process swap destroyed before it ran
-                    (reason.code === -32602 && reason.description === "uniqueContextId not found"))
-                ) return Effect.fail(error)
-                // CDP can reject before contexts-cleared or target-detached reaches the fold. Wait for that
-                // evidence before reporting Gone; only the engine's caller may reroute, never this evaluation.
-                // Keep the command's original deadline while those lifecycle events catch up.
-                if (reason.description === "Inspected target navigated or closed") {
-                  return state.buffer.waitFor(() => realm.ended ? true : undefined).pipe(
-                    BrowserClock.until(at),
-                    Effect.flatMap((ended) =>
-                      Effect.fail(
-                        Option.isSome(ended) ? error : new Protocol.ProtocolError({
-                          reason: new Protocol.NoReply({ method: reason.method, timeout })
-                        })
-                      )
-                    )
-                  )
-                }
-                // "Execution context was destroyed." and "uniqueContextId not found" arrive after the destroy event
-                // on the wire, and are no evidence by themselves: fold the events received before the reply, then
-                // fail at once. `failed` reports Gone only if the realm ended, and the rejection otherwise.
-                return state.buffer.run(() => {}).pipe(
-                  BrowserClock.until(at),
-                  Effect.flatMap((folded) =>
-                    Effect.fail(
-                      Option.isSome(folded) ? error : new Protocol.ProtocolError({
-                        reason: new Protocol.NoReply({ method: reason.method, timeout })
-                      })
-                    )
-                  )
-                )
-              }),
-              Effect.mapError(failed),
-              inRealm,
-              restore
-            )
-          )
-        )
+        }))
+      // The function is called as it is, never from inside one of the library's, which a stack would show
+      const invoke = Effect.gen(function*() {
+        const passed: Array<Runtime.CallArgument> = []
+        for (const argument of args) {
+          if (!("make" in argument)) {
+            passed.push(argument)
+            continue
+          }
+          const making = yield* send({
+            functionDeclaration: Argument.make,
+            uniqueContextId: realm.uniqueId,
+            arguments: argument.make,
+            awaitPromise: false,
+            userGesture: false,
+            returnByValue: false,
+            serializationOptions: { serialization: "idOnly" }
+          })
+          if (making.exceptionDetails !== undefined) return making
+          const objectId = making.result.objectId!
+          made.add(objectId)
+          passed.push({ objectId })
+        }
+        return yield* send({
+          functionDeclaration: call.functionDeclaration,
+          uniqueContextId: realm.uniqueId,
+          arguments: passed,
+          awaitPromise: call.awaitPromise,
+          userGesture: call.userActivation,
+          ...(call.group === undefined ? {} : { objectGroup: call.group }),
+          returnByValue: false,
+          serializationOptions: call.result === "value"
+            ? { serialization: "deep", maxDepth: 64 }
+            : { serialization: "idOnly" }
+        })
+      })
+      const reply = yield* invoke
       if (call.result === "handle" || (call.result === "value" && call.releaseResult === true)) {
         if (reply.result.objectId !== undefined) resultIds.add(reply.result.objectId)
         const exception = reply.exceptionDetails?.exception?.objectId

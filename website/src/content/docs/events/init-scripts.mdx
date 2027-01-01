@@ -51,6 +51,8 @@ const purchaseTracked = Effect.fn("purchaseTracked")(function*(page: Page.Page) 
 - Launched WebKit installs context scripts when it discovers a popup, so they reach the first URL load on a
   best-effort basis. A synchronous `window.open("about:blank")` creates the first document before they can be
   installed. They run on subsequent navigations.
+- On an attached Chromium, a tab that opens by itself can run its first document's own scripts before a context's
+  init script, which is what [`timing: "bestEffort"`](/docs/api/browser/InitScript#Options) accepts.
 - The context's scripts run before the page's, each in the order added. On Chromium and Firefox, a document that opens
   while a script is still being added may run it after scripts it would normally run before; once `addInitScript`
   returns, the order holds.

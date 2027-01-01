@@ -614,7 +614,10 @@ export interface UserContext extends ObservedUserContext {
    *
    * const enableBeta = Effect.fn("enableBeta")(function*(page: Page.Page) {
    *   yield* page.context.addInitScript(() => {
-   *     localStorage.setItem("beta", "on")
+   *     // A new page's blank document has no storage to write to
+   *     if (location.origin === "https://app.example.com") {
+   *       localStorage.setItem("beta", "on")
+   *     }
    *   })
    * })
    * ```

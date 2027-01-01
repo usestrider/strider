@@ -393,6 +393,17 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             ),
             /^rejected Not serializable at result\.when \(/
           )
+          yield* page.exposeBinding(
+            "prototypeKeys",
+            { arguments: Schema.Tuple([]), result: Schema.Unknown },
+            () => Effect.succeed(JSON.parse(`{"constructor":1,"__proto__":2}`))
+          )
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              (window as any).prototypeKeys().then((result: object) => Object.keys(result).join()) as Promise<string>
+            ),
+            "constructor,__proto__"
+          )
         }).pipe(Effect.scoped))
 
       it.effect("carries a sparse array argument as undefined entries", () =>
@@ -1497,6 +1508,113 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           const later = yield* context.newPage
           yield* later.goto(fixtureUrl(origin, "<p>later</p>"), { waitUntil: "load" })
           assert.strictEqual(yield* outcome(later, "add", [2, 3]), "resolved 5")
+        })))
+
+      it.effect("a new page's first document has what its context added by script, and its emulation", () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const userAgent = yield* supports("emulation.userAgent")
+          const locale = yield* supports("emulation.locale")
+          const timezone = yield* supports("emulation.timezone")
+          const context = yield* Browser.newContext({
+            emulation: {
+              viewport: { width: 641, height: 479 },
+              ...(userAgent ? { userAgent: "strider-first-document" } : {}),
+              ...(locale ? { locale: "fr-FR" } : {}),
+              ...(timezone ? { timezone: "Asia/Tokyo" } : {})
+            }
+          })
+          yield* context.exposeBinding("add", numbers, ([a, b]) => Effect.succeed(a + b))
+          yield* context.clock.install({ mode: "fixed", at: "2027-01-01T08:00:00Z" })
+          // Stock WebKit arms a script route before a page's first script only with `bestEffort`
+          yield* context.routeWebSocket("**/socket", (connection) => connection.open({}), {
+            implementation: "script",
+            ...(name === "WebKit" ? { timing: "bestEffort" } : {})
+          })
+          // Kept on the document: a window can outlive its initial empty one
+          yield* context.addInitScript(() => {
+            const seen = {
+              width: innerWidth,
+              height: innerHeight,
+              userAgent: navigator.userAgent,
+              locale: new Intl.NumberFormat().resolvedOptions().locale,
+              offset: new Date().getTimezoneOffset()
+            }
+            Object.assign(document, { ran: ["first"], seen })
+          })
+          yield* context.addInitScript(() => {
+            ;((document as any).ran ??= []).push("second")
+          })
+          const html = `<script>window.report = (async () => ({
+            sum: typeof window.add === "function" ? await window.add(2, 3) : "no binding",
+            socket: await new Promise((resolve) => {
+              const socket = new WebSocket("ws://strider.invalid/socket")
+              socket.onopen = () => resolve("open")
+              socket.onerror = () => resolve("error")
+            }),
+            date: new Date().toISOString(),
+            ran: document.ran ?? [],
+            seen: document.seen ?? null
+          }))()</script>`
+          const page = yield* context.newPage
+          const report = page.evaluateInMainWorld(() => (window as any).report as Promise<Record<string, any>>)
+          const check = (got: Record<string, any>, viewport: boolean) => {
+            const { seen, ...rest } = got
+            assert.deepStrictEqual(rest, {
+              sum: 5,
+              socket: "open",
+              date: "2027-01-01T08:00:00.000Z",
+              ran: ["first", "second"]
+            })
+            assert.deepStrictEqual(
+              [
+                viewport ? seen.width : null,
+                viewport ? seen.height : null,
+                userAgent ? seen.userAgent : null,
+                locale ? seen.locale : null,
+                timezone ? seen.offset : null
+              ],
+              [
+                viewport ? 641 : null,
+                viewport ? 479 : null,
+                userAgent ? "strider-first-document" : null,
+                locale ? "fr-FR" : null,
+                timezone ? -540 : null
+              ]
+            )
+          }
+          yield* page.setContent(html)
+          // As their scripts start, a new page's first document is not yet laid out on Firefox, and has the window's own
+          // size on stock WebKit. Both have the viewport by the time it has been filled
+          check(yield* report, name === "Chromium")
+          assert.deepStrictEqual(yield* page.evaluateInMainWorld(() => [innerWidth, innerHeight]), [641, 479])
+          yield* page.goto(fixtureUrl(origin, html), { waitUntil: "load" })
+          check(yield* report, true)
+        })))
+
+      it.effect("runs a context's init script once in a window.open() popup of a same-origin URL", () =>
+        Effect.scoped(Effect.gen(function*() {
+          // Stock WebKit blocks the popup.
+          if (!(yield* supports("popups.opener"))) return
+          const { origin } = yield* site
+          const context = yield* Browser.newContext()
+          // On the window, which Chromium and Firefox keep from the popup's initial empty document
+          yield* context.addInitScript(() => {
+            ;((window as any).ran ??= []).push("once")
+          })
+          const page = yield* context.newPage
+          yield* page.goto(fixtureUrl(origin, "<p>ready</p>"), { waitUntil: "load" })
+          // A key press, so that the popup isn't blocked
+          yield* page.keyboard.press("a")
+          const ran = yield* page.evaluateInMainWorld(
+            (url) =>
+              new Promise((resolve) => {
+                addEventListener("message", (event) => resolve(event.data), { once: true })
+                window.open(url)
+              }),
+            fixtureUrl(origin, "<script>opener.postMessage(window.ran, '*')</script>")
+          )
+          assert.deepStrictEqual(ran, ["once"])
         })))
 
       it.effect("refuses a name the page or its context already exposes", () =>
