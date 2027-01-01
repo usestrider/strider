@@ -5,7 +5,7 @@
  * waited for.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Deadline, type Reason } from "@usestrider/browser"
+import { Deadline, type Reason, WebSocketRoute } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
@@ -21,6 +21,7 @@ import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Cleanup from "../src/internal/declarationCleanup.ts"
 import type * as Model from "../src/internal/model.ts"
+import * as Operation from "../src/internal/operation.ts"
 import * as Ownership from "../src/internal/ownership.ts"
 import * as Readable from "../src/internal/readable.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
@@ -744,6 +745,50 @@ describe("a closing page's cleanup", () => {
       assert.deepStrictEqual(confirming.map((each) => each.pollUnsafe()), [undefined, undefined])
       yield* Deferred.succeed(reply, undefined)
       for (const each of confirming) assert.isTrue(Option.isSome(yield* Fiber.join(each)))
+    }).pipe(Effect.scoped))
+
+  it.effect("reports late refusals and operation timeouts once, but skips ended targets and unanswered commands", () =>
+    Effect.gen(function*() {
+      const ownership = yield* withClock(Ownership.make())
+      const page = yield* pageOf()
+      const gone = new Adapter.AdapterError({
+        reason: { _tag: "Gone", target: { _tag: "Page", id }, reason: new Target.PageClosed({ by: "command" }) }
+      })
+      const route = (error: Adapter.AdapterError) => {
+        const failure = Operation.fromAdapter(error, Operation.idNow(), "cdp")
+        return failure._tag === "Reason"
+          ? new WebSocketRoute.WebSocketRouteError({ reason: failure.reason, diagnostics: Operation.diagnosticsNow() })
+          : failure.error
+      }
+      const timeout = new Deadline.Timeout({
+        operation: "remove",
+        phase: "dispatchedUnconfirmed",
+        budget: Duration.seconds(1),
+        last: Option.none(),
+        history: [],
+        hint: Option.none(),
+        diagnostics: Operation.diagnosticsNow()
+      })
+      const logs: Array<string> = []
+      const logger = Logger.make(({ message }) => {
+        logs.push(String(message))
+      })
+      // Keep the first removal overdue so the others start without waiting for their replies.
+      const reply = yield* Deferred.make<void>()
+      const remove = (error: unknown, message: string) =>
+        ownership.inPage(page, Deferred.await(reply).pipe(Effect.andThen(Effect.fail(error))), "removal", message)
+          .pipe(Effect.provideService(Logger.CurrentLoggers, new Set([logger])))
+      const first = yield* remove(refusal, "binding").pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust("2 seconds")
+      assert.isTrue(yield* Fiber.join(first))
+      for (const error of [gone, lost, noReply, route(gone), route(lost), route(noReply)]) {
+        assert.isTrue(yield* remove(error, "expected failure"))
+      }
+      assert.isTrue(yield* remove(route(refusal), "route"))
+      assert.isTrue(yield* remove(timeout, "timeout"))
+      yield* Deferred.succeed(reply, undefined)
+      yield* settle
+      assert.deepStrictEqual(logs.sort(), ["binding", "route", "timeout"])
     }).pipe(Effect.scoped))
 
   it.effect("reports a document removal failure after the caller stopped waiting", () =>
