@@ -388,8 +388,6 @@ const calledInGoneContext = (params: Runtime.ConsoleAPICalledParams, event: Even
   const page = target?.page
   if (target === undefined || page === undefined) return
   const first = params.args[0]?.value
-  // Strider's own call, which the host bridge can't take out of the string
-  if (typeof first === "string" && first.startsWith(captureMarker)) return
   if (callReportedBefore(target, params.timestamp, 0, event.received)) return
   const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
   const fact: Adapter.Fact = {
@@ -453,6 +451,16 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target === undefined) return
       if (target.cached === true) {
         ;(target.heard ??= []).push(deferred(params, event, called))
+        return
+      }
+      // Strider's own call, which reaches here once no host bridge is there to take it: as a replay after its route
+      // is released
+      const first = params.args[0]?.value
+      if (params.type === "debug" && typeof first === "string" && first.startsWith(captureMarker)) {
+        const objectId = params.args[1]?.objectId
+        if (objectId !== undefined) {
+          state.buffer.later(Runtime.releaseObject({ objectId }).pipe(Protocol.on(target.session), Effect.ignore))
+        }
         return
       }
       const contextId = params.executionContextId as number

@@ -151,11 +151,14 @@ describe("Chromium connected frames", () => {
           `<script>console.log("first"); onload = () => setTimeout(() => location.replace("${next}"))</script>`
         )
         // An iframe that loads another document, and one removed
-        yield* loaded.goto(fixtureUrl(
-          origin,
-          `${frame(replaced)}<script>onload = () => { const gone = document.body.appendChild(` +
-            `document.createElement("iframe")); gone.contentWindow.console.log("gone"); gone.remove() }</script>`
-        ))
+        yield* loaded.goto(
+          fixtureUrl(
+            origin,
+            `${frame(replaced)}<script>onload = () => { const gone = document.body.appendChild(` +
+              `document.createElement("iframe")); gone.contentWindow.console.log("gone"); gone.remove() }</script>`
+          ),
+          { waitUntil: "load" }
+        )
         yield* ConsoleMessage.history(loaded).pipe(
           Effect.repeat({ until: (history) => history.entries.some((message) => message.text === "next") }),
           Deadline.within("5 seconds")

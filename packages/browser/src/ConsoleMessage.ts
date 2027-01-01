@@ -367,8 +367,8 @@ export type Source = typeof Source.Type
  * main frame, and `none` for a worker's message. It is always `none` on stock WebKit, which names no frame for a
  * console message, and `none` on Firefox for a frame's messages while it has a dedicated worker running, and for a
  * replaced document's late messages if it had one, since Firefox sends the worker's messages as the frame's. It is
- * `none` on Chromium for a message Strider first hears of after its frame is gone, as one of a frame removed before
- * Strider connected. Chromium keeps such a message as one string, so its `text` is Chromium's own, which can differ
+ * `none` on Chromium for a message Strider first hears of after the document that wrote it is gone, as when its frame
+ * was removed, or loaded another document, before Strider connected. Chromium keeps such a message as one string, so its `text` is Chromium's own, which can differ
  * from how the same call reads otherwise: an object reads `[object Object]` and format specifiers such as `%s` can be
  * left in place. It has no arguments.
  *

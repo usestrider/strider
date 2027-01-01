@@ -27827,7 +27827,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           ],
           called("log", 7, marker, 7)
         )
-        assert.deepStrictEqual(h.messages(), [`${marker} [object Object]`])
+        assert.deepStrictEqual(h.messages(), [`${marker} Object`])
         assert.include(
           h.sent.filter((command) => command.method === "Runtime.releaseObject").map((command) =>
             command.params.objectId
