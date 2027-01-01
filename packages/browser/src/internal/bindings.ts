@@ -190,7 +190,8 @@ export const install = (
   global.Object.defineProperty(global, name, { value: call, configurable: true, writable: true })
   global.Object.defineProperty(global, key, {
     configurable: true,
-    value: {
+    // Frozen, as a restore reads `document` to tell whose answers to send: it stays the name the calls were sent under
+    value: ({} as any).constructor.freeze({
       document: documentName,
       // Sends again every call that couldn't be sent, or went over a channel since replaced, as Firefox's is in a
       // restored document. The host ignores one it has already received.
@@ -222,7 +223,7 @@ export const install = (
         }
         waitingCount = 0
       }
-    }
+    })
   })
 }
 
@@ -317,7 +318,7 @@ const documentsIn = (state: Model.PageState): ReadonlyArray<Target.DocumentId> =
  * The names a document gives the registry's bindings numbered in `numbers`, one `number name` to a line. It reads no
  * global by name, as `sweep` doesn't.
  */
-const namesOf = (prefix: string, numbers: ReadonlyArray<number>) =>
+export const namesOf = (prefix: string, numbers: ReadonlyArray<number>) =>
   `() => {
 const global = (function () { return this })()
 let found = ""

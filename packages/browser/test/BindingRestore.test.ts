@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import * as vm from "node:vm"
 import * as Adapter from "../src/internal/adapter.ts"
-import { install } from "../src/internal/bindings.ts"
+import { install, namesOf } from "../src/internal/bindings.ts"
 import * as Serializer from "../src/internal/pageSerializer.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
 import { harness } from "./utils/WebSocketHostHarness.ts"
@@ -250,6 +250,21 @@ this.bridge = bridge; this.sent = sent`,
   const [name] = JSON.parse(vm.runInContext("sent[0]", page))
   assert.isString(name)
   assert.isNotEmpty(name)
+})
+
+it("gives a restore the name its calls carry, which a page can't change", () => {
+  const page = vm.createContext({ console, crypto: globalThis.crypto, performance })
+  vm.runInContext("const sent = []; this.sent = sent; this.bridge = (text) => sent.push(text)", page)
+  vm.runInContext(`(${install.toString()})("f", "bridge", "mine.1", "binding", "", ${Serializer.source})`, page)
+  vm.runInContext(
+    `const binding = this[Symbol.for("strider.binding.mine.1")]
+Reflect.set(binding, "document", "another")
+Reflect.defineProperty(binding, "document", { value: "another" })
+f()`,
+    page
+  )
+  const [name] = JSON.parse(vm.runInContext("sent[0]", page))
+  assert.strictEqual(vm.runInContext(`(${namesOf("strider.binding.mine.", [1])})()`, page), `1 ${name}\n`)
 })
 
 it.effect("counts a document whose answer's send goes unanswered among the 64", () =>
