@@ -6,7 +6,8 @@ order: 5
 
 An init script sets up what a page's own scripts read as they load, such as a global or a stub, since it runs
 before them. [`page.evaluate`](/docs/pages/expectations#evaluating-in-the-page) after `goto` comes too late for
-that.
+that. On an attached Chromium, a tab that opens by itself can run its first document's own scripts before a
+context's init script, which is what [`timing: "bestEffort"`](/docs/api/browser/InitScript#Options) accepts.
 
 ## Adding a script
 
