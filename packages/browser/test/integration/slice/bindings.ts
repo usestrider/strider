@@ -733,6 +733,50 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
 
       // WebKit refuses `page.back()`.
       if (name !== "WebKit") {
+        it.effect("a restored document gets its own answer even if its script copied an earlier document's name", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const started = yield* Deferred.make<void>()
+            const release = yield* Deferred.make<void>()
+            yield* page.exposeBinding(
+              "slow",
+              numbers,
+              ([a, b]) =>
+                Effect.suspend(() => a === 4 ? Deferred.succeed(started, undefined) : Effect.void).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.as(a + b)
+                )
+            )
+            const call = (first: boolean) =>
+              page.evaluateInMainWorld((first) => {
+                const key = Object.getOwnPropertySymbols(window).find((key) =>
+                  key.description?.startsWith("strider.binding.")
+                )
+                if (key !== undefined) {
+                  const binding = (window as any)[key]
+                  if (first) sessionStorage.setItem("previous", binding.document)
+                  else Reflect.set(binding, "document", sessionStorage.getItem("previous"))
+                }
+                ;(window as any).waiting = (window as any).slow(first ? 2 : 4, first ? 3 : 5).then(String, String)
+              }, first)
+            yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+            yield* call(true)
+            yield* leaveFromPage(page, fixtureUrl(origin, "two"))
+            yield* call(false)
+            yield* Deferred.await(started)
+            yield* leaveFromPage(page, fixtureUrl(origin, "three"))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            yield* Deferred.succeed(release, undefined)
+            const got = yield* page.evaluateInMainWorld(() =>
+              Promise.race([
+                (window as any).waiting as Promise<string>,
+                new Promise<string>((resolve) => setTimeout(resolve, 2000, "still waiting"))
+              ])
+            )
+            assert.strictEqual(got, "9")
+          }).pipe(Effect.scoped))
+
         it.effect("a restored page that replaced Symbol gets a kept answer, and a running call its own, once", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
