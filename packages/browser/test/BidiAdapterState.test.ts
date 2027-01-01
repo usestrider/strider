@@ -12679,7 +12679,7 @@ it.effect("runs a kept context route before a page's script while another route 
     const bridges = yield* Scope.make()
     const route = (letter: string): Adapter.Declaration => ({
       ...appends(letter),
-      source: `__strider_webSocketRouting__ ??= null; globalThis.order += '${letter}';`,
+      source: `__strider_webSocketRouting__ ??= { retain() {} }; globalThis.order += '${letter}';`,
       hostBridge: {
         name: `bridge-${letter}`,
         token: letter,
