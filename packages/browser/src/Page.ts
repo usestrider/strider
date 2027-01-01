@@ -1407,8 +1407,8 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    *
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
-   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. A function or
-   * symbol anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].cb`.
+   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. A function,
+   * symbol, or invalid `Date` anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].cb`.
    * A handle, whether it is an argument or nested anywhere inside one (in an array, an object, a `Map`, or a `Set`),
    * refers to its existing value, in its own realm only; one from another realm fails with `NotSerializable`, naming
    * its path. These argument rules are separate from `JSHandle.Serialized`, which describes the returned value and
@@ -1713,6 +1713,9 @@ export interface Page extends ReadonlyPage {
    * On Chromium and Firefox, dismissing a `beforeunload` prompt that holds the traversal fails with
    * `NavigationCanceled` and `why: "beforeunload"`. The current history entry and document stay active.
    *
+   * On Chromium, it first waits for Strider to finish attaching to the cross-site iframes of the page it goes
+   * back to, and to their workers.
+   *
    * **Example** (Going back to the cart)
    *
    * ```ts import.meta.vitest
@@ -1752,6 +1755,9 @@ export interface Page extends ReadonlyPage {
    * On Chromium and Firefox, dismissing a `beforeunload` prompt that holds the traversal fails with
    * `NavigationCanceled` and `why: "beforeunload"`. The current history entry and document stay active.
    *
+   * On Chromium, it first waits for Strider to finish attaching to the cross-site iframes of the page it goes
+   * forward to, and to their workers.
+   *
    * **Example** (Returning after going back)
    *
    * ```ts import.meta.vitest
@@ -1775,8 +1781,8 @@ export interface Page extends ReadonlyPage {
    *
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
-   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. A function or
-   * symbol anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].cb`.
+   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. A function,
+   * symbol, or invalid `Date` anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].cb`.
    * A handle, whether it is an argument or nested anywhere inside one (in an array, an object, a `Map`, or a `Set`),
    * refers to its existing value, in its own realm only; one from another realm fails with `NotSerializable`, naming
    * its path. These argument rules are separate from `JSHandle.Serialized`, which describes the returned value and

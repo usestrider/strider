@@ -908,6 +908,13 @@ describe("Evaluation.toLocal", () => {
     assert.include(error.reason.hint, "A function has no by-value form")
   })
 
+  it("refuses an invalid date at its own path", () => {
+    const error = failure([1, { when: new Date(NaN) }])
+    assert(error._tag === "Reason" && error.reason._tag === "NotSerializable")
+    assert.strictEqual(error.reason.path, "args[1].when")
+    assert.include(error.reason.hint, "invalid Date")
+  })
+
   it("dies on a released nested handle", () => {
     const h = handle({ type: "number", value: 1 })
     Effect.runSync(h.release)

@@ -41,7 +41,7 @@ import {
   type TargetEntry
 } from "./state.ts"
 import { whileSwapping } from "./swapping.ts"
-import { restoreFrames, restoreWorkers } from "./targets.ts"
+import { cachedListening, restoreFrames, restoreWorkers } from "./targets.ts"
 import {
   addFrame,
   commit,
@@ -220,6 +220,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // won't load, then ended its navigation. A download is decided from a response, so it isn't one of these.
       // An error status with no body whose error page never committed ended its navigation too
       for (const navigation of Array.from(frame.navigations.values())) {
+        navigation.stoppedLoading = true
         if (navigation.beforeUnload === "dismissed") {
           endRefusedNavigation(state, navigation, received)
         } else if (navigation.beforeUnload === "open") {
@@ -695,6 +696,8 @@ export const traverse = Effect.fnUntraced(function*(
   )
   const entry = history.entries[history.currentIndex + delta]
   if (entry === undefined) return Option.none<PageNavigation.Id>()
+  // A cached document's sessions must hear its requests before it is restored. The entry's id stays right meanwhile
+  yield* cachedListening(state, page, entry.url)
   const navigation = yield* sendExpected(
     state,
     frame,

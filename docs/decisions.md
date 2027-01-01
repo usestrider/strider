@@ -610,6 +610,16 @@ timer that came due meanwhile fires once, an interval too, and reads the clock a
 was rejected: the list would grow for as long as the clock is installed, and one restore could run thousands of
 callbacks.
 
+**A page clock declares what moves it before sending it, and sends what stops or starts it before declaring.** A
+step that moves the clock (`adjust`, `setTime`, and `pauseAt` on a paused one) can fire timers that open documents,
+such as an iframe or a redirect. Declared first, such a document starts at the new time from its first script, ahead
+of the page that opened it until the operation returns; declaring afterwards was rejected, since a redirected page
+would load with a time earlier than the page it came from. A step that stops or starts the clock (`resume`, and the
+pause that `pauseAt` makes of a running or fixed clock before it moves it) reaches the open documents first:
+declaring takes time, in which their timers and frames would go on as they were, so a timer past the pause could
+fire, and one waiting on a resume would read the wrong time. A document listed only after a step was sent is brought
+to the timeline before the operation returns.
+
 **A route's change can't set or remove a header the browser owns.** The Fetch standard's forbidden request headers,
 such as `Cookie`, `Origin`, `Host`, `Trailer`, and any `Sec-` or `Proxy-` header, are the browser's to send, as a
 page's script can't set them: a change to one is ignored without an error, as `Content-Length` already was, and the
@@ -867,6 +877,18 @@ error once the page shows that nothing replaced the other. It ends at its reques
 error page, since Firefox may send none. Its request was sent before the navigation it shares an identity with could
 be replaced, so a command holding one is not a command waiting to start that supersedes another. Failing it at the
 error reply was rejected, since Firefox then loads the page.
+
+A commit with no start can also be an earlier load's, so the identity alone doesn't say whose it is: Firefox
+registers a `navigate` or `reload` command's identity before its load starts, so the load the command replaces can
+still commit its document under it. Where Strider has such a load to account for, the commit takes neither the
+identity nor the command. Firefox keeps one navigation per tab, and labels every start with a command's registered
+identity until that navigation finishes or a later command replaces it, so a start under another identity settles the
+command: it goes with the command or supersedes it. Firefox can also drop the command's load for the earlier document.
+That document's `load` alone doesn't prove it, since Firefox can commit and load it and still start a reload, so the
+page is then asked whether a start is coming, and asked twice, since a reload first asks Firefox's parent process
+about session history. Rejected: telling a waiting command's start by its URL alone; reading every commit with no
+start as an earlier load's, since a command whose identity does commit with none would wait out its deadline; reading
+the earlier document's `load` as proof of a drop; and retries, timers, or longer deadlines.
 
 A failed BiDi navigation with its `navigate` or `reload` command unanswered ends when Firefox has finished it, not
 at its document request's `network.fetchError`: at its error page's commit under its own identity, at

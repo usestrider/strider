@@ -137,7 +137,7 @@ export interface BrowserWorker extends ObservedBrowserWorker {
    * Arguments cross by value, as `Page.evaluate`'s do: primitives, `Date`, `RegExp`, `Map`, `Set`, arrays, and
    * plain objects, recursively. A `JSHandle` from the worker's realm, such as one `evaluateHandle` returned,
    * crosses as the value it refers to, whether it is an argument or nested anywhere inside one; one from another
-   * realm, or a value that can't cross, fails with `NotSerializable`, naming its path.
+   * realm, or a value that can't cross, such as an invalid `Date`, fails with `NotSerializable`, naming its path.
    *
    * On Chromium, an evaluation in a dedicated worker that has just started waits until the worker's script has
    * loaded and any init scripts for it have run, then goes ahead; if the worker ends first, it fails with the

@@ -1438,6 +1438,11 @@ export const response = (
  * instrumentation. On Chromium, a route handler can get its request before the browser has reported the request
  * itself; it can be acquired then, and the wait first waits for that report.
  *
+ * **Gotchas**
+ *
+ * On Chromium, the end of a request from a page's own dedicated worker isn't reported if the server answers while
+ * the page is in the back/forward cache.
+ *
  * **Example** (Waiting for a download request to finish loading)
  *
  * ```ts import.meta.vitest

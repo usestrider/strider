@@ -633,12 +633,15 @@ const sent = (
   // A worker with no page names its context for a request no realm sent, as a new service worker's script, which
   // its session reports before the worker has one, so the context's events report it
   const { context, page } = unattributedIn(state, initiator, target)
+  const sender = senderOf(state, request)
   state.buffer.emit({
     _tag: "RequestSent",
     ...(hop.adopted === undefined ? {} : { adopted: hop.adopted }),
     ...(context === undefined ? {} : { context }),
-    // One whose frame or worker is listed no longer is its page's
-    ...(page !== undefined && senderOf(state, request).gone ? { page } : {}),
+    // One whose frame or worker is listed no longer, or whose worker has no realm yet, is its page's
+    ...(page !== undefined && (sender.gone || (sender.worker !== undefined && sender.worker.realm === undefined))
+      ? { page }
+      : {}),
     request: new NetworkRequest.NetworkRequest({
       hop: request.hop,
       method: Kit.methodOf(hop.method),

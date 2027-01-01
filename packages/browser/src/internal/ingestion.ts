@@ -11,6 +11,8 @@
  * - **Syncs.** A session the lifecycle attaches is held until the fold syncs it: its events are published but
  *   not folded until a snapshot of its state is in, and then those after the snapshot are folded on top. A sync's
  *   replies wait on the worker, so it goes on with other work meanwhile.
+ * - **Children's attaches.** No snapshot of a session says which sessions are attached under it, so a held attach
+ *   of a child is folded whatever the snapshot shows, in its place among the held events, and only once.
  * - **Ends.** A session's end is folded where it was received, ahead of everything received after it, on every
  *   session. A sync still pending then, as when a worker closes at once, is interrupted without being waited for,
  *   and its snapshot is dropped: the held events are folded on their own, past those an earlier snapshot took,
@@ -23,7 +25,8 @@
  * - **Overlapping syncs.** Syncs of one session may overlap, and each snapshot replaces the last one applied, in
  *   the order they complete. Every held event stays held until the last pending sync is done: a snapshot applied
  *   while another sync is pending has the held events after it folded on top, and keeps them for the next, so
- *   whichever snapshot comes last still has every event after it folded on top. Any `Synced.after` effects run in
+ *   whichever snapshot comes last still has every event after it folded on top, except a child's attach, which is
+ *   folded on the first. Any `Synced.after` effects run in
  *   fibers of their own once all pending syncs and resyncs have settled and the session is unheld, unless the
  *   session ended.
  * - **Integrity.** Each session's queued events are limited in count and bytes. Going past a limit, or a folded
@@ -48,6 +51,8 @@ export interface Ingest {
   readonly parent: Ingest | undefined
   /** The receive sequence of the message that attached it, which its parent's events share. */
   readonly attachedAt: number
+  /** The receive sequences of the messages that attached its children, which tell their attaches from its other events. */
+  readonly childAttaches: Set<number>
   readonly subscribers: Map<string, Set<Subscriber>>
   /** Complete once the worker has delivered the end. */
   readonly ended: Deferred.Deferred<Protocol.SessionEnded>
@@ -78,7 +83,7 @@ export interface Ingest {
    * held for the snapshot of a sync still pending to replace it: an end that gives the sync up skips them.
    */
   foldedThrough: number
-  liveDuringSync: ((method: string) => boolean) | undefined
+  liveDuringSync: ((method: string, params: unknown) => boolean) | undefined
   lastLiveDuringSync: number
   /** The events held for a sync, and among them the ends of children whose attach is held here. */
   held: Array<QueuedEvent | End>
@@ -267,6 +272,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         session,
         parent,
         attachedAt: received,
+        childAttaches: new Set(),
         subscribers: new Map(),
         ended: Deferred.makeUnsafe(),
         ending: undefined,
@@ -290,6 +296,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         settles: [],
         afterSync: []
       }
+      parent?.childAttaches.add(received)
       ingests.set(session, ingest)
       live.add(ingest)
       return ingest
@@ -424,6 +431,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       }
       ingest.finished = true
       live.delete(ingest)
+      ingest.parent?.childAttaches.delete(ingest.attachedAt)
       if (fold !== undefined) yield* fold.ended(ingest.session, reason, received)
       options.released(ingest.session)
       const ended = new Protocol.ProtocolError({ reason })
@@ -561,7 +569,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
           }
           ingest.queuedEvents--
           ingest.queuedBytes -= work.bytes
-          if (ingest.holding && ingest.liveDuringSync?.(work.method)) {
+          if (ingest.holding && ingest.liveDuringSync?.(work.method, work.params)) {
             publish(work, yield* foldEvent(work))
             ingest.lastLiveDuringSync = work.received
             return
@@ -589,6 +597,11 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
           // one, and kept to fold again on the next
           const last = ingest.syncs === 1
           const held = ingest.held
+          // A child's attach, once folded, isn't held to be folded again. Found before the replay, which may end the child
+          const childAttaches = new Set(
+            held.filter((event) => event._tag === "Event" && ingest.childAttaches.has(event.received))
+          )
+          const attaches = (event: QueuedEvent | End) => childAttaches.has(event)
           ingest.holding = false
           if (last) advance(ingest, work.synced.through)
           for (let i = 0; i < held.length; i++) {
@@ -598,12 +611,12 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
               yield* endNow(event)
               continue
             }
-            if (event.received <= work.synced.through) continue
+            if (event.received <= work.synced.through && !attaches(event)) continue
             yield* foldEvent(event)
             if (ingest.holding) {
               // Lost again: what is left waits for the next sync, or is dropped with the session's end. A
               // pending sync's snapshot may be older, so it keeps the events before this one too.
-              ingest.held = last ? held.slice(i + 1) : held.filter((_, j) => j !== i)
+              ingest.held = last ? held.slice(i + 1) : held.filter((each, j) => j > i || (j < i && !attaches(each)))
               ingest.heldBytes = ingest.held.reduce(
                 (bytes, held) => bytes + (held._tag === "Event" ? held.bytes : 0),
                 0
@@ -617,6 +630,11 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
           if (!last) {
             ingest.holding = true
             ingest.foldedThrough = held.at(-1)?.received ?? ingest.foldedThrough
+            ingest.held = held.filter((each) => !attaches(each))
+            ingest.heldBytes = ingest.held.reduce(
+              (bytes, held) => bytes + (held._tag === "Event" ? held.bytes : 0),
+              0
+            )
             return yield* syncDone(ingest)
           }
           ingest.held = []
