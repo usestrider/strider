@@ -8166,6 +8166,51 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
+        it.effect("keeps only the new document of a restored iframe that moves to its parent's renderer", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const next = fixtureUrl(origin, "<p>next</p><script>onpageshow = () => console.log(\"moved\")</script>")
+            // What it does before it moves is about a document that is gone by the time the restore is read
+            const outer = fixtureUrl(
+              crossSite,
+              `<p>outer</p><script>onpageshow = event => {
+                if (!event.persisted) return
+                history.pushState(null, "", "#pushed")
+                document.body.append(document.createElement("iframe"))
+                location.replace(${JSON.stringify(next)})
+              }</script>`
+            )
+            // Keeps the page busy, so the iframe moves before Chromium reports the page's restore
+            const framed = fixtureUrl(
+              origin,
+              `<iframe src="${outer}"></iframe><script>onpageshow = event => {
+                if (!event.persisted) return
+                const end = performance.now() + 700
+                while (performance.now() < end);
+              }</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.route("https://unused.test/**", () =>
+                Route.fulfill(HttpServerResponse.text("unused")))
+              yield* page.goto(framed, { waitUntil: "load" })
+              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              const shown = yield* ConsoleMessage.next(page, { text: "moved" }).pipe(Deadline.within("3 seconds"))
+              assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+              yield* shown
+              const tree = yield* page.frames
+              assert.strictEqual(tree.children[0]?.url, next)
+              assert.deepStrictEqual(tree.children[0]?.children, [])
+              const frame = yield* page.frameById(tree.children[0]!.id)
+              assert.strictEqual(
+                yield* frame.evaluate(() =>
+                  document.body.innerText
+                ).pipe(Deadline.within("2 seconds")),
+                "next"
+              )
+            }))
+          }), timeout)
+
         it.effect("reports what a frame a restored cross-site frame removed had logged in pageshow", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
