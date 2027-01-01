@@ -163,7 +163,8 @@ export const observe = (
     // Unrelated to the token: the page can see the binding's name until the script captures it.
     const name = `__strider_ws_${crypto.randomUUID().replaceAll("-", "")}`
     const transport = adapter.info.protocol === "webkit" ? "console" : "binding"
-    const source = Shim.observeSource(name, token, transport, adapter.info.protocol === "bidi")
+    const restoring = Routes.restoresOf(runtime, entry)
+    const source = Shim.observeSource(name, token, transport, restoring.secret, adapter.info.protocol === "bidi")
     let live = true
     // Whether a realm's reference to its script is kept: past `live`, so that removal gets those still arriving
     let accepting = true
@@ -246,6 +247,8 @@ export const observe = (
       }
       const fact = toFact(token, realm, value)
       if (Option.isNone(fact)) return
+      // A restored document's script still reports the sockets it was left with, which this realm has no connection for
+      if (value.type !== "socketCreated" && open.get(realm)?.has(value.id) !== true) return
       let sockets = open.get(realm)
       if (sockets === undefined) {
         sockets = new Map()
@@ -311,6 +314,8 @@ export const observe = (
       name,
       token,
       scope: bridgeScope,
+      // The shim takes the channel off `window`, and the restore step hands it the new one
+      reconnects: true,
       captured: (realm, handle, isAlive) =>
         Effect.suspend(() => {
           if (!accepting || isAlive?.() === false) return adapter.releaseHandles([handle])
@@ -376,6 +381,7 @@ export const observe = (
     })
     const cleanup = Effect.suspend(() => {
       live = false
+      restoring.live.delete(restorable)
       const removalFailed = "WebSocket observation removal failed"
       const removal = Routes.realmRemoval(runtime, {
         realms: () => realms,
@@ -414,7 +420,7 @@ export const observe = (
         // are listed after unregistering, so that a popup opened until then is among them.
         Effect.andThen(unregister),
         Effect.andThen(installing.settled),
-        Effect.tap((stuck) => Effect.sync(() => stuck === undefined ? undefined : removal.gaveUp(stuck))),
+        Effect.tap((stuck) => Effect.sync(() => stuck.forEach(removal.gaveUp))),
         Effect.andThen(Runtime.announcedPages(runtime, declarationScope)),
         Effect.andThen(pagesNow),
         Effect.flatMap(removal.since)
@@ -423,6 +429,66 @@ export const observe = (
     // Runs apart from its callers, so that interrupting one neither cuts it short nor lets another return early
     const remove = DeclarationCleanup.once(cleanup, teardown, runtime.model.scope)
     yield* Effect.addFinalizer(() => remove)
+    const declaring = (restored: boolean) => () =>
+      `(old) => {
+                  const holder = old ?? ${Shim.join(restoring.secret)};
+                  ${restored ? `holder.reconnect(${JSON.stringify(token)}, ${JSON.stringify(name)});` : ""}
+                  holder.observe(${JSON.stringify(name)}, ${JSON.stringify(token)}, ${JSON.stringify(transport)});
+                  return holder;
+                }`
+    const installInto = (
+      each: Model.PageEntry,
+      found: ReturnType<typeof adapter.realm>,
+      declare: (realm: Target.RealmId) => string,
+      /** Whether the realm may have nothing of the observation to hand back. */
+      optional = false
+    ) =>
+      found.pipe(
+        Effect.flatMap((realm) => {
+          const evaluation = Effect.suspend(() => {
+            // The shim already in the document is joined: a route's, so that routed sockets stay unobserved
+            const old = shims.get(realm)
+            return adapter.evaluate(realm, {
+              functionDeclaration: declare(realm),
+              arguments: old === undefined ? [] : [{ _tag: "Handle", handle: old.handle }],
+              awaitPromise: false,
+              result: "handle",
+              userActivation: false
+            })
+          }).pipe(
+            Effect.flatMap((result) =>
+              result._tag === "Value" && "handle" in result.value && result.value.handle !== undefined
+                ? installing.keep(realm, result.value.handle, bridge.captured(realm, result.value.handle))
+                : optional
+                ? Effect.void
+                : Effect.die("Watching a loaded document's WebSockets returned no handle")
+            )
+          )
+          return BoundedAdapter.following(
+            installing.step(evaluation, each).pipe(Routes.inTurnIn(entry, realm)),
+            "the call into the page",
+            runtime.model.scope
+          )
+        }),
+        Effect.catchIf(
+          (error): error is Adapter.AdapterError =>
+            error instanceof Adapter.AdapterError && error.reason._tag === "Gone",
+          () => Effect.void
+        )
+      )
+    const restorable: Routes.Restorable = {
+      token,
+      page,
+      install: (each, document) => installInto(each, adapter.realm(document, { _tag: "Main" }), declaring(true)),
+      reconnect: (each, realm) =>
+        installInto(
+          each,
+          Effect.succeed(realm),
+          () => Shim.reconnectWorker(restoring.secret, token, name, []),
+          true
+        )
+    }
+    restoring.live.add(restorable)
     yield* Effect.gen(function*() {
       yield* installing.step(
         adapter.declare(declarationScope, {
@@ -448,41 +514,7 @@ export const observe = (
         ]
         for (const document of documents) {
           if (!live) return
-          yield* adapter.realm(document, { _tag: "Main" }).pipe(
-            Effect.flatMap((realm) => {
-              const evaluation = Effect.suspend(() => {
-                // The shim already in the document is joined: a route's, so that routed sockets stay unobserved
-                const old = shims.get(realm)
-                return adapter.evaluate(realm, {
-                  functionDeclaration: `(old) => {
-                  const holder = old ?? (${Shim.install.toString()})();
-                  holder.observe(${JSON.stringify(name)}, ${JSON.stringify(token)}, ${JSON.stringify(transport)});
-                  return holder;
-                }`,
-                  arguments: old === undefined ? [] : [{ _tag: "Handle", handle: old.handle }],
-                  awaitPromise: false,
-                  result: "handle",
-                  userActivation: false
-                })
-              }).pipe(
-                Effect.flatMap((result) =>
-                  result._tag === "Value" && "handle" in result.value && result.value.handle !== undefined
-                    ? installing.keep(realm, result.value.handle, bridge.captured(realm, result.value.handle))
-                    : Effect.die("Watching a loaded document's WebSockets returned no handle")
-                )
-              )
-              return BoundedAdapter.following(
-                installing.step(evaluation, each).pipe(Routes.inTurnIn(entry, realm)),
-                "the call into the page",
-                runtime.model.scope
-              )
-            }),
-            Effect.catchIf(
-              (error): error is Adapter.AdapterError =>
-                error instanceof Adapter.AdapterError && error.reason._tag === "Gone",
-              () => Effect.void
-            )
-          )
+          yield* installInto(each, adapter.realm(document, { _tag: "Main" }), declaring(false))
         }
       }
     }).pipe(Effect.onError(() => remove))
