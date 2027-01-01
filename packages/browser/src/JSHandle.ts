@@ -183,8 +183,8 @@ export interface JSHandle<A = unknown> extends Pipeable.Pipeable, Inspectable.In
    *
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
-   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. An invalid
-   * `Date` anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].when`.
+   * their own enumerable string keys. An invalid `Date` anywhere in an argument fails with `NotSerializable` at its
+   * path, such as `args[0].when`.
    * A handle, whether it is an argument or nested anywhere inside one (in an array, an object, a `Map`, or a `Set`),
    * refers to its existing value, in its own realm only; one from another realm fails with `NotSerializable`, naming
    * its path. These argument rules are separate from `JSHandle.Serialized`, which describes the returned value.
