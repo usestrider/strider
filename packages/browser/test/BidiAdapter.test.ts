@@ -1,6 +1,7 @@
 /** How the BiDi adapter closes a browser it launched, played over a fake transport, without launching one. */
 import { assert, describe, it } from "@effect/vitest"
 import { Deadline } from "@usestrider/browser"
+import { Protocol } from "@usestrider/browser/protocol"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -208,6 +209,8 @@ describe("the dedicated workers pages already had when BiDi connects", () => {
     readonly owned?: Readonly<Record<string, ReadonlyArray<string>>>
     readonly refused?: string
     readonly disconnect?: boolean
+    /** A context whose realms are never answered. */
+    readonly unanswered?: string
     /** Ends while the realms are being read. */
     readonly ends?: string
   }) {
@@ -232,6 +235,7 @@ describe("the dedicated workers pages already had when BiDi connects", () => {
             return
           }
           asked.push(context)
+          if (context === options.unanswered) continue
           if (context === options.refused) {
             yield* browser.receive({ type: "error", id: command.id, error: "unknown error", message: "refused" })
             continue
@@ -303,6 +307,16 @@ describe("the dedicated workers pages already had when BiDi connects", () => {
         owned: { C1: ["W1"], C2: ["W2"] },
         refused: "C1"
       })
+      assert.deepStrictEqual(reported(), [["W2.js", true]])
+    }))
+
+  it.live("keep a page's where another page's read times out", () =>
+    Effect.gen(function*() {
+      const { reported } = yield* connect({
+        workers: ["W1", "W2"],
+        owned: { C1: ["W1"], C2: ["W2"] },
+        unanswered: "C1"
+      }).pipe(Protocol.withCommandTimeout("100 millis"))
       assert.deepStrictEqual(reported(), [["W2.js", true]])
     }))
 

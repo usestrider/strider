@@ -100,10 +100,10 @@ export const settle = Effect.fnUntraced(function*(
 
 /**
  * Names the owners of the workers held while connecting, from the realms of every page and iframe, then forgets those
- * none of them names. A read that fails names none of its context's.
+ * none of them names. A read that fails names none of its context's, unless the session ended, which fails this too.
  */
 export const adopt = Effect.fnUntraced(function*(state: State) {
   if (state.ownerlessWorkers.size === 0) return
-  yield* Preloads.realmsOf(state, Array.from(state.navigables.keys()))
+  yield* Preloads.readRealms(state, Array.from(state.navigables.keys()))
   yield* state.buffer.run(() => state.ownerlessWorkers.clear())
 })

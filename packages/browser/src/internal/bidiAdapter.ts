@@ -658,7 +658,7 @@ export const connect = Effect.fnUntraced(
         Tree.reconcile(state, tree, blanks)
         state.adopting = false
       })
-      yield* OwnerlessWorkers.adopt(state)
+      yield* OwnerlessWorkers.adopt(state).pipe(Effect.catch(failConnect))
       if (options.ownership === "launched" && options.allowSystemAccess === true) {
         const access = yield* SystemAccess.check(state, version)
         state.systemAccess = access.scripts
