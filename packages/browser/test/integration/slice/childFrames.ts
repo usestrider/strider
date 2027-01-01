@@ -23,6 +23,7 @@ import * as Option from "effect/Option"
 import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { site } from "../adapter/harness.ts"
 import { supports } from "./capabilities.ts"
+import { leaveFromPage } from "./leaveFromPage.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -1075,7 +1076,7 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
                 : page.frame(page.locator("iframe")).locator("button")
               const held = yield* page.keyboard.hold("Shift")
               yield* clicked.click()
-              yield* page.goto(fixtureUrl(origin, "<p>next</p>"), { waitUntil: "load" })
+              yield* leaveFromPage(page, fixtureUrl(origin, "<p>next</p>"))
               yield* held.release
               assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
               yield* clicked.click()
