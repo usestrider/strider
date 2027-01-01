@@ -2685,6 +2685,31 @@ export const contents = (
               string: () => {
                 throw "TypeError"
               },
+              heldStack: () => {
+                function fail() {
+                  throw new Error("inner")
+                }
+                try {
+                  fail()
+                } catch (inner) {
+                  const message = `failed: ${(inner as Error).stack}`
+                  Object.assign(globalThis, { heldStack: message })
+                  throw new Error(message, { cause: inner })
+                }
+              },
+              heldStackAsync: async () => {
+                async function fail() {
+                  null
+                  throw new Error("inner")
+                }
+                try {
+                  await fail()
+                } catch (inner) {
+                  const message = `failed: ${(inner as Error).stack}`
+                  Object.assign(globalThis, { heldStackAsync: message })
+                  throw new Error(message, { cause: inner })
+                }
+              },
               // Chromium's description omits non-string values and splits names at the first `: `
               ...(name === "Chromium" ? {} : {
                 numericMessage: () => {
@@ -2706,6 +2731,11 @@ export const contents = (
               read[key] = [failure.reason.exception.name, failure.reason.exception.message]
               stacks[key] = failure.reason.exception.stack
             }
+            // The messages that hold another error's stack, as the page made them
+            const held = yield* evaluate(() => {
+              const { heldStack, heldStackAsync } = globalThis as unknown as Record<string, string>
+              return [heldStack!, heldStackAsync!] as const
+            })
             // Each browser words it in its own way
             const aggregateMessage = yield* evaluate(() =>
               Promise.any([]).catch((error: Error) =>
@@ -2717,7 +2747,7 @@ export const contents = (
               rejectedNoMessage: ["RangeError", ""],
               nameNotIdentifier: ["My Error", "boom"],
               nameNotIdentifierNoMessage: ["My Error", ""],
-              emptyName: ["Error", "boom"],
+              emptyName: [name === "Chromium" ? "TypeError" : "Error", "boom"],
               repeatedStack: ["TypeError", "boom"],
               prototypeName: ["FailedError", "boom"],
               aggregate: ["AggregateError", aggregateMessage],
@@ -2726,6 +2756,8 @@ export const contents = (
               // Stock WebKit answers with the getter's error as a string, and the thrown Error is gone
               throwingName: ["Error", name === "WebKit" ? "Error: no name" : "boom"],
               string: ["Error", "TypeError"],
+              heldStack: ["Error", held[0]],
+              heldStackAsync: ["Error", held[1]],
               ...(name === "Chromium" ? {} : {
                 numericMessage: ["Error", "404"],
                 numericName: ["404", "boom"],

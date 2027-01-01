@@ -23812,6 +23812,10 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       "E: boom\n    at real (a.js:1:1)",
       [{ name: "stack", type: "string", value: shorten(`Error\n    at foo (${"a".repeat(100)}.js:1:1)`) }]
     )
+    // 60. No `stack` preview, repeated lines ending the description, as from a replaced `stack` -> they are the stack
+    emit(60, "TypeError: boom\n    at foo\n    at foo", [], true)
+    // 61. No `stack` preview, repeated lines that frames follow, as from a message holding them -> the message
+    emit(61, "Error: boom\n    at foo\n    at foo\n    at real (a.js:1:1)", [], true)
 
     yield* state.buffer.flush
     const exceptions = facts
@@ -23877,7 +23881,9 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       ["Error", suffixMsg, true],
       ["A: B", "foo", true],
       ["A: B", "foo", true],
-      ["E", "boom", true]
+      ["E", "boom", true],
+      ["TypeError", "boom", true],
+      ["Error", "boom\n    at foo", true]
     ])
   }).pipe(Effect.scoped))
 
