@@ -895,7 +895,7 @@ const exceptionParts = (
       stack: description.startsWith(frameLine, message.end) ? Option.some(description) : Option.none()
     }
   }
-  const frames = stackStart(description, name, hint, callFrames)
+  const frames = stackStart(description, name, hint, callFrames, exception.preview !== undefined)
   const head = description.slice(0, frames)
   const stack = frames < description.length ? Option.some(description) : Option.none()
   // An empty or non-string own message isn't in the description, so `head` is the bare name and must not split on `: `
@@ -1134,7 +1134,8 @@ const stackStart = (
   description: string,
   name: string | undefined,
   hint: StackHint,
-  callFrames: ReadonlyArray<Runtime.CallFrame> | undefined
+  callFrames: ReadonlyArray<Runtime.CallFrame> | undefined,
+  previewed: boolean
 ): number => {
   if (hint._tag === "Exact") return hint.index
   const firstFrame = description.indexOf(frameLine)
@@ -1175,10 +1176,15 @@ const stackStart = (
       if (!matchesHint(end)) continue
       const tail = description.slice(firstFrame, end)
       const after = end + tail.length
+      // Without a preview of the error, as in an evaluation's reply, frames must follow the repeat: one that ends the
+      // description can as well be lines a replaced `stack` repeats. An uncaught exception's preview keeps it
+      const followed = previewed
+        ? after === description.length || description.startsWith(frameLine, after)
+        : description.startsWith(frameLine, after) && v8FrameLine.test(description.slice(after + 1).split("\n", 1)[0]!)
       if (
         !allV8Frames(tail) &&
         description.startsWith(tail, end) &&
-        (after === description.length || description.startsWith(frameLine, after)) &&
+        followed &&
         !description.startsWith(tail, after)
       ) {
         return end
@@ -1677,8 +1683,17 @@ const runEvaluate = Effect.fnUntraced(function*(
           }
           if (reply.exceptionDetails !== undefined) {
             const details = reply.exceptionDetails
+            // From the reply alone: another read could wait behind a dialog or a busy page
+            const parts = details.exception?.subtype === "error"
+              ? exceptionParts(
+                details.exception,
+                details.text.replace(/^Uncaught (\(in promise\) )?/, ""),
+                details.stackTrace?.callFrames
+              )
+              : undefined
             return {
               _tag: "Exception",
+              ...(parts === undefined ? {} : { error: { name: parts.name, message: parts.message } }),
               text: details.exception?.description ?? details.text,
               exception: details.exception === undefined ? { type: "undefined" } : value(details.exception),
               stack: Option.fromUndefinedOr(details.exception?.description)
