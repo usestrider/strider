@@ -51,6 +51,7 @@ import * as Windows from "../src/internal/bidiAdapter/windows.ts"
 import * as BidiWire from "../src/internal/bidiWire.ts"
 import * as BoundedAdapter from "../src/internal/boundedAdapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as Declarations from "../src/internal/declarations.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as L1Obligations from "../src/internal/obligations.ts"
 import * as Operation from "../src/internal/operation.ts"
@@ -21382,3 +21383,83 @@ describe("BiDi requests of a removed navigable", () => {
       assert.isFalse(state.hops.has(hop))
     }).pipe(Effect.scoped))
 })
+
+for (
+  const { pattern, paused, scheme } of [
+    { pattern: "ws://strider.test/**", paused: true, scheme: "" },
+    { pattern: "wss://strider.test/**", paused: true, scheme: "s" },
+    { pattern: "**/ws", paused: true, scheme: "" },
+    { pattern: "http://strider.test/**", paused: false, scheme: "" },
+    { pattern: "https://strider.test/**", paused: false, scheme: "s" }
+  ]
+) {
+  it.effect(`reports a WebSocket's handshake by its ws${scheme}: URL, which ${pattern} ${paused ? "pauses" : "doesn't pause"}`, () =>
+    Effect.gen(function*() {
+      const { state, commands, facts } = yield* withPage()
+      const registration = state.ids.registration()
+      state.intercepts.set(registration, {
+        registration,
+        bidi: "handshakes" as State.InterceptEntry["bidi"],
+        scope: { _tag: "Browser" },
+        globs: [Declarations.glob(pattern)],
+        phases: ["request", "response"]
+      })
+      const handlers = Obligations.register(Network.register(Kit.handlers<State.Event>()))
+      const params = {
+        context: "C1",
+        userContext: "default",
+        navigation: null,
+        timestamp: 1,
+        redirectCount: 0,
+        isBlocked: true,
+        intercepts: ["handshakes"],
+        request: {
+          request: "handshake",
+          url: `http${scheme}://strider.test/ws`,
+          method: "GET",
+          headers: [{ name: "Sec-WebSocket-Key", value: { type: "string", value: "key" } }],
+          headersSize: 0,
+          bodySize: 0,
+          destination: "",
+          initiatorType: null,
+          timings: {}
+        }
+      }
+      handlers.apply("network.beforeRequestSent", params, { state })
+      handlers.apply("network.responseStarted", {
+        ...params,
+        response: {
+          url: `http${scheme}://strider.test/ws`,
+          status: 101,
+          statusText: "Switching Protocols",
+          protocol: "http/1.1",
+          fromCache: false,
+          headers: [],
+          headersSize: 0,
+          bytesReceived: 0,
+          content: { size: 0 }
+        }
+      }, { state })
+      yield* state.buffer.flush
+      const url = `ws${scheme}://strider.test/ws`
+      const sent = facts.flatMap((fact) => fact._tag === "RequestSent" ? [fact.request] : [])
+      assert.deepStrictEqual(sent.map((request) => [request.resourceType, String(request.url)]), [["webSocket", url]])
+      const opened = facts.flatMap((fact) =>
+        fact._tag === "ObligationOpened" && fact.subject._tag === "PausedRequest" ? [fact.subject] : []
+      )
+      assert.deepStrictEqual(
+        opened.map((subject) => [subject.phase, String(subject.request.url)]),
+        paused ? [["request", url], ["response", url]] : []
+      )
+      const responses = [
+        ...facts.flatMap((fact) => fact._tag === "ResponseReceived" ? [fact.response] : []),
+        ...opened.flatMap((subject) => Option.toArray(subject.response))
+      ]
+      assert.deepStrictEqual(responses.map((response) => String(response.url)), [url])
+      // One that no pattern pauses goes on at both phases
+      assert.strictEqual(
+        commands.filter((command) => command.method.startsWith("network.continue")).length,
+        paused ? 0 : 2
+      )
+    }))
+}

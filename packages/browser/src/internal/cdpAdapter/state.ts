@@ -641,6 +641,8 @@ export interface PageEntry {
   /** Active `runBeforeUnload` close requests in arrival order. */
   closeRequests?: Array<PageCloseRequest> | undefined
   ended: boolean
+  /** The workers it had as it attached, already running, and has yet to list (`pendingWorkers.ts`). */
+  pendingWorkers?: Set<string> | undefined
   /**
    * One screenshot of the page at a time, since Chromium applies a capture's clip to the whole page: taken before its
    * layout metrics, and once sent, held until the capture settles or the page's main document is replaced.
@@ -706,6 +708,8 @@ export interface DocumentEntry {
   restored?: Deferred.Deferred<void> | undefined
   readonly id: L1Target.DocumentId
   readonly frame: FrameEntry
+  /** The session that last committed the document here, or adopted it from its frame tree. */
+  reportedBy: TargetEntry | undefined
   loaderId: string | undefined
   url: string
   /** The origin and the frame's name as the document committed. A page can rename its window with no event. */
@@ -1914,6 +1918,10 @@ export interface State extends Kit.Ending {
   autoAttachReplied: number | undefined
   /** The service and shared workers attached at connect, whose first syncs the connect waits for. */
   readonly connectWorkers: Array<ProtocolClient.Session>
+  /** The workers and iframes discovery has named and not seen destroyed, with the target each is under. */
+  readonly discovered: Map<string, { readonly type: string; readonly parent: string | undefined }>
+  /** The pages with workers still to be listed (`pendingWorkers.ts`). */
+  readonly pendingWorkers: Set<PageEntry>
   /** Who waits for new pages, which their setup waits for. */
   readonly setupWait: SetupWait.SetupWait
   /** Whether a launch gave the whole browser a proxy, which a context created without one must not take. */
@@ -2037,6 +2045,8 @@ export const make = (options: {
     attachedAtConnect: true,
     autoAttachReplied: undefined,
     connectWorkers: [],
+    discovered: new Map(),
+    pendingWorkers: new Set(),
     setupWait: SetupWait.make(),
     launchProxy: false,
     popupWindowFrame: undefined,

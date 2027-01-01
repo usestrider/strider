@@ -32,6 +32,7 @@ import * as Urls from "../urls.ts"
 import { captureMarker } from "../webSocketShim.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
+import * as PendingWorkers from "./pendingWorkers.ts"
 import * as Responses from "./responses.ts"
 import {
   callReportedBefore,
@@ -270,6 +271,7 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
         context: Option.fromUndefinedOr((target.page?.context ?? state.workerContexts.get(target))?.id)
       }
     })
+    if (target.kind === "worker") PendingWorkers.stopWaiting(state, target)
     state.buffer.onDelivered(() => {
       if (realm.ended) return
       realm.delivered = true
@@ -288,7 +290,8 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
   if (frame === undefined && auxData.frameId !== undefined && target.page !== undefined) {
     if (restorePending(state, target.page)) {
       ;(target.orphans ??= []).push({
-        ...deferred(params, target.event, contextCreated),
+        ...deferred(params, target.event, heldContextCreated),
+        context: { id: context.id as number, frame: auxData.frameId, leftOut: false },
         contextId: context.id as number,
         uniqueId: context.uniqueId
       })
@@ -330,9 +333,22 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
   })
 }
 
-/** Whether the context is one of a frame the model doesn't have yet, whose creation is kept. */
-const unlisted = (target: TargetEntry, contextId: number): boolean =>
-  target.orphans?.some((orphan) => orphan.waits === undefined && orphan.contextId === contextId) === true
+/**
+ * {@link contextCreated} of a context that was kept for a frame the model didn't have. Only another session's document
+ * rules it out: an earlier document of the same session still gets a realm, which its held end removes in the same fold.
+ */
+function heldContextCreated(params: Runtime.ExecutionContextCreatedParams, event: Event): void {
+  const auxData = params.context.auxData as { readonly frameId?: string } | undefined
+  const document = frameOf(event.state, auxData?.frameId)?.document
+  // The frame shows another session's document, so the context's own, which it replaced, is never listed
+  if (document?.reportedBy !== undefined && document.reportedBy !== event.target) return
+  contextCreated(params, event)
+}
+
+/** The frame of a context the model didn't have the frame of, while its creation is kept. */
+const unlistedFrame = (target: TargetEntry, contextId: number): string | undefined =>
+  // The last, as an id can be used again once its context has ended
+  target.orphans?.findLast((orphan) => orphan.context?.id === contextId)?.context?.frame
 
 /**
  * Reports a console call, exception, or `Log` entry, or keeps it. One of a context whose frame isn't listed is kept on
@@ -347,7 +363,7 @@ const say = (
   report: () => void,
   takeRealm?: () => void
 ) => {
-  const keeps = (contextId !== undefined && unlisted(target, contextId)) ||
+  const keeps = (contextId !== undefined && unlistedFrame(target, contextId) !== undefined) ||
     (target.kind === "page" && (waits() || target.orphans?.some((orphan) => orphan.waits !== undefined) === true))
   if (keeps) (target.orphans ??= []).push({ received, contextId, uniqueId: undefined, waits, takeRealm, fold: report })
   else report()
@@ -694,7 +710,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       const key = contextKey(target, contextId)
       const listed = state.realmsByContext.get(key)
-      if (listed === undefined && !unlisted(target, contextId)) {
+      // The frame of a message kept for one the model doesn't have
+      const ofUnlisted = listed === undefined ? unlistedFrame(target, contextId) : undefined
+      if (listed === undefined && ofUnlisted === undefined) {
         // Counted as reported, so that it isn't once it comes with context 0
         if (target.leftOut?.has(contextId)) callReportedBefore(target, params.timestamp, contextId, event.received)
         return
@@ -708,7 +726,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const report = () => {
         takeRealm()
         const realm = held
-        if (realm === undefined) return
+        if (realm === undefined) {
+          // The frame can be listed by now without the context's document: by its next one's commit, or by its new
+          // process's session
+          const frame = ofUnlisted === undefined ? undefined : state.frames.get(ofUnlisted)
+          if (frame === undefined || callReportedBefore(target, params.timestamp, contextId, event.received)) return
+          state.buffer.emit(goneCall(params, frame.page.id, frame.id, formatted(params), at))
+          return
+        }
         if (callReportedBefore(target, params.timestamp, contextId, event.received)) return
         const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
         // Only where a subscriber asked for them does a message keep its arguments, each object as a handle: a
@@ -754,7 +779,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           })
         })
       }
-      const waits = () => held !== undefined ? held.pending && !held.ended : unlisted(target, contextId)
+      const waits = () =>
+        held !== undefined ? held.pending && !held.ended : unlistedFrame(target, contextId) !== undefined
       say(target, event.received, contextId, waits, report, takeRealm)
     })
     // What the browser itself writes to the console, such as a CSP violation, a blocked or failed load, or a
@@ -801,18 +827,20 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const key = contextId === undefined ? undefined : contextKey(target, contextId)
       const listed = key === undefined ? target.realm : state.realmsByContext.get(key)
       const at = Adapter.now()
-      // Kept for a frame the model doesn't have
-      const ofUnlisted = listed === undefined && contextId !== undefined && unlisted(target, contextId)
+      // The frame of a message kept for one the model doesn't have
+      const ofUnlisted = listed === undefined && contextId !== undefined
+        ? unlistedFrame(target, contextId)
+        : undefined
       let held = listed
       // Only one of a frame that wasn't listed as received: an id unknown otherwise names no realm later
       const takeRealm = () => {
-        if (ofUnlisted) held ??= state.realmsByContext.get(key!)
+        if (ofUnlisted !== undefined) held ??= state.realmsByContext.get(key!)
       }
       const report = () => {
         takeRealm()
         const realm = held
-        // Of a frame never listed
-        if (realm === undefined && ofUnlisted) return
+        // Of a frame never listed. One listed without the context's document still has it reported
+        if (realm === undefined && ofUnlisted !== undefined && !state.frames.has(ofUnlisted)) return
         if (reportedBefore(target, "exception", params.timestamp, details.exceptionId, event.received)) return
         const fact = exceptionFact(params, realm, target.page, at)
         // Read from the event alone: a read in the page would wait while it shows a dialog or runs a busy loop
@@ -825,7 +853,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const waits = () =>
         held !== undefined
           ? held.pending && !held.ended
-          : contextId !== undefined && unlisted(target, contextId)
+          : contextId !== undefined && unlistedFrame(target, contextId) !== undefined
       say(target, event.received, contextId, waits, report, takeRealm)
     })
 
