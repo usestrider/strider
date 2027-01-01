@@ -9054,9 +9054,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               before: before.children.map((frame) =>
                 frame.name
               ),
-              after: after.children.map((frame) =>
-                frame.name
-              )
+              after: after.children.map((frame) => frame.name)
             }, {
               page: Option.none(),
               before: [reported("uno"), Option.none(), reported("tres")],
