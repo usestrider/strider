@@ -23,6 +23,7 @@ import * as Effect from "effect/Effect"
 import * as Equal from "effect/Equal"
 import * as Exit from "effect/Exit"
 import * as FileSystem from "effect/FileSystem"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
@@ -664,6 +665,43 @@ export const attaching = (
                     (window as any).result as Promise<string>
                   )
                   assert.deepStrictEqual([yield* route.hits, result], [1, "blocked"])
+                }))
+                if (mode === "launched") {
+                  return yield* check
+                }
+                const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+                yield* check.pipe(Effect.provide(attached))
+              }), timeout)
+          }
+
+          for (const mode of ["launched", "attached"] as const) {
+            it.effect(`routes a synchronous XHR from the init script of a new ${mode} page's blank document`, () =>
+              Effect.gen(function*() {
+                const { origin } = yield* site
+                const check = Effect.scoped(Effect.gen(function*() {
+                  const context = yield* Browser.newContext()
+                  const url = fixtureUrl(origin, "from the server")
+                  const route = yield* context.route(`${origin}/**`, () =>
+                    Route.fulfill(
+                      HttpServerResponse.text("from the route", { headers: { "access-control-allow-origin": "*" } })
+                    ))
+                  yield* context.addInitScript({
+                    source: `if (location.href === "about:blank") {
+                      const request = new XMLHttpRequest()
+                      request.open("GET", ${JSON.stringify(url)}, false)
+                      try {
+                        request.send()
+                        window.result = request.responseText
+                      } catch (error) {
+                        window.result = error.name
+                      }
+                    }`
+                  }, mode === "attached" ? { timing: "bestEffort" } : undefined)
+                  const page = yield* context.newPage
+                  const result = yield* page.evaluateInMainWorld(() =>
+                    (window as any).result as string
+                  )
+                  assert.deepStrictEqual([yield* route.hits, result], [1, "from the route"])
                 }))
                 if (mode === "launched") {
                   return yield* check
