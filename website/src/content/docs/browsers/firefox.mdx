@@ -258,11 +258,12 @@ counts it as ready. A real click is still stopped, since its first event lands o
 its [`UncaughtException`](/docs/events/console#where-a-message-came-from)'s `location` is `none`. The capability
 `exceptions.location` is `partial` here.
 
-**A rejected promise's error can have no `stack`.** Its name and message are still there in
-[`EvaluationThrown`](/docs/api/browser/Reason#EvaluationThrown). Firefox can leave the stack out for a promise that rejects in
+**A rejected promise's error can have no `stack`.** Strider reads the name and message in
+[`EvaluationThrown`](/docs/api/browser/Reason#EvaluationThrown) from the text Firefox sends. Firefox can leave the stack out for a promise that rejects in
 `evaluateInMainWorld` once a page with an [init script](/docs/events/init-scripts) or a binding has navigated, for one
 the page made before the first evaluation, and for one a browser API such as `fetch` returns to `evaluate` before
-anything was evaluated in the page's own world.
+anything was evaluated in the page's own world. For example, a rejected `new TypeError()` then reads as an `Error`
+with the message `TypeError`.
 
 **A frame with a worker running names no frame on its messages.** Firefox sends a dedicated worker's console
 messages as its owner frame's, so while a frame has one running, a message from either has

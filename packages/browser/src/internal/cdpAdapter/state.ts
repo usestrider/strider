@@ -336,7 +336,8 @@ export interface TargetEntry {
    * What waits to be reported, in the order received. While a restore may be under way, Chromium announces a restored
    * frame only by its contexts, before the restore commits, so what arrives for contexts of frames the model doesn't
    * have is here: their creations, ends, and messages. A page's session also keeps here what its realms not yet
-   * reported say, and every console call, exception, and `Log` entry that comes behind a waiting one.
+   * reported say, and every console call, exception, and `Log` entry that comes behind a waiting one. It also keeps
+   * what an ended session of a cached iframe had logged and thrown, until the restore lists the frames (`left`).
    */
   orphans?: Array<Orphan> | undefined
   event: DispatchContext
@@ -598,6 +599,13 @@ export interface PageEntry {
    * marks, until the page's commit.
    */
   incoming?: Incoming | undefined
+  /**
+   * What cached iframes' sessions that ended during a traversal had heard, before either record above existed to take
+   * it: each hands it to the first one there is (`handOverEnded`). Dropped where the page isn't restored, where its
+   * main frame commits another document other than by a restore, as a resync's tree can even of a restored one, and as
+   * the page ends.
+   */
+  endedEarly?: Array<(restore: Restoring) => void> | undefined
   /** Out-of-process frames attached while a restore may be under way, each to be attached once it is over. */
   heldAttaches?: Array<() => void> | undefined
   readonly id: L1Target.NavigableId
@@ -954,6 +962,13 @@ export const traversing = (state: State, page: PageEntry): boolean =>
 /** What events say, while a restored document's frames are read, of frames not yet listed. */
 export interface Restoring {
   readonly unlisted: Array<Deferrable>
+  /** Set once the tree's frames are listed, as what was kept is folded. */
+  listed?: boolean | undefined
+}
+
+/** Hands what ended sessions had heard (`PageEntry.endedEarly`) to a record of the restore. */
+export const handOverEnded = (page: PageEntry, restore: Restoring): void => {
+  for (const hand of page.endedEarly?.splice(0) ?? []) hand(restore)
 }
 
 /** What a traversal's incoming document says before the page's commit. */
@@ -979,9 +994,28 @@ export interface Deferrable {
   /**
    * The session of a cached iframe that heard it and ended before the iframe was listed. Its documents went with it, so
    * the event is folded only if it is the last start of the iframe's load of another document the session heard, as the
-   * move that ended it is, and that load hasn't committed (`restoreFrames`).
+   * move that ended it is, and that load hasn't committed (`restoreFrames`). Only frame events carry it: the session's
+   * messages are reported through {@link outlived}.
    */
   readonly ended?: TargetEntry | undefined
+  /** Of a context's creation: the context, which says whose a message of it is. */
+  readonly context?: HeardContext | undefined
+  /**
+   * Of a console call, exception, or `Log` entry a cached iframe's session heard: reports it once that session has ended
+   * before the iframe was listed, with neither its realm nor its arguments, given the contexts by id as it was heard. Of
+   * the start of a replay: starts it among them (`afresh`).
+   */
+  readonly outlived?: ((contexts: ReadonlyMap<number, HeardContext>) => void) | undefined
+  /** Whether it says nothing by itself: the start of a replay, which only counts among messages. */
+  readonly afresh?: boolean | undefined
+}
+
+/** A context as its creation describes it. */
+export interface HeardContext {
+  readonly id: number
+  readonly frame: string | undefined
+  /** Whether its world is another connection's, whose console calls aren't reported. */
+  readonly leftOut: boolean
 }
 
 /**
@@ -993,6 +1027,8 @@ export interface Orphan extends Deferrable {
   readonly uniqueId: string | undefined
   /** For a message: whether what it is reported with is still to come. */
   readonly waits?: (() => boolean) | undefined
+  /** Whether it is of a cached iframe's session that ended before the iframe was listed (`Deferrable.outlived`). */
+  readonly left?: boolean | undefined
   /** For a message of a frame that wasn't listed as it was received: takes its realm, if that exists by now. */
   readonly takeRealm?: (() => void) | undefined
 }
@@ -2639,7 +2675,7 @@ export const deferred = <P>(
   params: P,
   event: Event,
   handler: (params: P, event: Event) => void,
-  about?: Pick<Deferrable, "frame" | "commits" | "restarts" | "attaches">
+  about?: Pick<Deferrable, "frame" | "commits" | "restarts" | "attaches" | "context" | "outlived" | "afresh">
 ): Deferrable => {
   const received = event.received
   return { ...about, received, fold: () => handler(params, { ...event, received }) }

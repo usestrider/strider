@@ -24,11 +24,12 @@ import * as ConsolePreview from "../consolePreview.ts"
 import * as EpochTime from "../epochTime.ts"
 import * as Argument from "../evaluationArgument.ts"
 import * as Operation from "../operation.ts"
+import * as ThrownError from "../thrownError.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import { confirmFrameRemoval, endUnlisted } from "./contexts.ts"
 import * as HostBridge from "./hostBridge.ts"
-import * as RestoredWorkers from "./restoredWorkers.ts"
+import * as OwnerlessWorkers from "./ownerlessWorkers.ts"
 import {
   closingOf,
   closingReason,
@@ -48,6 +49,9 @@ import {
   type State
 } from "./state.ts"
 import { addWindowRealm, displaceRealm, endDisplaced, regainWindow, removeRealm } from "./tree.ts"
+
+/** What an exception's result gets by reading the thrown value, not from the reply. */
+type Thrown = Pick<Extract<Adapter.RemoteResult, { readonly _tag: "Exception" }>, "error" | "stack">
 
 // ── Remote values ─────────────────────────────────────────────────────────────────────────────────────────
 
@@ -296,11 +300,12 @@ const uncaughtValue = "uncaught exception: "
  * The frame whose document wrote a console message from `realm`, its source. Firefox names a dedicated worker's
  * messages by its owner's window realm, so a window realm that owns a live dedicated worker can't say which wrote
  * one, and names none. Nor can a replaced window that ever had one: the commit ended its workers, and one's message
- * can still arrive. Nor can a window of a page that may own a restored worker whose owner is unknown.
+ * can still arrive. Nor can a window of a page that may own a restored worker whose owner is unknown. A worker a page
+ * already had at connect counts once the connect has named its owner.
  */
 const frameOf = (state: State, realm: RealmEntry): Option.Option<L1Target.NavigableId> =>
   realm.navigable === undefined ||
-    RestoredWorkers.mayOwn(state, realm.navigable.page) ||
+    OwnerlessWorkers.mayOwn(state, realm.navigable.page) ||
     realm.workers.size > 0 ||
     (realm.replaced && realm.hadWorker)
     ? Option.none()
@@ -362,7 +367,7 @@ const holdMessage = (realm: RealmEntry, kind: MessageKind, fact: Adapter.Fact, k
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
     .on(Script.realmCreated, (params, { state }) => {
-      if (state.realms.has(params.realm) || RestoredWorkers.hold(state, params)) return
+      if (state.realms.has(params.realm) || OwnerlessWorkers.hold(state, params)) return
       state.ownerlessWorkers.delete(params.realm)
       if (params.type === "window") {
         const navigable = navigableOf(state, params.context)
@@ -860,12 +865,13 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
           )
       })
     )
+  const unread: Thrown = { stack: Option.none() }
   // `depth` is the one the reply was serialized with
   const resultOf = (
     reply: Script.EvaluateResult,
     owned: boolean,
     depth: number,
-    stack: Option.Option<string>
+    read: Thrown
   ): Adapter.RemoteResult => {
     if (reply.type === "exception") {
       const details = reply.exceptionDetails
@@ -877,7 +883,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         _tag: "Exception",
         text: details.text,
         exception: toRemote(state, details.exception, realm, false, depth),
-        stack
+        ...read
       }
     }
     if (owned && !keep && "handle" in reply.result && reply.result.handle !== undefined) {
@@ -885,24 +891,26 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     }
     return { _tag: "Value", value: toRemote(state, reply.result, realm, keep, depth) }
   }
-  // The reply's frames are where the value was thrown or a promise was rejected, not where an Error was made, so an
-  // Error's stack is its own `stack` property, read only on a throw. A value that isn't an Error has none. A read the
-  // browser refused, or the page threw from, leaves the stack out, not the error; one that got no reply, as when the
+  // The reply has no name or message, and its frames are where the value was thrown or a promise was rejected, not
+  // where an Error was made. So an object's are read from it, only on a throw, where it is an Error; any other value
+  // has no stack. A read the browser refused leaves them to the text, not the error; one that got no reply, as when the
   // operation's deadline passed, fails the evaluation
-  const stackOf = Effect.fnUntraced(function*(reply: Script.EvaluateResult) {
-    if (reply.type !== "exception") return Option.none<string>()
+  const thrownOf = Effect.fnUntraced(function*(reply: Script.EvaluateResult) {
+    if (reply.type !== "exception") return unread
     const { exception, stackTrace, text } = reply.exceptionDetails
-    if (exception.type !== "error" || exception.handle === undefined) return Option.none<string>()
+    if (!("handle" in exception) || exception.handle === undefined) return unread
+    const handle = exception.handle
     const read = yield* sendInRealm(
       state,
       realm,
       Script.callFunction({
-        functionDeclaration: "function() { return this.stack }",
+        functionDeclaration: ThrownError.read,
+        arguments: [{ type: "boolean", value: exception.type === "error" }],
         awaitPromise: false,
         target: { realm: realm.bidi },
-        this: { handle: exception.handle },
+        this: { handle },
         resultOwnership: "none",
-        serializationOptions: { maxObjectDepth: 0, maxDomDepth: 0 }
+        serializationOptions: { maxObjectDepth: 1, maxDomDepth: 0 }
       })
     ).pipe(
       Effect.mapError(Kit.realmFailure(realm, closingOf(state, realm))),
@@ -910,12 +918,17 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         (error) => !(error.reason._tag === "Protocol" && error.reason.error.reason._tag === "NoReply"),
         () => Effect.succeed(undefined)
       ),
-      Effect.onError(() => Effect.sync(() => disown([exception.handle!], reply.realm)))
+      Effect.onError(() => Effect.sync(() => disown([handle], reply.realm)))
     )
-    const frames = read?.type === "success" && read.result.type === "string"
-      ? ownFrames(read.result.value, call.functionDeclaration, stackTrace.callFrames)
-      : []
-    return frames.length === 0 ? Option.none<string>() : Option.some(Kit.v8Stack(text, frames))
+    if (read?.type !== "success" || read.result.type !== "array") return unread
+    const [name = "", message = "", stack = ""] = (read.result.value ?? []).map((each) =>
+      each.type === "string" ? each.value : ""
+    )
+    const frames = ownFrames(stack, call.functionDeclaration, stackTrace.callFrames)
+    return {
+      error: { name, message },
+      stack: frames.length === 0 ? Option.none() : Option.some(Kit.v8Stack(text, frames))
+    } satisfies Thrown
   })
   const invoke = Effect.fnUntraced(function*(passed: ReadonlyArray<Script.LocalValue>) {
     const depth = keep ? 0 : valueDepth
@@ -927,7 +940,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         }
         return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
       }
-      return resultOf(reply, keep, depth, keep ? yield* stackOf(reply) : Option.none())
+      return resultOf(reply, keep, depth, keep ? yield* thrownOf(reply) : unread)
     }
     // Firefox has awaited a native promise. What it returned may still be a thenable, which only an object or a
     // function can be: that is read through a handle, and settled by a second call.
@@ -942,7 +955,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     if (
       first === undefined || first.type === "symbol" || !("handle" in first) || first.handle === undefined
     ) {
-      return resultOf(reply, true, 0, yield* stackOf(reply))
+      return resultOf(reply, true, 0, yield* thrownOf(reply))
     }
     const handle = first.handle
     // The second call's reply is owned for the Error it may hold; a value's handle goes with the first's, in one command
@@ -963,11 +976,11 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
           handles.push(settled.result.handle)
           // `toRemote` knows a built-in browser object by its having no handle, as a value that isn't owned has none
           const result = { ...settled.result, handle: undefined } as Script.RemoteValue
-          return resultOf({ ...settled, result }, keep, depth, Option.none())
+          return resultOf({ ...settled, result }, keep, depth, unread)
         }
-        return resultOf(settled, keep, depth, Option.none())
+        return resultOf(settled, keep, depth, unread)
       }
-      return resultOf(settled, true, depth, yield* stackOf(settled))
+      return resultOf(settled, true, depth, yield* thrownOf(settled))
     }).pipe(Effect.ensuring(Effect.sync(() => disown(handles, reply.realm))))
   })
   // An argument Firefox would refuse is made by the page first and passed as the object made. The function itself is
@@ -981,7 +994,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         continue
       }
       const reply = yield* send(argument.make, argument.references, true, 0, undefined, true, true)
-      if (reply.type === "exception") return resultOf(reply, true, 0, Option.none())
+      if (reply.type === "exception") return resultOf(reply, true, 0, unread)
       // Every value that is made is an object, so it has a handle
       const { handle } = reply.result as { readonly handle: Script.Handle }
       made.push(handle)

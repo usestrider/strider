@@ -847,6 +847,8 @@ describe("BidiAdapter state", () => {
   it.effect("reports a worker announced with no owner outside a restore at once", () =>
     Effect.gen(function*() {
       const { facts, state } = yield* withPage()
+      // Connected
+      state.adopting = false
       const handlers = Contexts.register(Evaluation.register(Kit.handlers<State.Event>()))
       handlers.apply("script.realmCreated", {
         realm: "W1",
@@ -2371,6 +2373,24 @@ describe("BidiAdapter state", () => {
             fact._tag === "DocumentCommitted" && fact.navigable === id ? [fact.createdBy._tag] : []
           ),
           ["Adopted"]
+        )
+      }))
+
+    it.effect("lists the worker a hidden preload's snapshot names", () =>
+      Effect.gen(function*() {
+        const { event, facts, realms, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* tree(["C1"], 2)
+        yield* event("browsingContext.contextCreated", info("P2"), 3)
+        yield* tree(["C1", "P1"], 4)
+        yield* tree([info("P1")], 5)
+        const worker = { type: "dedicated-worker", realm: "W1", origin: "null", owners: ["R1"] }
+        yield* realms({ P1: [windowRealm("R1"), worker] }, 6)
+        assert.deepStrictEqual(
+          facts.flatMap((fact) =>
+            fact._tag === "RealmAdded" && fact.kind._tag === "Worker" ? [Option.isSome(fact.kind.page)] : []
+          ),
+          [true]
         )
       }))
 
@@ -12435,7 +12455,11 @@ describe("BidiAdapter state", () => {
       yield* browser.receive({
         type: "success",
         id: read.id,
-        result: { type: "success", realm: realm.bidi, result: { type: "string", value: stack } }
+        result: {
+          type: "success",
+          realm: realm.bidi,
+          result: { type: "array", value: ["Error", "boom", stack].map((value) => ({ type: "string", value })) }
+        }
       })
       yield* browser.delivered
       const result = yield* Fiber.join(evaluation)
@@ -17839,15 +17863,15 @@ describe("BiDi null realm lookup retry", () => {
       }
     }))
 
-  it.effect("retries evaluate disown, stackOf, releaseHandles, geometry.read, hostBridge.prepare, and navigation.traverse", () =>
+  it.effect("retries evaluate disown, thrownOf, releaseHandles, geometry.read, hostBridge.prepare, and navigation.traverse", () =>
     Effect.gen(function*() {
-      // 1. evaluation.ts stackOf + disown (detached cleanup on thrown error with handle)
+      // 1. evaluation.ts thrownOf + disown (detached cleanup on thrown error with handle)
       let stackAttempts = 0
       let disownAttempts = 0
       const disownDone = yield* Deferred.make<void>()
       const evalWorld = yield* withPage({
         "script.callFunction": Effect.suspend<unknown, Protocol.ProtocolError, never>(() => {
-          // First call is evaluate returning an Error exception with a handle; subsequent calls are stackOf
+          // First call is evaluate returning an Error exception with a handle; subsequent calls are thrownOf
           if (stackAttempts === 0) {
             stackAttempts = 1
             return Effect.succeed({
@@ -17867,7 +17891,13 @@ describe("BiDi null realm lookup retry", () => {
           return Effect.succeed({
             type: "success",
             realm: "R1",
-            result: { type: "string", value: "boom@https://example.test/app.js:3:5" }
+            result: {
+              type: "array",
+              value: ["Error", "boom", "boom@https://example.test/app.js:3:5"].map((value) => ({
+                type: "string",
+                value
+              }))
+            }
           })
         }),
         "script.disown": Effect.suspend(() => {
