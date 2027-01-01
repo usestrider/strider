@@ -8242,26 +8242,28 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
-        for (const nested of [false, true]) {
-          const parent = nested ? "its parent iframe's" : "its page's"
+        for (const parent of ["its page's", "its parent iframe's", "a same-site parent iframe's"] as const) {
+          const crossSiteParent = parent === "its parent iframe's"
           it.effect(`routes an iframe that moves to ${parent} site while the page is restored`, () =>
             Effect.gen(function*() {
               const { crossSite, origin } = yield* site
-              // A nested iframe starts on a third site, and moves to its parent iframe's
+              // Only a parent on another site has a session of its own while the page is cached.
               const third = crossSite.replace(/\/\/[^:/]+/, "//third.localhost")
               const next = fixtureUrl(
-                nested ? crossSite : origin,
+                crossSiteParent ? crossSite : origin,
                 `<script>onpageshow = () => fetch("/probe-routed").then((r) => r.text()).then((t) => console.log("fetched " + t))</script>`
               )
               const mover = fixtureUrl(
-                nested ? third : crossSite,
+                crossSiteParent ? third : crossSite,
                 `<script>onpageshow = event => { if (event.persisted) location.replace(${
                   JSON.stringify(next)
                 }) }</script>`
               )
               const attribute = (url: string) =>
                 url.replaceAll("&", "&amp;").replaceAll("\"", "&quot;")
-              const outer = nested ? fixtureUrl(crossSite, `<iframe src="${attribute(mover)}"></iframe>`) : mover
+              const outer = parent === "its page's"
+                ? mover
+                : fixtureUrl(crossSiteParent ? crossSite : origin, `<iframe src="${attribute(mover)}"></iframe>`)
               // Busy as it is shown again, so the iframe moves before the restore lists it
               const framed = fixtureUrl(
                 origin,
