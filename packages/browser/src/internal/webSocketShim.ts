@@ -137,7 +137,19 @@ export const install = (secret?: string) => {
     if (nativeSend !== undefined && Native.prototype.send !== observedSend) Native.prototype.send = observedSend
     emit(observer, { type: "ready", id: "" })
   }
-  // Reports keep each socket's order, past the asynchronous reading of a Blob.
+  /**
+   * Ends a socket decided before the document was left, whose connection ended with the page: `error`, then `close`
+   * 1006, as for a native one the browser cuts off.
+   */
+  const cutOff = (socket: any) => {
+    sockets.delete(socket.id)
+    socket.endTerminals()
+    P(socket).native?.close()
+    if (socket.readyState === 3) return
+    socket.readyState = 3
+    socket.fire("error", new global.Event("error"))
+    socket.closed(1006, "", false, false)
+  }
   /**
    * Gives a registration of a restored document the channel the host put back, and starts its limits afresh. A
    * route's sockets from before the document was left are unknown to the host now: one still waiting for the handler
@@ -145,6 +157,7 @@ export const install = (secret?: string) => {
    * may have been offered over a channel the restore cut, so it is offered again too; the host ignores a repeat.
    */
   const reconnect = (token: string, name: string) => {
+    catchUp()
     const observer = observers.find((each) => each.token === token)
     const route = routes.find((each) => each.token === token)
     const each = observer ?? route
@@ -165,12 +178,7 @@ export const install = (secret?: string) => {
       if (socket.stale) {
         socket.stale = false
         if (!socket.pending) {
-          socket.endTerminals()
-          P(socket).native?.close()
-          socket.readyState = 3
-          socket.fire("error", new global.Event("error"))
-          socket.closed(1006, "", false, false)
-          sockets.delete(socket.id)
+          cutOff(socket)
           continue
         }
         // The host that now hears of it grants it anew
@@ -180,25 +188,53 @@ export const install = (secret?: string) => {
     }
   }
   /**
-   * A document restored from the back/forward cache: the sockets it had are from before, and no observation hears
-   * more of those it watched.
+   * Marks the sockets a document had when it was left, as it is restored from the back/forward cache: they are from
+   * before, and no observation hears more of those it watched.
    */
-  const restored = (event: any) => {
-    if (!event.persisted) return
+  const leftBehind = () => {
     for (const state of watchedById.values()) state.observers = []
     watchedById.clear()
     for (const socket of sockets.values()) socket.stale = true
   }
+  const restored = (event: any) => {
+    if (event.persisted) leftBehind()
+  }
   const answer = (event: any) => {
     event.detail.holder = holder
+  }
+  const dispatchEvent = global.EventTarget.prototype.dispatchEvent
+  const ProbeEvent = global.Event
+  /** An event the window's listeners answer while they are there. */
+  const probe = secret === undefined ? undefined : `${secret}:listening`
+  let heard = false
+  const hear = () => {
+    heard = true
   }
   // Added again with each socket and command, as `document.open` drops a window's listeners
   const listen = () => {
     try {
       addListener.call(global, "pageshow", restored)
-      if (secret !== undefined) addListener.call(global, secret, answer)
+      if (probe !== undefined) addListener.call(global, probe, hear)
     } catch {}
   }
+  /**
+   * Run as the restore step reaches the shim, before anything listens again: where `document.open` dropped the
+   * window's listeners since the last socket or command, the shim didn't see the page come back, so every socket it
+   * has is from before.
+   */
+  const catchUp = () => {
+    if (probe === undefined) return
+    heard = false
+    try {
+      dispatchEvent.call(global, new ProbeEvent(probe))
+    } catch {
+      return
+    }
+    if (heard) return
+    leftBehind()
+    listen()
+  }
+  // Reports keep each socket's order, past the asynchronous reading of a Blob.
   const report = (state: Watched, message: any, to?: Array<(typeof observers)[number]>) => {
     state.chain = state.chain.then(async () => {
       const resolved = typeof message === "function" ? await message() : message
@@ -635,6 +671,10 @@ export const install = (secret?: string) => {
       ) delete global[removed.name]
       const owned = [...sockets.values()].filter((socket) => P(socket).route.token === token)
       for (const socket of owned) {
+        if (socket.stale && !socket.pending) {
+          cutOff(socket)
+          continue
+        }
         socket.endTerminals()
         socket.readyState = 2
         P(socket).native?.close(1000, "route removed")
@@ -754,6 +794,7 @@ export const install = (secret?: string) => {
     reconnect,
     /** Removes the routes and observers the host no longer has, which an earlier revision's preload script added. */
     retain: (tokens: Array<string>) => {
+      catchUp()
       for (const each of [...routes, ...observers]) {
         if (!tokens.includes(each.token)) void dispatch(each.token, { type: "remove" })
       }
@@ -767,10 +808,10 @@ export const install = (secret?: string) => {
   global.WebSocket = Mock
   listen()
   if (secret !== undefined) {
-    // Each target keeps its listeners where the other loses them: `performance` through `document.open`, and the
-    // window where Firefox loads a same-origin document into its frame's first window, which gets a new `performance`
+    // On the visual viewport, whose listeners last through `document.open`, a restore, and Firefox's reuse of a
+    // frame's first window for a same-origin document. A worker has none.
     try {
-      addListener.call(global.performance, secret, answer)
+      addListener.call(global.visualViewport ?? global.performance, secret, answer)
     } catch {}
   }
   return Object.freeze(holder)
@@ -825,9 +866,9 @@ export const isRoute = (script: string) => script.startsWith(`${holder} ??=`)
 
 /** The holder of the shim already in the document that answers to `secret`, or `undefined`. */
 export const find = (secret: string) =>
-  `(() => { const box = {}; for (const target of [globalThis.performance, globalThis]) { try { target.dispatchEvent(new globalThis.CustomEvent(${
+  `(() => { const box = {}; try { (globalThis.visualViewport ?? globalThis.performance).dispatchEvent(new globalThis.CustomEvent(${
     JSON.stringify(secret)
-  }, { detail: box })) } catch {} if (box.holder) break } return box.holder })()`
+  }, { detail: box })) } catch {} return box.holder })()`
 
 /** An expression for the document's holder: the one `find` gets, or a new shim's, which answers to `secret`. */
 export const join = (secret: string) => `(${find(secret)} ?? (${install.toString()})(${JSON.stringify(secret)}))`

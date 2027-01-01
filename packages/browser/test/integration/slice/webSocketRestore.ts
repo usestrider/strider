@@ -82,6 +82,17 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
           const route = yield* page.routeWebSocket("**/ws", answering("routed"), consent)
           const url = fixtureUrl(origin, "same")
           yield* page.goto(fixtureUrl(origin, `<iframe src="${url}"></iframe>`), { waitUntil: "load" })
+          // A socket open before the reset, which drops the window's listeners, with no socket or command after it
+          yield* (yield* page.frame(page.locator("iframe")).resolve).evaluateInMainWorld(() =>
+            new Promise<void>((resolve) => {
+              const global = window as any
+              global.log = []
+              global.socket = new WebSocket(`ws://${location.host}/ws`)
+              global.socket.onopen = () => resolve()
+              global.socket.onerror = () => global.log.push("error")
+              global.socket.onclose = (event: CloseEvent) => global.log.push(`close ${event.code}`)
+            })
+          )
           yield* page.evaluateInMainWorld(() => {
             const doc = document.querySelector("iframe")!.contentDocument!
             doc.open()
@@ -92,6 +103,10 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
           yield* route.remove
           yield* back(page)
           const frame = yield* page.frame(page.locator("iframe")).resolve
+          assert.deepStrictEqual(
+            yield* frame.evaluateInMainWorld(() => [(window as any).socket.readyState, ...(window as any).log]),
+            [3, "error", "close 1006"]
+          )
           assert.strictEqual(yield* frame.evaluateInMainWorld(ask, "/ws"), "got ping")
         }).pipe(Effect.scoped))
 
