@@ -238,8 +238,34 @@ const refusedByFirefox = (value: Adapter.RemoteValue): boolean => {
 }
 
 /**
+ * A value, as `localValue` built it, as the argument decoder's `{ type, value }`, which its BiDi form is but for a
+ * handle or a node: that can't be written as a literal, so it goes beside, added to `references`, and its index takes
+ * its place.
+ */
+const encodedValue = (local: Script.LocalValue, references: Array<Script.LocalValue>): unknown => {
+  const encoded = (item: Script.LocalValue) => encodedValue(item, references)
+  if (!("type" in local)) {
+    references.push(local)
+    return { type: "handle", index: references.length - 1 }
+  }
+  switch (local.type) {
+    case "array":
+    case "set":
+      return { type: local.type, value: local.value.map(encoded) }
+    case "object":
+    case "map":
+      return {
+        type: local.type,
+        value: local.value.map(([key, item]) => [typeof key === "string" ? key : encoded(key), encoded(item)])
+      }
+    default:
+      return local
+  }
+}
+
+/**
  * An argument Firefox can't build from its BiDi form, which the page makes first: the function that makes it, and the
- * handles the function takes.
+ * handles and nodes the function takes.
  */
 interface Making {
   readonly make: string
@@ -680,14 +706,13 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       ids: state.ids,
       realm: id,
       value: (value) => {
-        if (!refusedByFirefox(value)) return localValue(value, nestedReference)
-        // The value is a literal in the function's source, so no object of it is set by Firefox, and its depth isn't
-        // the command's. The handles are looked up now, so one released before the call is sent isn't lost
-        const encoded = Kit.withReferences(value)
-        return {
-          make: `function(...refs) { return (${Argument.decoder})(${JSON.stringify(encoded.value)}, refs) }`,
-          references: encoded.handles.map(nestedReference)
-        }
+        const local = localValue(value, nestedReference)
+        if (!refusedByFirefox(value)) return local
+        // The value is a literal in the function's source, so Firefox sets no key of it, and its depth isn't the
+        // command's. It is encoded before anything is sent, so a handle released since is still sent, not lost
+        const references: Array<Script.LocalValue> = []
+        const literal = JSON.stringify(encodedValue(local, references))
+        return { make: `function(...refs) { return (${Argument.decoder})(${literal}, refs) }`, references }
       },
       handle: reference,
       // A shared id names a node in every realm of its document
