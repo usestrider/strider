@@ -363,14 +363,14 @@ describe("WebSocket shim admission and conversion", () => {
     assert.strictEqual(vm.runInContext("instances.filter(ws=>ws.readyState===3).length", context), 17)
   })
 
-  // A window or worker before any socket, its shim given one route that matches every URL. Records the URL of each
-  // socket routed, and of each one left to the browser's constructor, which refuses it.
   class Document {
     constructor(readonly base: string) {}
     get baseURI() {
       return this.base
     }
   }
+  // A window or worker before any socket, its shim given one route that matches every URL. Records the URL of each
+  // socket routed, and of each one left to the browser's constructor, which refuses it.
   const resolving = (globals: object = {}) => {
     const routed: Array<string> = []
     const native: Array<string> = []
