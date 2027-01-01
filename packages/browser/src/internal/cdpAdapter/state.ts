@@ -220,10 +220,16 @@ export interface KeptFrame {
   readonly loaderId: string | undefined
   /** That document's URL as it was last left. Unknown where the page showed another by then. */
   url?: string | undefined
-  /** The first session attached since, which is set up and becomes the iframe's. */
+  /**
+   * The first session attached since, which is set up and becomes the iframe's. For an iframe attached under a kept
+   * session (`keepAttached`), the one it already had.
+   */
   session?: ProtocolClient.Session | undefined
   target?: TargetEntry | undefined
-  /** The session Strider asked for, once the browser has named it. */
+  /**
+   * The session Strider asked for, once the browser has named it, or the one of an iframe attached under a kept session:
+   * its detach says that the iframe is gone, not that its page was left.
+   */
   explicit?: string | undefined
   /**
    * The other session, left idle: its detach says that the page was left again, or that the iframe moved to its parent's
@@ -232,7 +238,8 @@ export interface KeptFrame {
   idle?: ProtocolClient.Session | undefined
   /**
    * Whether Strider has asked for a session on it: only where its page has something to keep on it, or an iframe cached
-   * with the same document, itself or another, was left with a request in flight.
+   * with the same document, itself or another, was left with a request in flight. Set too where it has a session without
+   * asking, having been attached under a kept one.
    */
   asked?: boolean | undefined
   /** Done once the browser has answered the attach asked for. */
@@ -279,11 +286,11 @@ export interface TargetEntry {
    * for a cached iframe, and no realm for a cached worker.
    */
   cached?: boolean | undefined
-  /** For a session kept through the cache. */
+  /** For a session kept through the cache, or one attached under such a session, once its document is cached. */
   readonly kept?: KeptFrame | undefined
   /**
-   * The contexts a kept session reported, which `Runtime.enable` reports only once. One that ends while the iframe is
-   * cached moves to {@link heard}.
+   * The contexts a kept session, or an iframe's session attached under one, reported, which `Runtime.enable` reports only
+   * once. One that ends while the iframe is cached moves to {@link heard}.
    */
   readonly contexts?: Map<string, Deferrable> | undefined
   /**
