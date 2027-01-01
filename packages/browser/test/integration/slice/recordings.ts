@@ -2305,7 +2305,7 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             const served = yield* site
             const inner = `${served.origin}/fixture?html=${encodeURIComponent(`<p id="inner">inner</p>`)}`
             const url = yield* fixture(
-              `<style>p { color: red }</style><p>hello</p><input id="name"><input id="secret" type="password"><iframe src="${inner}"></iframe><div id="host"></div><button onclick="this.textContent = 'Done'">Go</button><script>
+              `<style>p { color: red }</style><p __proto__="kept">hello</p><input id="name"><input id="secret" type="password"><iframe src="${inner}"></iframe><div id="host"></div><button onclick="this.textContent = 'Done'">Go</button><script>
                 const sheet = new CSSStyleSheet()
                 sheet.replaceSync("button { font-weight: bold }")
                 document.adoptedStyleSheets = [sheet]
@@ -2384,6 +2384,9 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             assert.deepStrictEqual(phasesOf("screenshot", screenshot), [])
             // Live state, in the viewer's attributes
             const input = (id: string) => find(tree(after), (node) => node[0] === "INPUT" && node[1].id === id)!
+            // An attribute that shares its name with an object's prototype accessor is recorded like any other
+            const paragraph = find(tree(after), (node) => node[0] === "P" && textOf(node) === "hello")!
+            assert.deepStrictEqual(Object.entries(paragraph[1]), [["__proto__", "kept"]])
             assert.strictEqual(input("name")[1]["__playwright_value_"], "Ada")
             assert.strictEqual(input("secret")[1]["__playwright_value_"], "REDACTED")
             assert.notInclude(JSON.stringify(snapshots), "__strider_secret__")

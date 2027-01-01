@@ -21,6 +21,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as ConsolePreview from "../consolePreview.ts"
 import * as EpochTime from "../epochTime.ts"
+import * as Argument from "../evaluationArgument.ts"
 import * as Operation from "../operation.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
@@ -190,6 +191,98 @@ export const localValue = (
       return value.node === undefined ? { type: "undefined" } : { sharedId: value.node.binding as Script.SharedId }
     default:
       return { type: "undefined" }
+  }
+}
+
+/** The names `Object.prototype` has in Firefox, `__proto__` among them. */
+const prototypeKeys: ReadonlySet<string> = new Set([
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+  "__proto__",
+  "constructor",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+  "toSource",
+  "toString",
+  "valueOf"
+])
+
+/**
+ * Whether Firefox can't build this value from its BiDi form: it holds, at any depth, an object with one of
+ * `prototypeKeys`. Firefox sets each key of an object as `object[key] = value` on a security wrapper, which refuses
+ * such a name, and makes no key of `__proto__`. A map's string keys are set another way, and cross.
+ */
+const refusedByFirefox = (value: Adapter.RemoteValue): boolean => {
+  if ("handle" in value && value.handle !== undefined) return false
+  switch (value.type) {
+    case "array":
+    case "set":
+    case "nodelist":
+    case "htmlcollection":
+      return (value.value ?? []).some(refusedByFirefox)
+    case "object":
+    case "map":
+      return (value.value ?? []).some(([key, item]) =>
+        (typeof key === "string" ? value.type === "object" && prototypeKeys.has(key) : refusedByFirefox(key)) ||
+        refusedByFirefox(item)
+      )
+    default:
+      return false
+  }
+}
+
+/**
+ * An argument as the page makes it (`Argument.make`): each value, as `localValue` built it, described as the decoder's
+ * `{ type, value }`, whose own keys are none of `prototypeKeys`. A handle or a node can't be described, so it goes
+ * beside, as it is, added to `references`, and its index takes its place.
+ */
+const encodedValue = (local: Script.LocalValue, references: Array<Script.LocalValue>): Script.LocalValue => {
+  const text = (value: string): Script.LocalValue => ({ type: "string", value })
+  const described = (type: string, value?: Script.LocalValue): Script.LocalValue => ({
+    type: "object",
+    value: [["type", text(type)], ...(value === undefined ? [] : [["value", value] as const])]
+  })
+  const encoded = (item: Script.LocalValue) => encodedValue(item, references)
+  const entry = (key: string | Script.LocalValue, item: Script.LocalValue): Script.LocalValue => ({
+    type: "array",
+    value: [typeof key === "string" ? text(key) : encoded(key), encoded(item)]
+  })
+  if ("type" in local) {
+    switch (local.type) {
+      case "undefined":
+      case "null":
+        return described(local.type)
+      // The page makes each from its own BiDi form, -0 and NaN included
+      case "string":
+      case "boolean":
+      case "number":
+      case "bigint":
+        return described(local.type, local)
+      case "date":
+        return described(local.type, text(local.value))
+      case "regexp":
+        return described(local.type, {
+          type: "object",
+          value: Object.entries(local.value).flatMap(([key, item]) =>
+            item === undefined ? [] : [[key, text(item)] as const]
+          )
+        })
+      case "array":
+      case "set":
+        return described(local.type, { type: "array", value: local.value.map(encoded) })
+      case "object":
+      case "map":
+        return described(local.type, { type: "array", value: local.value.map(([key, item]) => entry(key, item)) })
+    }
+  }
+  references.push(local)
+  return {
+    type: "object",
+    value: [["type", text("handle")], ["index", { type: "number", value: references.length - 1 }]]
   }
 }
 
@@ -686,7 +779,9 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     owned: boolean,
     depth: number,
     receiver: Script.LocalValue | undefined,
-    initial: boolean
+    initial: boolean,
+    // A call that makes an argument awaits nothing and takes none of the user's activation
+    making = false
   ) =>
     Effect.raceFirst(
       sendInRealm(
@@ -694,13 +789,13 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         realm,
         Script.callFunction({
           functionDeclaration,
-          awaitPromise: call.awaitPromise,
+          awaitPromise: !making && call.awaitPromise,
           target: { realm: realm.bidi },
           arguments: [...args],
           ...(receiver === undefined ? {} : { this: receiver }),
           resultOwnership: owned ? "root" : "none",
           serializationOptions: { maxObjectDepth: depth, maxDomDepth: 0 },
-          userActivation: call.userActivation
+          userActivation: !making && call.userActivation
         })
       ).pipe(
         Effect.map((reply) => ({ _tag: "Reply" as const, reply })),
@@ -828,57 +923,88 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
       : []
     return frames.length === 0 ? Option.none<string>() : Option.some(Kit.v8Stack(text, frames))
   })
-  const depth = keep ? 0 : valueDepth
-  if (!call.awaitPromise) {
-    const reply = yield* send(call.functionDeclaration, args, keep, depth, undefined, true)
+  const invoke = Effect.fnUntraced(function*(passed: ReadonlyArray<Script.LocalValue>) {
+    const depth = keep ? 0 : valueDepth
+    if (!call.awaitPromise) {
+      const reply = yield* send(call.functionDeclaration, passed, keep, depth, undefined, true)
+      if (keep && realm.ended && reply.type === "success") {
+        if ("handle" in reply.result && reply.result.handle !== undefined) {
+          disown([reply.result.handle], reply.realm)
+        }
+        return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+      }
+      return resultOf(reply, keep, depth, keep ? yield* stackOf(reply) : Option.none())
+    }
+    // Firefox has awaited a native promise. What it returned may still be a thenable, which only an object or a
+    // function can be: that is read through a handle, and settled by a second call.
+    const reply = yield* send(call.functionDeclaration, passed, true, 0, undefined, true)
     if (keep && realm.ended && reply.type === "success") {
       if ("handle" in reply.result && reply.result.handle !== undefined) {
         disown([reply.result.handle], reply.realm)
       }
       return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
     }
-    return resultOf(reply, keep, depth, keep ? yield* stackOf(reply) : Option.none())
-  }
-  // Firefox has awaited a native promise. What it returned may still be a thenable, which only an object or a
-  // function can be: that is read through a handle, and settled by a second call.
-  const reply = yield* send(call.functionDeclaration, args, true, 0, undefined, true)
-  if (keep && realm.ended && reply.type === "success") {
-    if ("handle" in reply.result && reply.result.handle !== undefined) {
-      disown([reply.result.handle], reply.realm)
+    const first = reply.type === "success" ? reply.result : undefined
+    if (
+      first === undefined || first.type === "symbol" || !("handle" in first) || first.handle === undefined
+    ) {
+      return resultOf(reply, true, 0, yield* stackOf(reply))
     }
-    return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
-  }
-  const first = reply.type === "success" ? reply.result : undefined
-  if (
-    first === undefined || first.type === "symbol" || !("handle" in first) || first.handle === undefined
-  ) {
-    return resultOf(reply, true, 0, yield* stackOf(reply))
-  }
-  const handle = first.handle
-  // The second call's reply is owned for the Error it may hold; a value's handle goes with the first's, in one command
-  const handles = [handle]
-  return yield* Effect.gen(function*() {
-    const settled = yield* send(settle, [], true, depth, { handle }, false)
-    if (settled.type === "success") {
-      if (keep && realm.ended) {
-        if (
-          "handle" in settled.result && settled.result.handle !== undefined &&
-          !handles.includes(settled.result.handle)
-        ) {
-          handles.push(settled.result.handle)
+    const handle = first.handle
+    // The second call's reply is owned for the Error it may hold; a value's handle goes with the first's, in one command
+    const handles = [handle]
+    return yield* Effect.gen(function*() {
+      const settled = yield* send(settle, [], true, depth, { handle }, false)
+      if (settled.type === "success") {
+        if (keep && realm.ended) {
+          if (
+            "handle" in settled.result && settled.result.handle !== undefined &&
+            !handles.includes(settled.result.handle)
+          ) {
+            handles.push(settled.result.handle)
+          }
+          return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
         }
-        return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+        if (!keep && "handle" in settled.result && settled.result.handle !== undefined) {
+          handles.push(settled.result.handle)
+          // `toRemote` knows a built-in browser object by its having no handle, as a value that isn't owned has none
+          const result = { ...settled.result, handle: undefined } as Script.RemoteValue
+          return resultOf({ ...settled, result }, keep, depth, Option.none())
+        }
+        return resultOf(settled, keep, depth, Option.none())
       }
-      if (!keep && "handle" in settled.result && settled.result.handle !== undefined) {
-        handles.push(settled.result.handle)
-        // `toRemote` knows a built-in browser object by its having no handle, as a value that isn't owned has none
-        const result = { ...settled.result, handle: undefined } as Script.RemoteValue
-        return resultOf({ ...settled, result }, keep, depth, Option.none())
+      return resultOf(settled, true, depth, yield* stackOf(settled))
+    }).pipe(Effect.ensuring(Effect.sync(() => disown(handles, reply.realm))))
+  })
+  // An argument Firefox would refuse is made by the page first, from a form whose keys are array elements, and passed
+  // as the object made. The function itself is called as it is, so an error's stack is the same either way
+  const made: Array<Script.Handle> = []
+  return yield* Effect.gen(function*() {
+    const passed = [...args]
+    for (const [index, local] of call.arguments.entries()) {
+      if (local._tag !== "Value" || !refusedByFirefox(local.value)) continue
+      // Encoded from what was built before anything was sent: a handle released since is still sent, not lost
+      const references: Array<Script.LocalValue> = []
+      const encoded = encodedValue(args[index]!, references)
+      const reply = yield* send(
+        Argument.make,
+        [encoded, ...references],
+        true,
+        0,
+        undefined,
+        true,
+        true
+      )
+      if (reply.type === "exception") return resultOf(reply, true, 0, Option.none())
+      if ("handle" in reply.result && reply.result.handle !== undefined) {
+        made.push(reply.result.handle)
+        passed[index] = { handle: reply.result.handle }
       }
-      return resultOf(settled, keep, depth, Option.none())
     }
-    return resultOf(settled, true, depth, yield* stackOf(settled))
-  }).pipe(Effect.ensuring(Effect.sync(() => disown(handles, reply.realm))))
+    return yield* invoke(passed)
+  }).pipe(Effect.ensuring(Effect.sync(() => {
+    if (made.length > 0) disown(made, realm.bidi)
+  })))
 })
 
 /** The most frames Firefox keeps of a stack, innermost first. */

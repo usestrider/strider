@@ -145,6 +145,11 @@ message has no `frame`, and on WebKit no message has one, since WebKit names no 
 Firefox sends a dedicated worker's messages as if its frame wrote them, so while a frame has a worker running, its
 messages have no `frame` there either, nor do a replaced document's late messages if it had one (`console.frame`).
 
+On Chromium, a message Strider first hears of after the document that wrote it is gone, as when its frame was
+removed, or loaded another document, before Strider connected, has no `frame` and no arguments. Chromium keeps it
+as one string, so its `text` can differ from how the same call reads otherwise: an object reads `[object Object]`,
+and format specifiers such as `%s` can be left in place.
+
 An [uncaught exception](/docs/api/browser/UncaughtException) has a `stackTrace` and a `location` too. A script that
 doesn't parse throws a `SyntaxError` before any of it runs; its location is the script's URL and line, which Chromium
 and WebKit report, and Firefox doesn't (`exceptions.location`). WebKit reports no column for it, so the column is `0`.

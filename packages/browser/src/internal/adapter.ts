@@ -1517,6 +1517,14 @@ export interface AdapterConnection {
     lost: Option.Option<Target.DocumentId>
   ) => Effect.Effect<void>
   /**
+   * Waits until every tab the browser had in a context when this was called is in the model or gone: a change to
+   * the context's scripts, once answered, then reaches each of its pages by the model's list. A tab the browser
+   * never announces is waited for briefly, then logged, and not waited for again; one announced and still held back,
+   * until the command timeout or the operation's deadline, and again by the next change. A no-op on Chromium and WebKit, which list a page before
+   * sending it any script.
+   */
+  readonly announced: (context: UserContext.Id) => Effect.Effect<void>
+  /**
    * Calls a function in a realm. `Gone` when the realm had ended, in which case nothing is sent, or when it ends
    * under the call. An answer to a call by value stands though its page closed before the adapter read it, whichever
    * the browser sent first (Firefox reports the realm's end before the answer), so a call that closed its own page

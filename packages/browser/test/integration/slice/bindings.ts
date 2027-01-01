@@ -357,7 +357,25 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               received.push(args)
               return [NaN, -0, undefined] as const
             }))
+          const kept: Array<unknown> = []
+          yield* page.exposeBinding(
+            "keep",
+            { arguments: Schema.Tuple([Schema.Unknown]), result: Schema.Undefined },
+            ([value]) =>
+              Effect.sync(() => {
+                kept.push(value)
+                return undefined
+              })
+          )
           yield* page.goto(fixtureUrl(served.origin, "<p>ready</p>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() =>
+            (window as any).keep(JSON.parse(`{"__proto__": {"isAdmin": true}}`)) as Promise<void>
+          )
+          // An own `__proto__` key arrives as data, and the object inherits nothing of it
+          const parsed = kept[0] as Record<string, unknown>
+          assert.deepStrictEqual(Object.keys(parsed), ["__proto__"])
+          assert.strictEqual(Object.getPrototypeOf(parsed), Object.prototype)
+          assert.isUndefined(parsed["isAdmin"])
           const back = yield* page.evaluateInMainWorld(() =>
             (window as any).echo(NaN, -0, undefined).then((result: ReadonlyArray<unknown>) => [
               Number.isNaN(result[0]),
@@ -392,6 +410,17 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               ) as Promise<string>
             ),
             /^rejected Not serializable at result\.when \(/
+          )
+          yield* page.exposeBinding(
+            "prototypeKeys",
+            { arguments: Schema.Tuple([]), result: Schema.Unknown },
+            () => Effect.succeed(JSON.parse(`{"constructor":1,"__proto__":2}`))
+          )
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              (window as any).prototypeKeys().then((result: object) => Object.keys(result).join()) as Promise<string>
+            ),
+            "constructor,__proto__"
           )
         }).pipe(Effect.scoped))
 

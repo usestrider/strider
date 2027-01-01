@@ -705,6 +705,9 @@ export const install = (secret?: string) => {
 /** A bundle-local reference, never a property of the page global. */
 export const holder = "__strider_webSocketRouting__"
 
+/** What the console call that hands a socket's capture to the host bridge starts with, before its token. */
+export const captureMarker = "__striderWebSocketCapture:"
+
 /** A context's routes rank 0 and a page's 1: a socket goes to the newest matching route of the highest rank. */
 export type Rank = 0 | 1
 
@@ -720,7 +723,7 @@ export const source = (
   ${
     bidi ?
       `globalThis[${JSON.stringify(name)}](${holder});` :
-      `console.debug(${JSON.stringify("__striderWebSocketCapture:" + token)}, ${holder});`
+      `console.debug(${JSON.stringify(captureMarker + token)}, ${holder});`
   }
   ${holder}.add(${JSON.stringify(name)},${JSON.stringify(token)},${JSON.stringify(pattern)},${
     JSON.stringify(transport)
@@ -732,7 +735,7 @@ export const observeSource = (name: string, token: string, transport: "binding" 
   ${
     bidi ?
       `globalThis[${JSON.stringify(name)}](${holder});` :
-      `console.debug(${JSON.stringify("__striderWebSocketCapture:" + token)}, ${holder});`
+      `console.debug(${JSON.stringify(captureMarker + token)}, ${holder});`
   }
   ${holder}.observe(${JSON.stringify(name)},${JSON.stringify(token)},${JSON.stringify(transport)});`
 

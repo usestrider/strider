@@ -9,6 +9,7 @@ import {
   FileInput,
   FilePath,
   NetworkRequest,
+  NetworkResponse,
   type Page,
   Route,
   type UserContext
@@ -108,15 +109,30 @@ const routed = (
   const pause = Effect.fnUntraced(function*(
     page: Page.Page,
     url = "https://example.com/original",
-    method: NetworkRequest.NetworkRequest["method"] = requestBody === undefined ? "GET" : "POST"
+    method: NetworkRequest.NetworkRequest["method"] = requestBody === undefined ? "GET" : "POST",
+    phase: "request" | "response" = "request"
   ) {
     yield* send({
       _tag: "ObligationOpened",
       obligation: "request-contract" as Adapter.ObligationId,
       subject: {
         _tag: "PausedRequest",
-        phase: "request",
-        response: Option.none(),
+        phase,
+        response: phase === "request" ? Option.none() : Option.some(
+          new NetworkResponse.NetworkResponse({
+            hop: "Q1.0" as NetworkRequest.HopId,
+            url: url as NetworkRequest.NetworkRequest["url"],
+            status: 200 as NetworkResponse.StatusCode,
+            statusText: "OK",
+            httpVersion: Option.none(),
+            serverAddress: Option.none(),
+            securityDetails: Option.none(),
+            headerFields: [],
+            headers: Headers.empty,
+            servedBy: "network",
+            at: Adapter.now()
+          })
+        ),
         challenge: Option.none(),
         request: new NetworkRequest.NetworkRequest({
           hop: "Q1.0" as NetworkRequest.HopId,
@@ -601,6 +617,69 @@ describe("Route.fetch", () => {
         })
         assert.deepStrictEqual(requested, [initial, destination])
       }))
+  })
+
+  const proto = (): Record<string, string> => Object.fromEntries([["__proto__", "value"]])
+  for (
+    const [tag, register] of [
+      [
+        "ContinueResponse",
+        (page: Page.Page) => page.route(original, () => Route.continueWith({ headers: proto() }), { phase: "response" })
+      ],
+      [
+        "Fulfill",
+        (page: Page.Page) =>
+          page.route(original, () => Route.fulfill(HttpServerResponse.text("ok", { headers: proto() })))
+      ]
+    ] as const
+  ) {
+    it.effect(`keeps a header named __proto__ in a ${tag} decision`, () => {
+      const fixture = routed()
+      return Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* register(page)
+        const phase = tag === "ContinueResponse" ? "response" : "request"
+        const [decision] = yield* fixture.pause(page, original, "GET", phase)
+        assert(decision?._tag === tag)
+        const headers = decision._tag === "Fulfill" ? decision.headers : Option.getOrThrow(decision.headers)
+        assert.deepStrictEqual(Object.entries(headers).filter(([name]) => name === "__proto__"), [
+          ["__proto__", "value"]
+        ])
+      }).pipe(Effect.provide(fixture.connection))
+    })
+  }
+
+  it.effect("normalizes a __proto__ header overriding a raw response's as it does other headers", () => {
+    const fixture = routed()
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const raw = new Response(null, { headers: [["__proto__", "inner"], ["x-other", "inner"]] })
+      const headers = Object.fromEntries([["__proto__", "  outer  "], ["x-other", "  outer  "]])
+      yield* page.route(original, () => Route.fulfill(HttpServerResponse.raw(raw, { status: 103, headers })))
+      const [decision] = yield* fixture.pause(page, original)
+      assert(decision?._tag === "Fulfill")
+      assert.strictEqual(decision.status, 103)
+      assert.strictEqual(decision.headers["x-other"], "outer")
+      assert.strictEqual(decision.headers["__proto__"], "outer")
+    }).pipe(Effect.provide(fixture.connection))
+  })
+
+  it.effect("refuses an invalid __proto__ header value as it does under another name", () => {
+    const decided = (name: string) => {
+      const fixture = routed()
+      return Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const headers = Object.fromEntries([[name, "a\nb"]])
+        yield* page.route(original, () => Route.fulfill(HttpServerResponse.text("ok", { headers })))
+        const [decision] = yield* fixture.pause(page, original)
+        return decision
+      }).pipe(Effect.scoped, Effect.provide(fixture.connection))
+    }
+    return Effect.gen(function*() {
+      const other = yield* decided("x-other")
+      assert.notStrictEqual(other?._tag, "Fulfill")
+      assert.deepStrictEqual(yield* decided("__proto__"), other)
+    })
   })
 
   it.effect("keeps the bytes and headers of a client that returns a still-encoded response", () => {

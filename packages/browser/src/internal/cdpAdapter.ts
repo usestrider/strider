@@ -582,6 +582,8 @@ export const connect = Effect.fnUntraced(
       realm: (document, world) => Evaluation.realm(state, document, world),
       worldHeld: (document, world) => Evaluation.worldHeld(state, document, world),
       settled: (id) => Evaluation.settled(state, id),
+      // A page is listed as it attaches, before it is sent any script, so no page Chromium hasn't listed has one
+      announced: () => Effect.void,
       evaluate: (realm, call) => Evaluation.evaluate(state, realm, call),
       releaseHandles: (list) => Evaluation.releaseHandles(state, list),
       textInsertion: "native",

@@ -275,7 +275,16 @@ export const fromRemote = (reply: Adapter.RemoteValue, path = "result"): unknown
         for (const [key, item] of value.value) {
           if (leftOut(item)) continue
           const name = typeof key === "string" ? key : String(decode(key, `${path}.<key>`))
-          result[name] = decode(item, `${path}.${name}`)
+          const decoded = decode(item, `${path}.${name}`)
+          // Assigning `__proto__` would set the object's prototype; any other name is assigned, which is faster
+          if (name === "__proto__") {
+            Object.defineProperty(result, name, {
+              value: decoded,
+              enumerable: true,
+              writable: true,
+              configurable: true
+            })
+          } else result[name] = decoded
         }
         return result
       }

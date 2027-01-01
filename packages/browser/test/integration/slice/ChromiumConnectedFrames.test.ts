@@ -6,7 +6,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, Dialog, Expect, type Frame, Locator, type Page } from "@usestrider/browser"
+import { Browser, ConsoleMessage, Deadline, Dialog, Expect, type Frame, Locator, type Page } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import { Protocol } from "@usestrider/browser/protocol"
 import * as Context from "effect/Context"
@@ -132,6 +132,51 @@ describe("Chromium connected frames", () => {
           { inspect: shape(inspected), control: shape(controlled) },
           { inspect: expected, control: expected },
           "the client that connected"
+        )
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    timeout
+  )
+
+  it.live(
+    "a client that connects sees what frames logged in documents gone before it connected",
+    () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const { endpoint } = yield* startable.start
+        const first = yield* connect(endpoint)
+        const loaded = yield* first.newPage()
+        const next = fixtureUrl(origin, `<script>console.log("next")</script>`)
+        const replaced = fixtureUrl(
+          origin,
+          `<script>console.log("first"); onload = () => setTimeout(() => location.replace("${next}"))</script>`
+        )
+        // An iframe that loads another document, and one removed
+        yield* loaded.goto(
+          fixtureUrl(
+            origin,
+            `${frame(replaced)}<script>onload = () => { const gone = document.body.appendChild(` +
+              `document.createElement("iframe")); gone.contentWindow.console.log("gone"); gone.remove() }</script>`
+          ),
+          { waitUntil: "load" }
+        )
+        yield* ConsoleMessage.history(loaded).pipe(
+          Effect.repeat({ until: (history) => history.entries.some((message) => message.text === "next") }),
+          Deadline.within("5 seconds")
+        )
+
+        const second = yield* connect(endpoint)
+        const tabs = yield* Effect.filter(
+          yield* second.pages,
+          (page) => Effect.map(page.url, (url) => url.startsWith(origin))
+        )
+        const tab = tabs[0]!
+        const entries = yield* Effect.scoped(Effect.flatMap(
+          tab.inspect,
+          (page) => Effect.map(ConsoleMessage.history(page), (history) => history.entries)
+        ))
+        assert.deepStrictEqual(
+          entries.map((message) => [message.text, Option.isSome(message.frame)]).sort(),
+          [["first", false], ["gone", false], ["next", true]]
         )
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     timeout

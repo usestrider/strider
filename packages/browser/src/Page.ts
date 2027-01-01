@@ -1407,8 +1407,8 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    *
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
-   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. A function,
-   * symbol, or invalid `Date` anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].cb`.
+   * their own enumerable string keys. A function, symbol, or invalid `Date` anywhere in an argument fails with
+   * `NotSerializable` at its path, such as `args[0].cb`.
    * A handle, whether it is an argument or nested anywhere inside one (in an array, an object, a `Map`, or a `Set`),
    * refers to its existing value, in its own realm only; one from another realm fails with `NotSerializable`, naming
    * its path. These argument rules are separate from `JSHandle.Serialized`, which describes the returned value and
@@ -1781,8 +1781,8 @@ export interface Page extends ReadonlyPage {
    *
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
-   * their own enumerable string keys, except that Firefox currently drops an own `__proto__` key. A function,
-   * symbol, or invalid `Date` anywhere in an argument fails with `NotSerializable` at its path, such as `args[0].cb`.
+   * their own enumerable string keys. A function, symbol, or invalid `Date` anywhere in an argument fails with
+   * `NotSerializable` at its path, such as `args[0].cb`.
    * A handle, whether it is an argument or nested anywhere inside one (in an array, an object, a `Map`, or a `Set`),
    * refers to its existing value, in its own realm only; one from another realm fails with `NotSerializable`, naming
    * its path. These argument rules are separate from `JSHandle.Serialized`, which describes the returned value and
@@ -2122,9 +2122,10 @@ export interface Page extends ReadonlyPage {
    *
    * **Details**
    *
-   * In the page, the function returns a promise. Its arguments cross by value, as `evaluateInMainWorld`'s do, as they are when the
-   * call is made, and are decoded by `arguments`; the handler's value is encoded by `result` and resolves the promise. A decoding failure or a failed handler rejects
-   * it with an `Error` carrying the message; a defect or an interruption rejects it with a fixed message and is
+   * In the page, the function returns a promise. Its arguments cross by value, as an evaluation's result does, as they
+   * are when the call is made, and are decoded by `arguments`; the handler's value is encoded by `result`, crosses as
+   * an evaluation's argument does, and resolves the promise. A decoding failure or a failed handler rejects it with an
+   * `Error` carrying the message; a defect or an interruption rejects it with a fixed message and is
    * logged. The function is in the main world of documents already open and of every document after, before their
    * own scripts, and not in workers. Removing it deletes it from open documents and rejects the calls still
    * waiting. A name the page or its context already exposes fails with `NameTaken`.

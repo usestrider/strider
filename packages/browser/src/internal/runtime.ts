@@ -4082,3 +4082,11 @@ export const completesOnOwnClose =
         Target.isTargetGone(failure) && failure.target._tag === "Page" && failure.target.id === page.id && delivered(),
       () => Effect.void
     )
+
+/**
+ * Waits for the tabs of a scope's context that the browser has and the model doesn't list yet, to be called once a
+ * change to the context's scripts is answered and before its pages are listed. A wait that reaches the operation's
+ * deadline is left behind: what the operation sends next times out itself.
+ */
+export const announcedPages = (runtime: Runtime, scope: Adapter.DeclarationScope): Effect.Effect<void> =>
+  scope._tag === "UserContext" ? Effect.ignore(runtime.model.adapter.announced(scope.context)) : Effect.void

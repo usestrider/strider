@@ -2040,6 +2040,14 @@ export const contents = (
             yield* page.goto(fixtureUrl(origin, `<script>window.secret = 42</script><p id="x">hello</p>`), {
               waitUntil: "load"
             })
+            // An own `__proto__` key arrives as data, and the object inherits nothing of it
+            const parsed = yield* page.evaluateInMainWorld(
+              () =>
+                JSON.parse(`{"__proto__": {"isAdmin": true}}`) as Record<string, unknown>
+            )
+            assert.deepStrictEqual(Object.keys(parsed), ["__proto__"])
+            assert.strictEqual(Object.getPrototypeOf(parsed), Object.prototype)
+            assert.isUndefined(parsed["isAdmin"])
             if (
               yield* isolatedRefused(page.evaluate(() =>
                 1
@@ -2114,6 +2122,54 @@ export const contents = (
             )
           }))
         }), timeout)
+
+      it.effect("passes the keys that Object.prototype has, at any depth of an argument", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const evaluate = yield* evaluator(page)
+          // The page's own names, and `toSource`, which Firefox refuses though not every browser has it
+          const names = yield* page.evaluateInMainWorld(() =>
+            Object.getOwnPropertyNames(Object.prototype)
+          )
+          const keys = [...new Set([...names, "toSource"])]
+          const object = Object.fromEntries(keys.map((key, index) => [key, index]))
+          const entries = (value: object) =>
+            Object.keys(value).map((key) =>
+              `${key}=${(value as any)[key]}`
+            )
+          const expected = keys.map((key, index) =>
+            `${key}=${index}`
+          )
+          assert.deepStrictEqual(yield* evaluate(entries, object), expected)
+          assert.deepStrictEqual(yield* page.evaluateInMainWorld(entries, object), expected)
+          const handle = yield* page.evaluateHandleInMainWorld(() => ({ held: true }))
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(
+              (value: any, target: any) => [
+                Object.keys(value.list[0]).join(),
+                Object.keys(value.map.get("constructor")).join(),
+                Object.keys([...value.set][0]).join(),
+                value.holder.valueOf === target,
+                Object.is(value.zero, -0),
+                Number.isNaN(value.nan),
+                value.date instanceof Date && value.date.getTime() === 0,
+                "absent" in value && value.absent === undefined
+              ],
+              {
+                list: [JSON.parse(`{"__proto__":1}`)],
+                map: new Map([["constructor", { toString: 2 }]]),
+                set: new Set([{ hasOwnProperty: 3 }]),
+                holder: { valueOf: handle },
+                zero: -0,
+                nan: NaN,
+                date: new Date(0),
+                absent: undefined
+              },
+              handle
+            ),
+            ["__proto__", "toString", "hasOwnProperty", true, true, true, true, true]
+          )
+        }).pipe(Effect.scoped), timeout)
 
       it.effect("preserves tagged arguments recursively in the evaluated callback", () =>
         Effect.gen(function*() {
@@ -2655,6 +2711,25 @@ export const contents = (
               const arrow = new Function("return () => { throw new Error(\"top\") }")() as () => never
               const callsPage = new Function("return () => pageThrows()")() as () => never
               const evaluate = yield* evaluator(page)
+              // Firefox refuses such a key as it builds an argument, so one is sent another way, which no stack shows
+              const argument = { constructor: 1 }
+              const later = new Function(
+                "return async () => { await null; throw new Error(\"later\") }"
+              )() as () => never
+              assert.deepStrictEqual(
+                {
+                  arrow: stackOf(yield* Effect.exit(evaluate(arrow as (_: unknown) => never, argument))),
+                  page: stackOf(
+                    yield* Effect.exit(page.evaluateInMainWorld(callsPage as (_: unknown) => never, argument))
+                  ),
+                  later: stackOf(yield* Effect.exit(evaluate(later as (_: unknown) => never, argument)))
+                },
+                {
+                  arrow: stackOf(yield* Effect.exit(evaluate(arrow))),
+                  page: stackOf(yield* Effect.exit(page.evaluateInMainWorld(callsPage))),
+                  later: stackOf(yield* Effect.exit(evaluate(later)))
+                }
+              )
               assert.deepStrictEqual(
                 {
                   arrow: stackOf(yield* Effect.exit(evaluate(arrow))),
@@ -3300,16 +3375,12 @@ register(function (self, n) {
               "x!"
             )
             assert.strictEqual(
-              yield* handle.evaluate((value) =>
-                value.element.textContent
-              ),
+              yield* handle.evaluate((value) => value.element.textContent),
               "hello"
             )
             const several = reasonOf(
               yield* Effect.exit(
-                page.locator("p").evaluateHandle((element) =>
-                  element
-                )
+                page.locator("p").evaluateHandle((element) => element)
               )
             ) as unknown as Locator.LocatorError
             assert.strictEqual(several.reason._tag, "StrictViolation")
@@ -3361,21 +3432,16 @@ register(function (self, n) {
               return
             }
             assert.strictEqual(
-              yield* page.locator("#x").evaluate((element, suffix: string) =>
-                element.textContent + suffix, "!"),
+              yield* page.locator("#x").evaluate((element, suffix: string) => element.textContent + suffix, "!"),
               "hello!"
             )
             assert.strictEqual(
-              yield* page.locator("#x").evaluate((element) =>
-                Number((element as HTMLElement).dataset["n"]) * 2
-              ),
+              yield* page.locator("#x").evaluate((element) => Number((element as HTMLElement).dataset["n"]) * 2),
               6
             )
             const missing = reasonOf(
               yield* Effect.exit(
-                page.locator("#nothing").evaluate((element) =>
-                  element.id
-                )
+                page.locator("#nothing").evaluate((element) => element.id)
               )
             )
             assert.strictEqual((missing as unknown as Locator.LocatorError).reason._tag, "NoMatch")
@@ -3457,7 +3523,9 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
+                : page.evaluateInMainWorld(() =>
+                  (window as { flag?: boolean }).flag === true
+                )
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3530,8 +3598,7 @@ register(function (self, n) {
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
             yield* Expect.that(
               ready,
-              Condition.make("ready", (value: boolean) =>
-                value)
+              Condition.make("ready", (value: boolean) => value)
             ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),
@@ -8103,6 +8170,101 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
+        /** A script that logs `text` in the frame `frameExpression` gives, and removes that frame. */
+        const logsAndRemoves = (frameExpression: string, text: string) =>
+          `{ const gone = ${frameExpression}; gone.contentWindow.console.log(${text}); gone.remove() }`
+        const added = `document.body.appendChild(document.createElement("iframe"))`
+
+        /** Leaves the page and comes back, and reads the history once `last` has arrived. */
+        const restoreAndRead = Effect.fnUntraced(function*(
+          page: Page.Page,
+          origin: string,
+          nth: number,
+          last: ReadonlyArray<string>
+        ) {
+          yield* page.goto(fixtureUrl(origin, `away ${nth}`), { waitUntil: "load" })
+          const arrived = yield* Effect.forEach(last, (text) =>
+            ConsoleMessage.next(page, { text }).pipe(Deadline.within("5 seconds")))
+          assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+          yield* Effect.all(arrived)
+          return (yield* ConsoleMessage.history(page)).entries.map((message) =>
+            message.text
+          ).sort()
+        })
+
+        it.effect("reports once what frames removed before Strider heard them logged around a restore", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const shows = fixtureUrl(
+              crossSite,
+              `<p>shows</p><script>let n = 0; onpageshow = event => { if (!event.persisted) return; n++;` +
+                logsAndRemoves(added, `"shown " + n`) +
+                `console.log("after " + n) }</script>`
+            )
+            const hides = fixtureUrl(
+              origin,
+              `<p>hides</p><script>let n = 0; onpagehide = () => { n++;` +
+                logsAndRemoves(added, `"hidden " + n`) +
+                `console.log("left " + n) }</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${shows}"></iframe><iframe src="${hides}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const first = ["after 1", "hidden 1", "left 1", "shown 1"]
+              assert.deepStrictEqual(yield* restoreAndRead(page, origin, 1, ["after 1", "left 1"]), first)
+              assert.deepStrictEqual(
+                yield* restoreAndRead(page, origin, 2, ["after 2", "left 2"]),
+                [...first, "after 2", "hidden 2", "left 2", "shown 2"].sort()
+              )
+            }))
+          }), timeout)
+
+        it.effect("reports once what a frame a cross-site frame removed in pagehide logged, with a route", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const child = fixtureUrl(
+              crossSite,
+              `<iframe id="f1" srcdoc="<p>1</p>"></iframe><iframe id="f2" srcdoc="<p>2</p>"></iframe>` +
+                `<script>let n = 0; onpagehide = () => { n++;` +
+                logsAndRemoves(`document.getElementById("f" + n)`, `"hidden " + n`) +
+                `console.log("left " + n) }</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              // A route keeps a session on the cached frame
+              yield* page.route("https://unused.test/**", () =>
+                Route.fulfill(HttpServerResponse.text("unused")))
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
+              const first = ["hidden 1", "left 1"]
+              assert.deepStrictEqual(yield* restoreAndRead(page, origin, 1, ["left 1"]), first)
+              assert.deepStrictEqual(
+                yield* restoreAndRead(page, origin, 2, ["left 2"]),
+                [...first, "hidden 2", "left 2"]
+                  .sort()
+              )
+            }))
+          }), timeout)
+
+        it.effect("reports none of a released WebSocket route's own calls in a restored page's history", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const framed = fixtureUrl(
+                origin,
+                `<script>console.log("shown"); onpageshow = e => e.persisted && console.log("restored")</script>`
+              )
+              yield* Effect.scoped(Effect.andThen(
+                page.routeWebSocket("ws://unused.test/**", () =>
+                  Effect.never, { implementation: "script" }),
+                page.goto(framed, { waitUntil: "load" })
+              ))
+              assert.deepStrictEqual(yield* restoreAndRead(page, origin, 1, ["restored"]), ["restored", "shown"])
+            }))
+          }), timeout)
+
         it.effect("reports history changes across restored frames in the order pageshow made them", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -8222,15 +8384,22 @@ document.getElementById("form").addEventListener("submit", (event) => {
             })
             const next = fixtureUrl(origin, `<p>next</p>`)
             yield* frame.goto(next)
-            const after = yield* page.frames.waitFor((tree) => tree.children[1]?.url === next)
+            const after = yield* page.frames.waitFor((tree) =>
+              tree.children[1]?.url === next
+            )
             // An iframe is named by its element's name, or its id where it has none; Chromium follows its
             // window.name at each navigation, stock WebKit doesn't, and Firefox reports no names
             const source = frameNameSource[name]
-            const reported = (value: string) => source === "none" ? Option.none() : Option.some(value)
+            const reported = (value: string) =>
+              source === "none" ? Option.none() : Option.some(value)
             assert.deepStrictEqual({
               page: after.name,
-              before: before.children.map((frame) => frame.name),
-              after: after.children.map((frame) => frame.name)
+              before: before.children.map((frame) =>
+                frame.name
+              ),
+              after: after.children.map((frame) =>
+                frame.name
+              )
             }, {
               page: Option.none(),
               before: [reported("uno"), Option.none(), reported("tres")],
@@ -8290,7 +8459,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             yield* page.frames.waitFor((tree) =>
               tree.children[0]?.url === last
             )
-            if (!readiness) return
+            if (!readiness) {
+              return
+            }
             // Waiting on the status is the frame's load-state wait
             yield* frame.status.waitFor((status) =>
               status._tag === "Attached" && Option.isSome(status.document) &&
@@ -8335,7 +8506,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
               status._tag === "Detached"
             )
             const after = reasonOf(
-              yield* Effect.exit(frame.evaluateInMainWorld(() => 1))
+              yield* Effect.exit(frame.evaluateInMainWorld(() =>
+                1
+              ))
             )
             assert.strictEqual(after?._tag, "TargetGone")
             assert.strictEqual(after?.reason?._tag, "FrameDetached")
