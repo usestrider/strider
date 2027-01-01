@@ -4,7 +4,7 @@
  */
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, NetworkRequest, Route } from "@usestrider/browser"
+import { Browser, NetworkRequest, NetworkResponse, Route } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import type * as Layer from "effect/Layer"
@@ -75,6 +75,29 @@ const opens = (url: string) =>
 export const webSocketHandshake = (name: "Firefox", backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} WebSocket handshake URLs`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout: 60_000 })((it) => {
+      it.effect("keeps a document and a fetch over HTTP when emulation adds Sec-WebSocket-Key", () =>
+        Effect.gen(function*() {
+          const served = yield* serve
+          const page = yield* SharedContext.newPage
+          yield* page.emulate({ extraHTTPHeaders: { "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==" } })
+          yield* page.goto(served.http, { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(async () => (await fetch("/ordinary")).status)
+          const requests = (yield* NetworkRequest.history(page)).entries
+          const responses = (yield* NetworkResponse.history(page)).entries
+          const exchanges = requests.filter((request) => ["/", "/ordinary"].includes(new URL(request.url).pathname))
+          assert.deepStrictEqual(
+            exchanges.map((request) => [
+              request.resourceType,
+              String(request.url),
+              String(responses.find((response) => response.hop === request.hop)?.url)
+            ]),
+            [
+              ["document", `${served.http}/`, `${served.http}/`],
+              ["fetch", `${served.http}/ordinary`, `${served.http}/ordinary`]
+            ]
+          )
+        }).pipe(Effect.scoped))
+
       it.effect("pauses a handshake for a ws: route pattern, which Route.fetch requests over http:", () =>
         Effect.gen(function*() {
           const served = yield* serve
