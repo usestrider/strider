@@ -272,8 +272,9 @@ export const layerConfig = (
  * crashed before the connection isn't listed. The service and shared
  * workers already running are listed in their context's `workers` once the layer is built: connecting waits until
  * each has answered its setup, or has ended. It doesn't wait for the dedicated workers of the pages already open:
- * a page's `workers` waits for its own, and the context's `workers` can list them shortly after. `options.headers` go with the handshake and the lookup. Pages and
- * contexts that were already open stay open after the layer's scope closes.
+ * a page's `workers` waits for its own, and the context's `workers` can list them shortly after. `options.headers`
+ * go with the handshake and the lookup. Pages and contexts that were already open stay open after the layer's scope
+ * closes.
  * The connection needs a `WebSocketConstructor`, such as `NodeSocket.layerWebSocketConstructor` from
  * `@effect/platform-node`.
  *

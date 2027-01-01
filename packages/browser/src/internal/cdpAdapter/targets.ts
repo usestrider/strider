@@ -558,10 +558,6 @@ const cachedWorkerGate = (target: TargetEntry, waiting: boolean) => {
   )
 }
 
-/**
- * Runs a worker's gate on its unheld session. The worker is ready once its full gate has run; a cached worker's gate
- * (`cachedWorkerGate`) leaves it waiting for the one at the restore, or for its session's end.
- */
 /** Runs once `target` has had its `setAutoAttach` reply, after the events received by now have folded. */
 const autoAttachAnswered = (state: State, target: TargetEntry) =>
   state.control.run(
@@ -571,6 +567,10 @@ const autoAttachAnswered = (state: State, target: TargetEntry) =>
     })
   )
 
+/**
+ * Runs a worker's gate on its unheld session. The worker is ready once its full gate has run; a cached worker's gate
+ * (`cachedWorkerGate`) leaves it waiting for the one at the restore, or for its session's end.
+ */
 const runWorkerGate = <E>(
   state: State,
   target: TargetEntry,
@@ -2515,7 +2515,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     // The session's own end, delivered by `ended`, carries everything
     .on(Target.detachedFromTarget, () => {})
-    // Discovery also ends native targets whose sessions ended earlier.
     // Discovery names what the browser already has before the reply to `Target.setDiscoverTargets`. A worker's
     // `parentFrameId` is the frame that started it, which may be no target, so its `parentId` comes first
     .on(Target.targetCreated, ({ targetInfo }, { state }) => {
@@ -2525,6 +2524,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         parent: targetInfo.parentId ?? targetInfo.parentFrameId
       })
     })
+    // Discovery also ends native targets whose sessions ended earlier.
     .on(Target.targetDestroyed, (params, { state }) => {
       PendingWorkers.ended(state, params.targetId)
       state.discovered.delete(params.targetId)
