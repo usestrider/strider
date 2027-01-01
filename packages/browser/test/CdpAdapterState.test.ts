@@ -27565,36 +27565,54 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         })
       ))
 
-    it.live(`reports the ${method} of an iframe whose new session attaches before the frame tree is read`, () =>
-      run((h) =>
-        Effect.gen(function*() {
-          h.trees.held = true
-          // The tree still names the document the new session's replaces
-          h.trees.current = tree({ frame: frameInfo("child", "cached") })
-          yield* h.leaveAndReturn
-          // The new session hasn't said what document it shows when the page's tree is read
-          h.attaching.held = ["child Page.getFrameTree"]
-          yield* create(h, 1, "child")
-          yield* say(h, "moved", 1, 1)
-          yield* h.restore
-          yield* h.settle
-          yield* movedTo(h)
-          yield* h.settle
-          yield* h.answerTree
-          yield* h.browser.receive({
-            id: yield* h.pendingRead,
-            sessionId: "child",
-            result: { frameTree: node("child", child) }
+    for (
+      const [when, held] of [
+        ["attaches before the frame tree is read", true],
+        ["commits before the frame tree is read", false]
+      ] as const
+    ) {
+      it.live(`reports the ${method} of an iframe whose new session ${when}`, () =>
+        run((h) =>
+          Effect.gen(function*() {
+            h.trees.held = true
+            // The tree still names the document the new session's replaces
+            h.trees.current = tree({ frame: frameInfo("child", "cached") })
+            // Held, the new session hasn't said what document it shows when the page's tree is read
+            if (held) h.attaching.held = ["child Page.getFrameTree"]
+            yield* h.leaveAndReturn
+            yield* create(h, 1, "child")
+            yield* say(h, "moved", 1, 1)
+            yield* h.restore
+            yield* h.settle
+            yield* movedTo(h)
+            yield* h.settle
+            yield* h.answerTree
+            if (held) {
+              yield* h.browser.receive({
+                id: yield* h.pendingRead,
+                sessionId: "child",
+                result: { frameTree: node("child", child) }
+              })
+              yield* h.settle
+            }
+            assert.deepStrictEqual(saidByFrame(h), [["moved", of(child), false]])
+            assert.strictEqual(h.realms(), 0)
+            // The old context ends late, which is nothing to report
+            const reported = h.facts.length
+            yield* h.emit("Runtime.executionContextDestroyed", {
+              executionContextId: 1,
+              executionContextUniqueId: "unique-1"
+            })
+            yield* h.settle
+            assert.strictEqual(h.facts.length, reported)
+            // Sent again once the session's contexts are cleared, and as one of a context destroyed since
+            yield* h.emit("Runtime.executionContextsCleared", {})
+            yield* say(h, "moved", call ? 0 : 1, 1)
+            yield* h.settle
+            assert.deepStrictEqual(saidByFrame(h), [["moved", of(child), false]])
           })
-          yield* h.settle
-          assert.deepStrictEqual(saidByFrame(h), [["moved", of(child), false]])
-          // Sent again once the session's contexts are cleared, and as one of a context destroyed since
-          yield* h.emit("Runtime.executionContextsCleared", {})
-          yield* say(h, "moved", call ? 0 : 1, 1)
-          yield* h.settle
-          assert.deepStrictEqual(saidByFrame(h), [["moved", of(child), false]])
-        })
-      ))
+        ))
+    }
 
     it.live(`reports no ${method} of an iframe removed before the frame tree is read`, () =>
       run((h) =>
@@ -27608,6 +27626,35 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           yield* h.settle
           yield* h.answerTree
           assert.deepStrictEqual(saidByFrame(h), [])
+        })
+      ))
+  }
+
+  for (
+    const [when, held] of [
+      ["before the frame tree is read", true],
+      ["after the frame tree is read, before its session ends", false]
+    ] as const
+  ) {
+    it.live(`gives an iframe that comes into its parent's process ${when} its realm`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.trees.held = true
+          // A held context's frame is one the tree lists, and one listed already has its own session
+          h.trees.current = held ? tree(node("child", `${url}moved`)) : tree()
+          yield* h.leaveAndReturn
+          if (!held) yield* movedTo(h)
+          yield* h.restore
+          yield* h.settle
+          if (!held) yield* h.answerTree
+          yield* h.emit("Runtime.executionContextCreated", context(8, "child"))
+          yield* h.emit("Runtime.consoleAPICalled", consoleCall("moved in", 8, 1))
+          yield* h.emit("Target.detachedFromTarget", { sessionId: "child", targetId: "child" })
+          if (held) yield* h.answerTree
+          yield* h.settle
+          assert.strictEqual(h.realms(), 1)
+          assert.deepStrictEqual(h.messages(), ["moved in"])
+          assert.isTrue(h.facts.some((fact) => fact._tag === "ConsoleMessage" && Option.isSome(fact.realm)))
         })
       ))
   }
