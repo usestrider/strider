@@ -283,6 +283,12 @@ every console message's [`source`](/docs/events/console) is `Page`. The capabili
 console's [history](/docs/events/console). A counter or timer that doesn't exist keeps its method, at level `log`
 rather than `warning`. The capability `console.method` is `partial` here.
 
+**`pagehide` can miss console messages and exceptions.** As the page closes, nothing logged or thrown in `pagehide` is
+reported. A cross-site iframe's messages are also missed when the page reloads or the iframe is removed. Exceptions
+are missed when the page navigates or reloads, and when an iframe navigates or is removed, except a same-site iframe's
+as the page reloads, and the page's own if `page.back` restores it. See
+[what `pagehide` logs](/docs/events/console#what-pagehide-logs).
+
 **Typing is key by key.** [Keyboard layouts](/docs/pages/actions#keys) send no AltGr or dead keys, and the page
 sees a US key's `code`. [`insertText`](/docs/pages/actions#the-keyboard-and-the-mouse) and `fill` send no key
 events to insert text, but the `beforeinput` before the text is Strider's own, since Firefox fires none: its

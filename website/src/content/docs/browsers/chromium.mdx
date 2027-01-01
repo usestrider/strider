@@ -340,6 +340,11 @@ extra headers and use the browser's own user agent. When the page navigates, scr
 browser's own language and color scheme. When the page navigates or closes, requests from `pagehide` can reach the
 server even under `network: "offline"`.
 
+**`pagehide` can miss console messages and exceptions.** When the page navigates or reloads, what's logged or thrown in
+`pagehide` isn't reported, unless `page.back` restores the page. What a cross-site iframe logs or throws there as it
+navigates isn't either, nor is what the page's iframes do as the page closes. See
+[what `pagehide` logs](/docs/events/console#what-pagehide-logs).
+
 **`console.timeLog` reads as `log`.** Chromium sends it as a plain message, so its
 [`method`](/docs/events/console) is `log`. `countReset`, `timeLog`, and `timeEnd` of a counter or timer that doesn't
 exist come as a warning, so they read as `warn`, and `countReset` of one that exists sends nothing. The capability
