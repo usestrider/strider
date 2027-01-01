@@ -717,6 +717,37 @@ describe("a closing page's cleanup", () => {
       yield* Deferred.succeed(reply, undefined)
     }).pipe(Effect.scoped))
 
+  it.effect("waits one command timeout for a removal on a page that stays open, then not at all", () =>
+    Effect.gen(function*() {
+      const ownership = yield* withClock(Ownership.make())
+      const { command, sent } = commands()
+      const page = yield* pageOf(true)
+      const reply = yield* Deferred.make<void>()
+      const first = yield* ownership.inPage(page, command("first", reply), "removal").pipe(
+        Protocol.withCommandTimeout("3 seconds"),
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* TestClock.adjust("2999 millis")
+      yield* settle
+      assert.isUndefined(first.pollUnsafe())
+      yield* TestClock.adjust("1 millis")
+      yield* settle
+      assert.isTrue(first.pollUnsafe() !== undefined)
+      assert.isTrue(yield* Fiber.join(first))
+      assert.isTrue(yield* ownership.inPage(page, command("second", reply), "removal"))
+      // What isn't a removal, such as an installation, is still waited for
+      const installing = yield* ownership.inPage(page, command("third", reply)).pipe(
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* TestClock.adjust("1 minute")
+      yield* settle
+      assert.isUndefined(installing.pollUnsafe())
+      assert.deepStrictEqual(sent, ["first", "second", "third"])
+      yield* Deferred.succeed(reply, undefined)
+      assert.isFalse(yield* Fiber.join(installing))
+      assert.isFalse(yield* ownership.inPage(page, command("fourth", reply), "removal"))
+    }).pipe(Effect.scoped))
+
   it.effect("waits again once the first is answered", () =>
     Effect.gen(function*() {
       const ownership = yield* withClock(Ownership.make())
