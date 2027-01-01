@@ -8245,6 +8245,63 @@ document.getElementById("form").addEventListener("submit", (event) => {
           ).sort()
         })
 
+        /** Logs, has a frame it adds and removes log, and logs again. */
+        const logsAroundARemovedFrame = (who: string) =>
+          `console.log("${who} before")
+          const frame = document.body.appendChild(document.createElement("iframe"))
+          frame.contentWindow.console.log("${who} gone")
+          frame.remove()
+          console.log("${who} after")`
+
+        const restoredMessages = Effect.fnUntraced(function*(shown: string) {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(shown, { waitUntil: "load" })
+          yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+          assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+          return (yield* ConsoleMessage.history(page)).entries.map((message) =>
+            message.text
+          )
+        })
+
+        it.effect("reports what a restored page and a frame it adds log in pageshow in order", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const shown = fixtureUrl(
+              origin,
+              `<body><script>onpageshow = (e) => {
+                if (!e.persisted) return
+                ${logsAroundARemovedFrame("main")}
+              }</script>`
+            )
+            assert.deepStrictEqual(yield* Effect.scoped(restoredMessages(shown)), [
+              "main before",
+              "main gone",
+              "main after"
+            ])
+          }), timeout)
+
+        it.effect("reports what a restored page and its frame logged in pagehide in order", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const logging = (who: string) =>
+              `<body><script>onpagehide = () => {
+              ${logsAroundARemovedFrame(who)}
+            }</script>`
+            const shown = fixtureUrl(
+              origin,
+              `<iframe src="${fixtureUrl(origin, logging("in"))}"></iframe>${logging("main")}`
+            )
+            assert.deepStrictEqual(yield* Effect.scoped(restoredMessages(shown)), [
+              "main before",
+              "main gone",
+              "main after",
+              "in before",
+              "in gone",
+              "in after"
+            ])
+          }), timeout)
+
         it.effect("reports once what frames removed before Strider heard them logged around a restore", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
@@ -8667,7 +8724,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
                 null
               )
               assert.strictEqual(
-                yield* frame.evaluate(() => document.querySelector("p")!.textContent),
+                yield* frame.evaluate(() =>
+                  document.querySelector("p")!.textContent
+                ),
                 "inner"
               )
             }
