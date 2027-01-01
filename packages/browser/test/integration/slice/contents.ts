@@ -2338,7 +2338,8 @@ export const contents = (
             })
             if (name === "Firefox") {
               // The isolated world reports the rejection directly. The page's world has no promise stack.
-              const reject = (value: number) => Promise.reject(value)
+              const reject = (value: number) =>
+                Promise.reject(value)
               for (const value of [0, -0]) {
                 const expected = yield* thrown(page.evaluate(reject, value))
                 assert.deepStrictEqual(yield* thrown(page.evaluateInMainWorld(reject, value)), expected)
@@ -3652,9 +3653,7 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() =>
-                  (window as { flag?: boolean }).flag === true
-                )
+                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3727,7 +3726,8 @@ register(function (self, n) {
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
             yield* Expect.that(
               ready,
-              Condition.make("ready", (value: boolean) => value)
+              Condition.make("ready", (value: boolean) =>
+                value)
             ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),
