@@ -8233,6 +8233,15 @@ document.getElementById("form").addEventListener("submit", (event) => {
           }))
         }), timeout)
 
+      const reported = Effect.fnUntraced(function*(page: Page.Page) {
+        return {
+          console: (yield* ConsoleMessage.history(page)).entries.map((each) =>
+            each.text
+          ),
+          exceptions: (yield* UncaughtException.history(page)).entries.map((each) => each.message)
+        }
+      })
+
       // Stock WebKit refuses history traversal
       if (name !== "WebKit") {
         // Leaves a page and restores it, and returns once what the browser sends again of it has come
@@ -8256,15 +8265,6 @@ document.getElementById("form").addEventListener("submit", (event) => {
           yield* page.goto(url, { waitUntil: "load" })
           yield* thrown
         })
-        const reported = Effect.fnUntraced(function*(page: Page.Page) {
-          return {
-            console: (yield* ConsoleMessage.history(page)).entries.map((each) =>
-              each.text
-            ),
-            exceptions: (yield* UncaughtException.history(page)).entries.map((each) => each.message)
-          }
-        })
-
         it.effect("reports a restored page's logs once, and what it logs as it is shown", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -8414,67 +8414,6 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
-        for (
-          const [where, move] of [
-            ["a nested same-site iframe logs and throws before it reloads", "reload"],
-            ["a same-site iframe logs and throws before it moves to another site", "cross-site"]
-          ] as const
-        ) {
-          it.effect(`reports what ${where} as its page is restored`, () =>
-            Effect.gen(function*() {
-              const { crossSite, origin } = yield* site
-              const moved = fixtureUrl(crossSite, "<p>moved</p>")
-              const child = fixtureUrl(
-                origin,
-                `<body><script>onpageshow = (event) => {
-                  if (!event.persisted) return
-                  console.log("shown")
-                  reportError(new Error("thrown"))
-                  ${move === "reload" ? "location.reload()" : `location.replace(${JSON.stringify(moved)})`}
-                }</script>`
-              )
-              const framed = move === "reload" ? fixtureUrl(origin, `<iframe src="${child}"></iframe>`) : child
-              yield* Effect.scoped(Effect.gen(function*() {
-                const page = yield* SharedContext.newPage
-                yield* page.goto(fixtureUrl(origin, `<iframe src="${framed}"></iframe>`), { waitUntil: "load" })
-                yield* leaveFromPage(page, fixtureUrl(origin, "away"))
-                yield* page.back({ waitUntil: "load" })
-                const tree = yield* page.frames.waitFor((tree) =>
-                  move === "reload"
-                    ? tree.children[0]?.children.length === 1
-                    : tree.children[0]?.url === moved
-                )
-                const id = move === "reload" ? tree.children[0]!.children[0]!.id : tree.children[0]!.id
-                if (move === "reload") {
-                  // Its next document answers once all that the restored one said has been heard
-                  const frame = yield* page.frameById(id)
-                  yield* frame.evaluate(() =>
-                    (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming).type
-                  )
-                    .pipe(
-                      Effect.repeat({ until: (type) => type === "reload", schedule: Schedule.spaced("10 millis") })
-                    )
-                } else {
-                  // An evaluation in a frame that has moved to another site can wait for the load that took it there
-                  yield* reported(page).pipe(
-                    Effect.repeat({
-                      until: (all) => all.console.length > 0 && all.exceptions.length > 0,
-                      schedule: Schedule.spaced("10 millis")
-                    })
-                  )
-                }
-                assert.deepStrictEqual(
-                  (yield* ConsoleMessage.history(page)).entries.map((each) => [
-                    each.text,
-                    Option.getOrUndefined(each.frame)
-                  ]),
-                  [["shown", id]]
-                )
-                assert.deepStrictEqual((yield* reported(page)).exceptions, ["thrown"])
-              }))
-            }), timeout)
-        }
-
         it.effect("lists a restored page's frames, nested ones too, as back() and forward() return", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
@@ -8579,6 +8518,73 @@ document.getElementById("form").addEventListener("submit", (event) => {
       }
 
       if (name === "Chromium") {
+        // Firefox throws at a restored iframe's move to another site in pageshow, and the rule checked is the CDP adapter's
+        for (
+          const [where, move] of [
+            ["a nested same-site iframe logs and throws before it reloads", "reload"],
+            ["a same-site iframe logs and throws before it moves to another site", "cross-site"]
+          ] as const
+        ) {
+          it.effect(`reports what ${where} as its page is restored`, () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const moved = fixtureUrl(crossSite, "<p>moved</p>")
+              const child = fixtureUrl(
+                origin,
+                `<body><script>onpageshow = (event) => {
+                  if (!event.persisted) return
+                  console.log("shown")
+                  reportError(new Error("thrown"))
+                  ${move === "reload" ? "location.reload()" : `location.replace(${JSON.stringify(moved)})`}
+                }</script>`
+              )
+              const framed = move === "reload" ? fixtureUrl(origin, `<iframe src="${child}"></iframe>`) : child
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(fixtureUrl(origin, `<iframe src="${framed}"></iframe>`), { waitUntil: "load" })
+                yield* leaveFromPage(page, fixtureUrl(origin, "away"))
+                yield* page.back({ waitUntil: "load" })
+                const tree = yield* page.frames.waitFor((tree) =>
+                  move === "reload"
+                    ? tree.children[0]?.children.length === 1
+                    : tree.children[0]?.url === moved
+                )
+                const id = move === "reload" ? tree.children[0]!.children[0]!.id : tree.children[0]!.id
+                if (move === "reload") {
+                  // Its next document answers once all that the restored one said has been heard
+                  const frame = yield* page.frameById(id)
+                  yield* frame.evaluate(() =>
+                    (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming).type
+                  )
+                    .pipe(
+                      Effect.repeat({
+                        until: (type) =>
+                          type === "reload",
+                        schedule: Schedule.spaced("10 millis")
+                      })
+                    )
+                } else {
+                  // An evaluation in a frame that has moved to another site can wait for the load that took it there
+                  yield* reported(page).pipe(
+                    Effect.repeat({
+                      until: (all) =>
+                        all.console.length > 0 && all.exceptions.length > 0,
+                      schedule: Schedule.spaced("10 millis")
+                    })
+                  )
+                }
+                assert.deepStrictEqual(
+                  (yield* ConsoleMessage.history(page)).entries.map((each) => [
+                    each.text,
+                    Option.getOrUndefined(each.frame)
+                  ]),
+                  [["shown", id]]
+                )
+                assert.deepStrictEqual((yield* reported(page)).exceptions, ["thrown"])
+              }))
+            }), timeout)
+        }
+
         it.effect("reports what a frame added and removed inside a restored frame logs in pageshow", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -8821,11 +8827,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               )
               const heard = (text: string) =>
                 ConsoleMessage.history(page).pipe(
-                  Effect.map((history) =>
-                    history.entries.filter((message) =>
-                      message.text === text
-                    ).length
-                  )
+                  Effect.map((history) => history.entries.filter((message) => message.text === text).length)
                 )
               const once = (text: string) =>
                 heard(text).pipe(
@@ -9245,7 +9247,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
               before: before.children.map((frame) =>
                 frame.name
               ),
-              after: after.children.map((frame) => frame.name)
+              after: after.children.map((frame) =>
+                frame.name
+              )
             }, {
               page: Option.none(),
               before: [reported("uno"), Option.none(), reported("tres")],
