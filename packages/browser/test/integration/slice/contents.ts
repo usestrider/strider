@@ -8114,6 +8114,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               fixtureUrl(
                 from,
                 `<body><script>console.log("${name} load")
+                  onpagehide = () => { throw new Error("${name} hidden") }
                   onpageshow = (event) => {
                     if (!event.persisted) return
                     console.log("${name} shown")
@@ -8129,13 +8130,13 @@ document.getElementById("form").addEventListener("submit", (event) => {
               yield* page.goto(framed, { waitUntil: "load" })
               const names = ["same", "cross"]
               for (const restores of [1, 2]) {
-                yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+                yield* leaveFromPage(page, fixtureUrl(origin, "away"))
                 yield* page.back({ waitUntil: "load" })
                 const shown = Array.from({ length: restores }, () =>
                   names).flat()
                 const found = yield* reported(page).pipe(
                   Effect.repeat({
-                    until: (all) => all.console.length >= 2 + shown.length && all.exceptions.length >= shown.length,
+                    until: (all) => all.console.length >= 2 + shown.length && all.exceptions.length >= 2 * shown.length,
                     schedule: Schedule.spaced("10 millis")
                   })
                 )
@@ -8143,7 +8144,10 @@ document.getElementById("form").addEventListener("submit", (event) => {
                   [...found.console].sort(),
                   [...names.map((name) => `${name} load`), ...shown.map((name) => `${name} shown`)].sort()
                 )
-                assert.deepStrictEqual([...found.exceptions].sort(), shown.map((name) => `${name} thrown`).sort())
+                assert.deepStrictEqual(
+                  [...found.exceptions].sort(),
+                  shown.flatMap((name) => [`${name} hidden`, `${name} thrown`]).sort()
+                )
               }
             }))
           }), timeout)
@@ -8164,7 +8168,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               yield* Effect.scoped(Effect.gen(function*() {
                 const page = yield* SharedContext.newPage
                 yield* page.goto(fixtureUrl(origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
-                yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+                yield* leaveFromPage(page, fixtureUrl(origin, "away"))
                 yield* page.back({ waitUntil: "load" })
                 yield* reported(page).pipe(
                   Effect.repeat({
