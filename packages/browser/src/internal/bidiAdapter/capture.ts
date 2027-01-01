@@ -55,10 +55,12 @@ export const screenshot = Effect.fnUntraced(
       : Effect.succeed(undefined)
     const gone = reportingGone(state, navigable.page, true)
     // Without the sizes, a clip past the document's edge would go to Firefox as it is and come back cut
-    const view = yield* gone(read)
-    if ((css || clipInView) && view === undefined) {
-      return yield* Effect.fail(Kit.undecodable("script.evaluate", "the page's viewport and document sizes"))
-    }
+    const readView = Effect.filterOrFail(
+      gone(read),
+      (view) => view !== undefined || !(css || clipInView),
+      () => Kit.undecodable("script.evaluate", "the page's viewport and document sizes")
+    )
+    const view = yield* readView
     if (css && view !== undefined && view[4] < 1) {
       return yield* Effect.fail(Kit.unsupported("screenshot.cssScale", cssBelowOne))
     }
@@ -87,8 +89,9 @@ export const screenshot = Effect.fnUntraced(
         }
       }
     }
+    const asked = box
     if (css && view !== undefined) {
-      const area = cssArea(view, origin, box)
+      const area = cssArea(view, origin, asked)
       if (area === null) {
         return yield* Effect.fail(Kit.undecodable("script.evaluate", "the root element's scroll size"))
       }
@@ -97,7 +100,7 @@ export const screenshot = Effect.fnUntraced(
     } else if (clip !== undefined && view !== undefined) {
       box = deviceBox(view, origin, box!, "clip")
     }
-    const send = (format: Adapter.ScreenshotOptions["format"], area = box) =>
+    const send = (format: Adapter.ScreenshotOptions["format"], area = box, size = imageSize) =>
       state.send(BrowsingContext.captureScreenshot({
         context: navigable.bidi,
         origin,
@@ -108,29 +111,48 @@ export const screenshot = Effect.fnUntraced(
             : {})
         },
         ...(area === undefined ? {} : { clip: { type: "box", ...area } }),
-        ...(imageSize === undefined ? {} : { imageSize })
+        ...(size === undefined ? {} : { imageSize: size })
       }))
     if (whole === undefined) {
       const { data } = yield* send(options.format).pipe(CaptureGuard.native, Effect.mapError(captureError), gone)
       return yield* Kit.decodeBase64(data, "browsingContext.captureScreenshot")
     }
-    // `null` where nothing of the clip is on the page. At device scale an empty image says that less than one device
-    // pixel of a side is, and that pixel is asked for alone: a document that grows between the two requests doesn't
-    // change the image, which has what the first one found
+    // `null` where nothing of the clip is on the page. An empty image says that less than one device pixel of a side
+    // is, or at CSS scale that the side is shorter than measured, so the page's size is read again and what it then has
+    // of the clip is asked for, widened. A document that grows between that request and the first doesn't change the
+    // image beyond it
     const sendClip = Effect.fnUntraced(function*(format: Adapter.ScreenshotOptions["format"]) {
-      let { data } = yield* send(format)
-      if (data === "" && !css) {
+      const request = (area = box, size = imageSize) =>
+        send(format, area, size).pipe(
+          Effect.map(({ data }): string | null => data),
+          Effect.catchIf(missesDocument, () => Effect.succeed(null)),
+          Effect.mapError(captureError),
+          gone
+        )
+      let data = yield* request()
+      if (data === "") {
+        // Reopened on both sides of the read, whose own reply is no more the capture's last than the empty one
         yield* CaptureGuard.reopen
-        data = (yield* send(format, deviceBox(view!, origin, box!, "page"))).data
+        const now = (yield* readView)!
+        yield* CaptureGuard.reopen
+        if (css) {
+          const area = cssArea(now, origin, asked)
+          if (area === null) {
+            return yield* Effect.fail(Kit.undecodable("script.evaluate", "the root element's scroll size"))
+          }
+          data = area.imageSize === undefined ? null : yield* request(area.box, area.imageSize)
+        } else {
+          data = yield* request(deviceBox(now, origin, box!, "page"))
+        }
       }
       return data === "" ? null : data
-    }, Effect.catchIf(missesDocument, () => Effect.succeed(null)))
+    })
     // The PNG to complete the image from, once it is known to need completing; `undefined` until it is captured
     let part: string | null | undefined
     // At CSS scale a clip the measured size misses has no image size to be captured at
     if (whole.nothing || (css && imageSize === undefined)) part = null
     else if (!predictsCut(view!, box!, imageSize, whole, scale!)) {
-      const data = yield* sendClip(options.format).pipe(CaptureGuard.native, Effect.mapError(captureError), gone)
+      const data = yield* sendClip(options.format).pipe(CaptureGuard.native)
       if (data === null) part = null
       else {
         // The document may have changed since it was measured, so the image that came back is what counts
@@ -152,7 +174,7 @@ export const screenshot = Effect.fnUntraced(
       ))
     }
     // A part to be completed is captured as PNG, whatever was asked for, so nothing is lost before the encoding
-    if (part === undefined) part = yield* sendClip("png").pipe(Effect.mapError(captureError), gone)
+    if (part === undefined) part = yield* sendClip("png")
     if (part === null && !whole.pixels) {
       return yield* Effect.fail(refusedArea("an area of at least one pixel", "it misses the page"))
     }
