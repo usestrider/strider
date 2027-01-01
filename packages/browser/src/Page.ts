@@ -358,8 +358,9 @@ export type ScreenshotOptions = ScreenshotFormat & {
    * `InvalidInput`, and so does an element's box with `checks` that don't wait for it to be visible. Firefox can't
    * capture an image wider or taller than 65535 pixels: a larger area fails the capture with `InvalidInput` naming
    * `area`, with Firefox's message. Firefox completes an image past the document's edge on a canvas, so there it also
-   * fails with `InvalidInput` naming `area` while the `privacy.resistFingerprinting` preference is on, or when the
-   * canvas can't make the image. Chromium fails a clip that needs expansion with `InvalidInput` naming `area` if
+   * fails with `InvalidInput` naming `area` while the `privacy.resistFingerprinting` preference, or canvas
+   * randomization under `privacy.fingerprintingProtection`, alters what a canvas reads, or when the canvas can't make
+   * the image. Chromium fails a clip that needs expansion with `InvalidInput` naming `area` if
    * the clip is wholly outside the capture area or the area is too small to fit a pixel on a side that needs
    * expansion. Firefox gives a clip wholly outside the document as a transparent image, and fails one with
    * `InvalidInput` naming `area` if a side would round to no image pixel.

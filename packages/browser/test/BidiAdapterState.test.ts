@@ -12645,6 +12645,25 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(error.reason._tag, "Protocol")
     }))
 
+  it.effect("fails a clip whose page sizes can't be read, rather than let Firefox cut it", () =>
+    Effect.gen(function*() {
+      const { page, sent, state } = yield* withPage({
+        "script.evaluate": { type: "exception", realm: "r", exceptionDetails: {} },
+        "browsingContext.captureScreenshot": { data: "AA==" }
+      })
+      const error = yield* Capture.screenshot(state, page.id, {
+        format: "png",
+        quality: Option.none(),
+        clip: Option.some({ x: 0, y: 0, width: 10, height: 10 }),
+        fullPage: false,
+        omitBackground: false,
+        scale: "device",
+        clipScale: 1
+      }).pipe(Effect.flip)
+      assert.strictEqual(error.reason._tag, "Protocol")
+      assert.notInclude(sent, "browsingContext.captureScreenshot")
+    }))
+
   it.effect("ignores omitBackground for JPEG screenshots and keeps refusing it for PNG and WebP", () =>
     Effect.gen(function*() {
       const { commands, page, sent, state } = yield* withPage({

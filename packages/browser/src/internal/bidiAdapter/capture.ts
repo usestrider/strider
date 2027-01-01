@@ -54,9 +54,9 @@ export const screenshot = Effect.fnUntraced(
       )
       : Effect.succeed(undefined)
     const gone = reportingGone(state, navigable.page, true)
-    // Only a CSS-pixel capture needs the sizes; a clip goes without them as a document clip
-    const view = css ? yield* gone(read) : yield* Effect.orElseSucceed(read, () => undefined)
-    if (css && view === undefined) {
+    // Without the sizes, a clip past the document's edge would go to Firefox as it is and come back cut
+    const view = yield* gone(read)
+    if ((css || clipInView) && view === undefined) {
       return yield* Effect.fail(Kit.undecodable("script.evaluate", "the page's viewport and document sizes"))
     }
     if (css && view !== undefined && view[4] < 1) {
@@ -137,8 +137,9 @@ export const screenshot = Effect.fnUntraced(
     if (result.result.type === "null") {
       return yield* Effect.fail(refusedArea(
         "an area within the document",
-        "the Firefox preference privacy.resistFingerprinting scrambles what a canvas reads, which completing an " +
-          "image past the document's edge needs; turn it off, or keep the area inside the document"
+        "Firefox alters what a canvas reads under the preference privacy.resistFingerprinting, or " +
+          "privacy.fingerprintingProtection with canvas randomization, and completing an image past the document's " +
+          "edge needs it unaltered; turn that off, or keep the area inside the document"
       ))
     }
     if (result.result.type !== "string") {
@@ -231,18 +232,29 @@ const deviceSide = (start: number, length: number, areaEnd: number, ratio: numbe
 }
 
 /**
- * Draws a PNG onto a transparent canvas and has Firefox encode that, as a `data:` URL: `null` where
- * `privacy.resistFingerprinting` scrambles what a canvas reads. It runs in Strider's sandbox, whose globals the
+ * Draws a PNG onto a transparent canvas and has Firefox encode that, as a `data:` URL: `null` where Firefox alters
+ * what a canvas reads, under `privacy.resistFingerprinting` or `privacy.fingerprintingProtection`'s canvas noise. It runs in Strider's sandbox, whose globals the
  * page can't replace, and reads the encoded blob with `FileReader`, as the sandbox can't read a page's
  * `ArrayBuffer`.
  */
 const completeImage = `async (part, width, height, left, top, type, quality) => {
-  const probe = new OffscreenCanvas(16, 16).getContext("2d")
-  probe.fillStyle = "rgb(17, 51, 85)"
-  probe.fillRect(0, 0, 16, 16)
-  const read = probe.getImageData(0, 0, 16, 16).data
-  for (let at = 0; at < read.length; at += 4) {
-    if (read[at] !== 17 || read[at + 1] !== 51 || read[at + 2] !== 85 || read[at + 3] !== 255) return null
+  // Many colours, each its own: Firefox's canvas noise can leave a flat one as it is. They are drawn and read one
+  // by one, as the sandbox can't write a typed array or call its methods
+  const side = 128
+  const probe = new OffscreenCanvas(side, side).getContext("2d")
+  const colour = (x, y) => [x * 2, y * 2, (x + y) % 256, 255]
+  for (let y = 0; y < side; y++) {
+    for (let x = 0; x < side; x++) {
+      probe.fillStyle = "rgb(" + colour(x, y).slice(0, 3).join(", ") + ")"
+      probe.fillRect(x, y, 1, 1)
+    }
+  }
+  const read = probe.getImageData(0, 0, side, side).data
+  for (let y = 0; y < side; y++) {
+    for (let x = 0; x < side; x++) {
+      const at = (y * side + x) * 4
+      if (colour(x, y).some((byte, channel) => read[at + channel] !== byte)) return null
+    }
   }
   const canvas = new OffscreenCanvas(width, height)
   const context = canvas.getContext("2d")
@@ -297,8 +309,9 @@ type Box = { readonly x: number; readonly y: number; readonly width: number; rea
  * Firefox paints the area it computes (the viewport, at its rounded inner size, or the root element's scroll size,
  * cut to the clip) at `min(devicePixelRatio, maxWidth / width, maxHeight / height)`. Only a clip makes that area
  * fractional, so the clip is cut to the area and its size truncated to whole CSS pixels, at least 1, moved inward
- * where that minimum would cross the area's edge, and the image size is that size: the scale is then exactly 1, one image pixel per CSS pixel. An area the clip misses is left for
- * Firefox to refuse.
+ * where that minimum would cross the area's edge, and the image size is that size: the scale is then exactly 1, one
+ * image pixel per CSS pixel. A clip that misses the area is returned as it is, with no image size: such a document
+ * capture is never sent, being completed on a canvas instead.
  */
 const cssArea = (
   view: View,
