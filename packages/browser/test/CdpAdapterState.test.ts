@@ -27792,13 +27792,48 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
-  it.live("never reports the WebSocket capture call sent with no context", () =>
+  /** The call that hands a socket's capture to the host bridge, as `method` would write `text`. */
+  const called = (method: string, executionContextId: number, text: string, timestamp: number) =>
+    [
+      "Runtime.consoleAPICalled",
+      {
+        type: method,
+        args: [{ type: "string", value: text }, { type: "object", objectId: `object-${timestamp}` }],
+        executionContextId,
+        timestamp
+      }
+    ] as const
+
+  it.live("never reports the WebSocket capture call, and releases the object it carries", () =>
     run((h) =>
       Effect.gen(function*() {
+        const marker = "__striderWebSocketCapture:token"
         yield* h.attachIframe("child", "T1")
         yield* h.settle
-        yield* hear(h, "child", gone("__striderWebSocketCapture:token [object Object]", 5), gone("shown", 6))
-        assert.deepStrictEqual(h.messages(), ["shown"])
+        yield* hear(
+          h,
+          "child",
+          created,
+          called("debug", 7, marker, 5),
+          // Its context gone, Chromium keeps it as one string
+          [
+            "Runtime.consoleAPICalled",
+            {
+              type: "debug",
+              args: [{ type: "string", value: `${marker} Object` }],
+              executionContextId: 0,
+              timestamp: 6
+            }
+          ],
+          called("log", 7, marker, 7)
+        )
+        assert.deepStrictEqual(h.messages(), [`${marker} [object Object]`])
+        assert.include(
+          h.sent.filter((command) => command.method === "Runtime.releaseObject").map((command) =>
+            command.params.objectId
+          ),
+          "object-5"
+        )
       })
     ))
 

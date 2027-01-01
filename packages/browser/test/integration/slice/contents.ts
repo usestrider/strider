@@ -8180,6 +8180,24 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
+        it.effect("reports none of a released WebSocket route's own calls in a restored page's history", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const framed = fixtureUrl(
+                origin,
+                `<script>console.log("shown"); onpageshow = e => e.persisted && console.log("restored")</script>`
+              )
+              yield* Effect.scoped(Effect.andThen(
+                page.routeWebSocket("ws://unused.test/**", () =>
+                  Effect.never, { implementation: "script" }),
+                page.goto(framed, { waitUntil: "load" })
+              ))
+              assert.deepStrictEqual(yield* restoreAndRead(page, origin, 1, ["restored"]), ["restored", "shown"])
+            }))
+          }), timeout)
+
         it.effect("reports history changes across restored frames in the order pageshow made them", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -8374,7 +8392,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             yield* page.frames.waitFor((tree) =>
               tree.children[0]?.url === last
             )
-            if (!readiness) return
+            if (!readiness) {
+              return
+            }
             // Waiting on the status is the frame's load-state wait
             yield* frame.status.waitFor((status) =>
               status._tag === "Attached" && Option.isSome(status.document) &&
@@ -8419,7 +8439,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
               status._tag === "Detached"
             )
             const after = reasonOf(
-              yield* Effect.exit(frame.evaluateInMainWorld(() => 1))
+              yield* Effect.exit(frame.evaluateInMainWorld(() =>
+                1
+              ))
             )
             assert.strictEqual(after?._tag, "TargetGone")
             assert.strictEqual(after?.reason?._tag, "FrameDetached")

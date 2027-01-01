@@ -138,18 +138,28 @@ describe("Chromium connected frames", () => {
   )
 
   it.live(
-    "a client that connects sees what a frame removed before it connected logged",
+    "a client that connects sees what frames logged in documents gone before it connected",
     () =>
       Effect.gen(function*() {
         const { origin } = yield* site
         const { endpoint } = yield* startable.start
         const first = yield* connect(endpoint)
         const loaded = yield* first.newPage()
+        const next = fixtureUrl(origin, `<script>console.log("next")</script>`)
+        const replaced = fixtureUrl(
+          origin,
+          `<script>console.log("first"); onload = () => setTimeout(() => location.replace("${next}"))</script>`
+        )
+        // An iframe that loads another document, and one removed
         yield* loaded.goto(fixtureUrl(
           origin,
-          `<script>onload = () => { const gone = document.body.appendChild(document.createElement("iframe"));` +
-            `gone.contentWindow.console.log("gone"); gone.remove() }</script>`
+          `${frame(replaced)}<script>onload = () => { const gone = document.body.appendChild(` +
+            `document.createElement("iframe")); gone.contentWindow.console.log("gone"); gone.remove() }</script>`
         ))
+        yield* ConsoleMessage.history(loaded).pipe(
+          Effect.repeat({ until: (history) => history.entries.some((message) => message.text === "next") }),
+          Deadline.within("5 seconds")
+        )
 
         const second = yield* connect(endpoint)
         const tabs = yield* Effect.filter(
@@ -162,8 +172,8 @@ describe("Chromium connected frames", () => {
           (page) => Effect.map(ConsoleMessage.history(page), (history) => history.entries)
         ))
         assert.deepStrictEqual(
-          entries.map((message) => ({ text: message.text, frame: message.frame })),
-          [{ text: "gone", frame: Option.none() }]
+          entries.map((message) => [message.text, Option.isSome(message.frame)]).sort(),
+          [["first", false], ["gone", false], ["next", true]]
         )
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     timeout
