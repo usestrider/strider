@@ -639,6 +639,8 @@ const viewport = Effect.fn("viewport")(function*(page: Page.Page) {
 
 - The function must be self-contained; pass values as arguments:
   `page.evaluate((id) => document.getElementById(id)?.textContent, "total")`.
+- An argument's arrays, objects, maps, and sets may nest 296 levels; a deeper one fails with `NotSerializable`, naming
+  its path.
 - The result comes back by value, typed as what arrives.
 - A DOM node or an Error can't come back by value: [`evaluateHandle`](/docs/api/browser/Page#Page.evaluateHandle)
   gives a handle, released with its scope. For an Error, you can also return `{ name, message, stack }` yourself.

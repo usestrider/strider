@@ -493,6 +493,24 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
               true,
               false
             ])
+            // The init object and its 295 arrays fit the 296 levels of an evaluation argument.
+            let detail: unknown = 42
+            for (let i = 0; i < 295; i++) detail = [detail]
+            yield* page.locator("#target").dispatchEvent("sample", { eventClass: "CustomEvent", init: { detail } })
+            assert.strictEqual(
+              yield* page.locator("#out").readText,
+              JSON.stringify([2, detail, true, true, true, false])
+            )
+            const deeper = yield* Effect.flip(
+              page.locator("#target").dispatchEvent("sample", {
+                eventClass: "CustomEvent",
+                init: { detail: [detail] }
+              })
+            )
+            assert.deepInclude((deeper as Locator.LocatorError).reason, {
+              _tag: "NotSerializable",
+              path: `args[0].init.detail${"[0]".repeat(295)}`
+            })
           })),
         timeout
       )

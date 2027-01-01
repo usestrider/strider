@@ -1347,12 +1347,10 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
                 yield* Runtime.ownWorld(owner.runtime, Evaluation.isolatedWorld),
                 id
               )
-              const args = yield* Evaluation.toLocal([{
-                type,
-                eventClass: options?.eventClass ?? "Event",
-                init: options?.init ?? {}
-              }], realm)
-              return { realm, args }
+              const data = yield* Evaluation.toLocal([{ type, eventClass: options?.eventClass ?? "Event" }], realm)
+              // Apart from Strider's own object, so the caller's `init` has every level an argument may nest
+              const init = yield* Evaluation.toLocal([options?.init ?? {}], realm, 0, "args[0].init")
+              return { realm, args: [...data, ...init] }
             }),
             (value) => ({ _tag: "Ready" as const, value })
           ),
@@ -4539,12 +4537,12 @@ export const pageFrame = (owner: Owner, iframe: Locator.ReadonlyLocator): Locato
 }
 
 /** Sent only by dispatchEvent; no constructor lookup or event state is added to engine installation. */
-function dispatchDOMEvent(element: Element, data: {
-  readonly type: string
-  readonly eventClass: string
-  readonly init: Readonly<Record<string, unknown>>
-}) {
-  const { type, eventClass, init } = data
+function dispatchDOMEvent(
+  element: Element,
+  data: { readonly type: string; readonly eventClass: string },
+  init: Readonly<Record<string, unknown>>
+) {
+  const { type, eventClass } = data
   if (!element.isConnected) return "detached"
   const constructors = {
     Event: globalThis.Event,

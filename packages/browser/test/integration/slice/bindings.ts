@@ -437,6 +437,55 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           assert.deepInclude((refused as Page.PageError).reason, { _tag: "NotSerializable", path: "args[0].omitted" })
           const invalid = yield* Effect.flip(page.evaluateInMainWorld((date: Date) => String(date), new Date(NaN)))
           assert.deepInclude((invalid as Page.PageError).reason, { _tag: "NotSerializable", path: "args[0]" })
+          // An argument, and a handler's answer, cross nested 296 levels, however each is sent, and no deeper
+          const nested = (levels: number, leaf: unknown) => {
+            let value = leaf
+            for (let i = 0; i < levels; i++) value = { a: value }
+            return value
+          }
+          const levels = (value: unknown) => {
+            let count = 0
+            for (; typeof value === "object" && value !== null && "a" in value; count++) value = value.a
+            return count
+          }
+          const handle = yield* page.evaluateHandleInMainWorld(() => ({}))
+          for (
+            const deep of [
+              nested(296, 0),
+              nested(295, { a: 0, b: undefined }),
+              nested(295, { a: 0, constructor: 1 }),
+              nested(296, handle)
+            ]
+          ) assert.strictEqual(yield* page.evaluateInMainWorld(levels, deep), 296)
+          const deeper = yield* Effect.flip(page.evaluateInMainWorld(levels, nested(297, 0)))
+          assert.deepInclude((deeper as Page.PageError).reason, {
+            _tag: "NotSerializable",
+            path: `args[0]${".a".repeat(296)}`
+          })
+          yield* page.exposeBinding(
+            "deep",
+            { arguments: Schema.Tuple([Schema.Number]), result: Schema.Unknown },
+            ([count]) => Effect.succeed(nested(count, 0))
+          )
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              (window as any).deep(296).then((value: any) => {
+                let count = 0
+                for (; typeof value === "object"; count++) value = value.a
+                return count
+              }) as Promise<number>
+            ),
+            296
+          )
+          assert.match(
+            yield* page.evaluateInMainWorld(() =>
+              (window as any).deep(297).then(
+                () => "resolved",
+                (error: Error) => `rejected ${error.message}`
+              ) as Promise<string>
+            ),
+            /^rejected Not serializable at result(\.a){296} \(/
+          )
           yield* page.exposeBinding(
             "keysOf",
             { arguments: Schema.Tuple([Schema.Unknown]), result: Schema.Array(Schema.String) },
