@@ -26216,7 +26216,10 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* startsNext(h)
         yield* h.restore
         yield* h.emit("Page.frameDetached", { frameId: "added", reason: "remove" })
-        yield* h.emit("Runtime.executionContextDestroyed", { executionContextId: 1, executionContextUniqueId: "unique-1" })
+        yield* h.emit("Runtime.executionContextDestroyed", {
+          executionContextId: 1,
+          executionContextUniqueId: "unique-1"
+        })
         yield* commitsNext(h)
         yield* h.settle
         yield* h.answerTree
