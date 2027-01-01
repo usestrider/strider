@@ -46,7 +46,6 @@ import {
   frameById,
   type FrameEntry,
   frameOf,
-  leaveCallOut,
   placement,
   placementOf,
   realmEnd,
@@ -268,7 +267,7 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
   // Another connection's world is its own, not this one's
   const name = auxData.isDefault === true ? undefined : WorldNames.logical(state.worlds, context.name)
   if (auxData.isDefault !== true && name === undefined) {
-    ;(target.leftOut ??= new Set()).add(context.id as number)
+    ;(target.leftOut ??= new Map()).set(context.id as number, context.uniqueId)
     return
   }
   const frame = frameOf(state, auxData.frameId)
@@ -367,6 +366,9 @@ function contextDestroyed(params: Runtime.ExecutionContextDestroyedParams, event
   if (target === undefined || params.executionContextUniqueId === undefined) return
   if (heldEnd(state, target, params.executionContextUniqueId, deferred(params, event, contextDestroyed))) return
   target.contexts?.delete(params.executionContextUniqueId)
+  for (const [id, uniqueId] of target.leftOut ?? []) {
+    if (uniqueId === params.executionContextUniqueId) target.leftOut!.delete(id)
+  }
   // A context whose creation is still kept may have logged, which takes its realm to report: its end is kept too, and
   // ends the realm in its turn
   const kept = target.orphans?.find((orphan) => orphan.uniqueId === params.executionContextUniqueId)
@@ -474,7 +476,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       const realm = state.realmsByContext.get(contextKey(target, contextId))
       if (realm === undefined) {
-        if (target.leftOut?.has(contextId)) leaveCallOut(target, params.timestamp, event.received)
+        // Counted as reported, so that it isn't once it comes with context 0
+        if (target.leftOut?.has(contextId)) callReportedBefore(target, params.timestamp, contextId, event.received)
         else orphaned(target, contextId, deferred(params, event, called))
         return
       }
