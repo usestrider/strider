@@ -455,9 +455,9 @@ export interface UserContext extends ObservedUserContext {
    *
    * A page restored from the back/forward cache catches up: a route added while it was cached takes its new sockets,
    * and one removed no longer does. Restored by a history traversal of Strider's, it catches up before that returns,
-   * or before it while a dialog is open. After a restore the page starts itself, such as by `history.back()`, it
-   * happens soon after, except on Firefox and WebKit, where such a restore goes unnoticed and the page doesn't catch
-   * up. The restored page's own `pageshow` runs first, so a route added meanwhile doesn't take a socket it opens there.
+   * though the traversal can return first while a dialog is open, and the page catches up once the dialog is handled.
+   * After a restore the page starts itself, such as by `history.back()`, it happens soon after, except on Firefox and
+   * WebKit, where such a restore goes unnoticed and the page doesn't catch up. The restored page's own `pageshow` runs first, so a route added meanwhile doesn't take a socket it opens there.
    * A socket still waiting for a handler is offered again, and one already decided fails, with `error` and `close`
    * 1006.
    *
@@ -504,9 +504,9 @@ export interface UserContext extends ObservedUserContext {
    *
    * A page restored from the back/forward cache catches up: an observation added while it was cached watches its new
    * sockets, and one removed no longer does. Restored by a history traversal of Strider's, it catches up before that
-   * returns, or before it while a dialog is open. After a restore the page starts itself, such as by `history.back()`,
-   * it happens soon after, except on Firefox and WebKit, where such a restore goes unnoticed and the page doesn't
-   * catch up. Sockets open as the page was left are reported no further. The restored page's own `pageshow` runs
+   * returns, though the traversal can return first while a dialog is open, and the page catches up once the dialog is
+   * handled. After a restore the page starts itself, such as by `history.back()`, it happens soon after, except on
+   * Firefox and WebKit, where such a restore goes unnoticed and the page doesn't catch up. Sockets open as the page was left are reported no further. The restored page's own `pageshow` runs
    * first: an observation added meanwhile misses a socket it opens there, and so does a kept one on Firefox.
    *
    * **Gotchas**

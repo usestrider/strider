@@ -623,6 +623,8 @@ export interface Connection {
  * Once it is removed, no document has the route, one opened while it was being removed included, except one that
  * couldn't answer while the route was being installed, as with a dialog open, or a page that hasn't answered the
  * removal yet: either loses the route when it answers.
+ * A document in the back/forward cache loses the route once its page is restored, except after a restore that goes
+ * unnoticed: one the page starts itself on Firefox or WebKit.
  *
  * A page that doesn't answer, as one with a dialog open on it, is waited for one command timeout
  * (`Protocol.CommandTimeout`, 30 seconds by default) at most, and `remove` returns. The page loses the route once it

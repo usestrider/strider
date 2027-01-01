@@ -158,7 +158,8 @@ A route lasts as long as the scope it was registered in. `remove` ends it sooner
 owns with code 1000 and leaves other routes in force. It takes the route out of every document, including one opened
 while it was being removed. A page that doesn't answer, as one with a dialog open, is the exception: `remove` waits one
 command timeout (`Protocol.CommandTimeout`, 30 seconds by default) at most, and the page loses the route once it
-answers. If a document is still installing the route when `remove` returns, Strider removes it when
+answers. A page in the back/forward cache loses the route once it is
+restored, except after a restore that goes unnoticed (see [below](#a-page-restored-from-history)). If a document is still installing the route when `remove` returns, Strider removes it when
 the installation finishes. Navigation, a closed page, and the end of a frame or worker close the sockets they own as
 well.
 
@@ -210,7 +211,8 @@ const mockOnePage = Effect.fn("mockOnePage")(function*(page: Page.Page) {
 
 A page restored from the back/forward cache, as `page.back()` can restore it, has the routes registered then: one
 added while it was cached takes its new sockets, and one removed no longer does. A socket still waiting for a handler
-is offered again, and one already decided fails, with `error` and `close` 1006. The page's own `pageshow` runs first,
+is offered again, and one already decided fails, with `error` and `close` 1006, whether its route was kept or removed:
+its connection ended as the page was left. The page's own `pageshow` runs first,
 so a route added meanwhile doesn't take a socket it opens there. A restore the page starts itself, such as by
 `history.back()`, goes unnoticed on Firefox and WebKit, and the page doesn't catch up.
 
