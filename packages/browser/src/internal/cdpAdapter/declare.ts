@@ -854,6 +854,8 @@ const applyCache = (state: State, target: TargetEntry) => {
 // no reply has no identifier to keep: if its reply comes late, the protocol client's late-reply handler removes the
 // script it installed; if none ever comes, the script stays until the target ends, as Chromium has no command that
 // lists a target's scripts. In a gate, a reply the gate's scope abandons goes to the same late-reply handler.
+// A write that takes a script out can wait longer than `CommandTimeout`: its commands on a page that stays open wait
+// past the removal's own wait, and the add in place of the removed script waits until it is answered.
 const scriptLock = (target: TargetEntry) => target.scriptLock ??= Semaphore.makeUnsafe(1)
 
 const applyScripts = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry) {
@@ -914,10 +916,19 @@ const removeScript = (target: TargetEntry, identifier: string, key?: string) =>
 // once, as shared bundles do.
 const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEntry, page: PageEntry, setup?: Setup) {
   const bundles = state.registry.bundles(placement(page), true)
-  for (const identifier of Array.from(target.unconfirmedScripts ?? [])) yield* removeScript(target, identifier)
-  for (const [key, identifier] of Array.from(target.scripts)) {
-    if (!bundles.has(key)) yield* removeScript(target, identifier, key)
-  }
+  // No removal depends on another, so each is sent whatever becomes of the rest, all at once, and the first failure
+  // is the write's
+  const removals = yield* Effect.forEach(
+    [
+      ...Array.from(target.unconfirmedScripts ?? [], (identifier) => removeScript(target, identifier)),
+      ...Array.from(target.scripts)
+        .filter(([key]) => !bundles.has(key))
+        .map(([key, identifier]) => removeScript(target, identifier, key))
+    ],
+    Effect.exit,
+    { concurrency: "unbounded" }
+  )
+  let failed = removals.find(Exit.isFailure)
   const owners = target.scriptOwners ??= new Map<string, ReadonlyArray<Adapter.RegistrationId>>()
   /** Whether a script holds one whose registration has been released. */
   const holdsReleased = (identifier: string) => {
@@ -925,6 +936,9 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
     return owners.get(identifier)?.some((id) => !registered.has(id)) === true
   }
   for (const [key, bundle] of bundles) {
+    const stale = target.scripts.get(key)
+    // After a failure, only what a release still needs is sent: a bundle that holds a released script is replaced
+    if (failed !== undefined && (stale === undefined || !holdsReleased(stale))) continue
     if (bundle.hostBridges !== undefined) {
       if (setup === undefined && crashedIframe(target)) return yield* Effect.fail(crashedError)
       // The bridge's bindings go before its capture script, which calls them; a paused page queues them with the
@@ -960,15 +974,17 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
         // The add's failure is the one to report: a removal that goes unanswered is sent again by the next write
         yield* removeScript(target, previous, key).pipe(Effect.ignore)
       }
-      return yield* Effect.failCause(added.cause)
+      return yield* Effect.failCause((failed ?? added).cause)
     }
     record(added.value.identifier)
     if (previous === undefined) continue
     // Kept as unconfirmed until Chromium answers, so a removal that fails is sent again by the next write
     const unconfirmed = target.unconfirmedScripts ??= new Set()
     unconfirmed.add(previous)
-    yield* removeScript(target, previous)
+    const removed = yield* Effect.exit(removeScript(target, previous))
+    if (Exit.isFailure(removed)) failed ??= removed
   }
+  if (failed !== undefined) return yield* Effect.failCause(failed.cause)
 })
 
 /**
@@ -2471,6 +2487,9 @@ export const declare = Effect.fnUntraced(function*(
       const work = boundedRelease.pipe(
         Operation.detached,
         Effect.provideContext(registrationContext),
+        // The closing caller's, not the registration's: they decide how long the page is waited for
+        Effect.provideService(Cleanup.Confirm, confirm),
+        Effect.provideService(Cleanup.Handoff, handoff),
         Effect.provideService(Cleanup.Unconfirmed, unconfirmed),
         Effect.interruptible
       )

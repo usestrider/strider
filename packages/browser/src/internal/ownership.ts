@@ -43,6 +43,7 @@
  * program adds to the scope while the context is being made is released after the context is removed. The removal, or
  * the close of a page it left open, says when it has given up.
  */
+import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -53,10 +54,12 @@ import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
 import * as Protocol from "../protocol/Protocol.ts"
-import type * as Target from "../Target.ts"
+import * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BoundedAdapter from "./boundedAdapter.ts"
 import * as BrowserClock from "./browserClock.ts"
+import * as Cleanup from "./declarationCleanup.ts"
+import * as Handlers from "./handlers.ts"
 import * as Handoff from "./handoff.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
@@ -136,7 +139,8 @@ export interface Ownership {
    * the cleanup has gone 2 s unfinished.
    *
    * Pages that stay open are waited for one command timeout, whatever `held` does, since a dialog decided within it
-   * leaves the cleanup done as the caller goes on. The cleanup then runs on in the model's scope.
+   * leaves the cleanup done as the caller goes on. The cleanup then runs on in the model's scope. One that has to be
+   * confirmed (`declarationCleanup.Confirm` or `Handoff`) is waited for itself.
    *
    * Either way, until a cleanup that went unfinished ends, one whose pages include all of its pages isn't waited for.
    * Starting a cleanup doesn't say its commands are written.
@@ -155,7 +159,9 @@ export interface Ownership {
   readonly inPage: <A, E, R>(
     page: Model.PageEntry,
     cleanup: Effect.Effect<A, E, R>,
-    kind?: "removal"
+    kind?: "removal",
+    /** What a removal's failure that comes after its caller stopped waiting is logged as. */
+    failure?: string
   ) => Effect.Effect<boolean, E, R>
 }
 
@@ -207,6 +213,26 @@ const refused = (exit: Exit.Exit<void, Adapter.AdapterError>): Option.Option<str
   return reason._tag === "Gone" || (reason._tag === "Protocol" && reason.error.reason._tag === "SessionEnded")
     ? Option.none()
     : Option.some(failure.error.message)
+}
+
+/**
+ * Whether a removal's failure says nothing once its wait is over: what it was sent to, or the connection, is gone,
+ * taking what it removes with it, or a command got no reply, as the wait's warning already said of the page.
+ */
+const expected = (error: unknown): boolean => {
+  if (Target.isTargetGone(error)) return true
+  // A route's evaluation gives a protocol failure as the cause of its own error's reason
+  const cause = (error as { readonly reason?: { readonly cause?: unknown } } | null | undefined)?.reason?.cause
+  const failure = Protocol.isProtocolError(cause) ? cause : error
+  if (Protocol.isProtocolError(failure)) {
+    return failure.reason._tag === "NoReply" || failure.reason._tag === "SessionEnded"
+  }
+  const reason = error as { readonly _tag?: string; readonly reason?: Adapter.AdapterErrorReason } | null
+  if (reason?._tag !== "AdapterError") return false
+  const adapted = reason.reason!
+  return adapted._tag === "Gone" ||
+    (adapted._tag === "Protocol" &&
+      (adapted.error.reason._tag === "NoReply" || adapted.error.reason._tag === "SessionEnded"))
 }
 
 /** Whether a scope, or one it was forked from, is closed: Effect marks it so before it runs its finalizers. */
@@ -374,7 +400,9 @@ export const make = Effect.fnUntraced(function*() {
     pages: ReadonlyArray<Model.PageEntry>,
     cleanup: Effect.Effect<A, E, R>,
     held: Effect.Effect<unknown>,
-    removal: boolean
+    removal: boolean,
+    /** What a failure that comes once the caller has stopped waiting is logged as, where nothing else reports it. */
+    failure?: string
   ) =>
     Effect.suspend((): Effect.Effect<Option.Option<A>, E, R> => {
       if (pages.length === 0 || closed(modelScope)) return Effect.asSome(cleanup)
@@ -394,12 +422,21 @@ export const make = Effect.fnUntraced(function*() {
           ))
       )
       // Started at once, so a command it can write is written before whatever the caller sends next
-      return Effect.flatMap(Effect.forkIn(work, modelScope, { startImmediately: true }), (running) => {
+      const started = Effect.flatMap(Effect.forkIn(work, modelScope, { startImmediately: true }), (running) => {
         const done = Effect.asSome(Fiber.join(running))
         if (running.pollUnsafe() !== undefined) return done
+        /** Logs the cleanup's failure, should it fail: for when no one is going to be told of it. */
+        const report = failure === undefined ? Effect.void : Fiber.await(running).pipe(
+          Effect.flatMap((exit) =>
+            Exit.isFailure(exit) && !expected(Option.getOrUndefined(Cause.findErrorOption(exit.cause)))
+              ? Handlers.report(failure, exit.cause)
+              : Effect.void
+          ),
+          Effect.forkIn(modelScope, { startImmediately: true })
+        )
         // A page that doesn't answer is surely among these only if all of an overdue cleanup's pages are
         const stalled = [...overdueCleanups].some((overdue) => overdue.every((page) => pages.includes(page)))
-        if (stalled) return Effect.succeedNone
+        if (stalled) return Effect.as(report, Option.none<A>())
         const overdue = (after: number, warn: Effect.Effect<void>) =>
           Effect.andThen(
             clock.sleep(after),
@@ -422,14 +459,23 @@ export const make = Effect.fnUntraced(function*() {
                 }. It takes effect once answered`
               ).pipe(Effect.annotateLogs("browser.page.id", listed(pages)))
             ))
-        return Effect.raceFirst(done, Effect.as(ended, Option.none()))
+        return Effect.raceFirst(done, Effect.as(Effect.andThen(ended, report), Option.none()))
       })
+      if (leaving) return started
+      // A release that has to be confirmed is waited for as it is, whatever else its page has left unanswered
+      return Effect.flatMap(Cleanup.Confirm, (confirm) =>
+        Effect.flatMap(Cleanup.Handoff, (handoff) => confirm || handoff ? Effect.asSome(cleanup) : started))
     })
   const whileAnswering: Ownership["whileAnswering"] = (pages, cleanup, held) => answering(pages, cleanup, held, true)
   const ownership: Ownership = {
     isClosing,
     whileAnswering,
-    inPage: <A, E, R>(page: Model.PageEntry, cleanup: Effect.Effect<A, E, R>, kind?: "removal") =>
+    inPage: <A, E, R>(
+      page: Model.PageEntry,
+      cleanup: Effect.Effect<A, E, R>,
+      kind?: "removal",
+      failure = "A removal from a page failed"
+    ) =>
       Effect.suspend(() =>
         Effect.map(
           answering(
@@ -439,7 +485,8 @@ export const make = Effect.fnUntraced(function*() {
               Stream.filter((state) => state.navigating.length > 0 || Option.isSome(state.dialog)),
               Stream.runHead
             ),
-            kind === "removal"
+            kind === "removal",
+            kind === "removal" ? failure : undefined
           ),
           Option.isNone
         )

@@ -19,6 +19,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef"
 import { TestClock } from "effect/testing"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as Cleanup from "../src/internal/declarationCleanup.ts"
 import type * as Model from "../src/internal/model.ts"
 import * as Ownership from "../src/internal/ownership.ts"
 import * as Readable from "../src/internal/readable.ts"
@@ -715,6 +716,34 @@ describe("a closing page's cleanup", () => {
       assert.deepStrictEqual(sent, ["page", "context"])
       assert.isDefined(context.pollUnsafe(), "the context's release waited")
       yield* Deferred.succeed(reply, undefined)
+    }).pipe(Effect.scoped))
+
+  it.effect("waits for a release that has to be confirmed, on a page that hasn't answered another", () =>
+    Effect.gen(function*() {
+      const ownership = yield* withClock(Ownership.make())
+      const { command } = commands()
+      const page = yield* pageOf(true)
+      const reply = yield* Deferred.make<void>()
+      const first = yield* ownership.inPage(page, command("first", reply), "removal").pipe(
+        Protocol.withCommandTimeout("1 second"),
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* TestClock.adjust("1 second")
+      assert.isTrue(yield* Fiber.join(first))
+      // As an adapter's release is waited for, on any backend
+      const confirming = yield* Effect.forEach(
+        [Cleanup.Confirm, Cleanup.Handoff],
+        (flag) =>
+          ownership.whileAnswering([page], command("release", reply), Effect.never).pipe(
+            Effect.provideService(flag, true),
+            Effect.forkChild({ startImmediately: true })
+          )
+      )
+      yield* TestClock.adjust("1 minute")
+      yield* settle
+      assert.deepStrictEqual(confirming.map((each) => each.pollUnsafe()), [undefined, undefined])
+      yield* Deferred.succeed(reply, undefined)
+      for (const each of confirming) assert.isTrue(Option.isSome(yield* Fiber.join(each)))
     }).pipe(Effect.scoped))
 
   it.effect("reports a document removal failure after the caller stopped waiting", () =>

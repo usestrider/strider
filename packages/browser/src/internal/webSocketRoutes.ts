@@ -161,12 +161,18 @@ export const realmRemoval = (runtime: Runtime.Runtime, options: {
             Effect.ignore
           )
           // A document can have run the script before the adapter has reported it: bring in what the browser has sent
+          const settling = "WebSocket removal could not bring in new documents"
           if (!unanswered.has(owner)) {
-            yield* runtime.model.inPage(owner, runtime.model.adapter.settled(owner.id, Option.none()), "removal").pipe(
+            yield* runtime.model.inPage(
+              owner,
+              runtime.model.adapter.settled(owner.id, Option.none()),
+              "removal",
+              settling
+            ).pipe(
               Effect.catchCause((cause) =>
                 Cause.hasInterruptsOnly(cause)
                   ? Effect.interrupt
-                  : Handlers.report("WebSocket removal could not bring in new documents", cause)
+                  : Handlers.report(settling, cause)
               )
             )
           }
@@ -236,7 +242,7 @@ export const installation = (runtime: Runtime.Runtime, options: {
         const owner = Option.getOrUndefined(runtime.model.realmPage(realm))
         return (owner === undefined
           ? Effect.asVoid(removal)
-          : Effect.asVoid(runtime.model.inPage(owner, removal, "removal")))
+          : Effect.asVoid(runtime.model.inPage(owner, removal, "removal", options.failure)))
           .pipe(
             Effect.catchCause(report),
             // Built only once the removal has run: an adapter may drop the handle as the release is made
@@ -1389,6 +1395,7 @@ export const register = <E, R>(
       failure: "WebSocket routing installation failed",
       budget: Duration.toMillis(budget)
     })
+    const drainFailed = "WebSocket routing cleanup could not confirm draining"
     const cleanup = Effect.gen(function*() {
       if (!live) return
       live = false
@@ -1400,8 +1407,8 @@ export const register = <E, R>(
         const owner = state?.page ?? ownerPage(realm)
         const result = yield* (owner === undefined
           ? Effect.as(removal, false)
-          : runtime.model.inPage(owner, removal, "removal")).pipe(Effect.exit)
-        // Held by a closing page, the removal stays unconfirmed
+          : runtime.model.inPage(owner, removal, "removal", drainFailed)).pipe(Effect.exit)
+        // Held by a closing page, or by one that stays open and hasn't answered, the removal stays unconfirmed
         if (Exit.isSuccess(result)) {
           if (!result.value) acknowledged.add(realm)
           return
@@ -1420,7 +1427,7 @@ export const register = <E, R>(
         realms: () => realms,
         pageOf: (realm) => realmStates.get(realm)?.page ?? ownerPage(realm),
         remove: removeFrom,
-        failure: "WebSocket routing cleanup could not confirm draining",
+        failure: drainFailed,
         budget: Duration.toMillis(budget)
       })
       const pagesNow = page === undefined

@@ -7505,6 +7505,29 @@ describe("Chromium init-script writes cut short by a deadline", () => {
       assert.deepStrictEqual([...h.live.keys()], [])
     }).pipe(Protocol.withCommandTimeout("50 millis"), onTestClock))
 
+  it.effect("replaces a shared script while Chromium holds the removal of another world's", () =>
+    Effect.gen(function*() {
+      const h = yield* initScriptPage()
+      const alone = yield* h.page.addInitScript({ source: "self.alone = true" }, { world: "isolated" })
+      const shared = yield* h.page.addInitScript({ source: "self.removed = true" })
+      yield* h.page.addInitScript({ source: "self.kept = true" })
+      // The removal of the one alone, its repeat, and the removal of the shared script that was replaced
+      const held = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      const repeated = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      const replaced = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      // Leave the caller's test clock still so the writes reach their real protocol timeouts.
+      yield* alone.remove
+      yield* shared.remove
+      yield* (yield* held)
+      yield* (yield* repeated)
+      yield* (yield* replaced)
+      yield* TestClock.adjust("0 millis")
+      const live = [...h.live.values()]
+      assert.strictEqual(live.length, 1)
+      assert.include(live[0], "self.kept")
+      assert.notInclude(live[0], "self.removed")
+    }).pipe(Protocol.withCommandTimeout("50 millis"), onTestClock))
+
   it.effect("keeps the next declaration working after a remove whose reply came after the deadline", () =>
     Effect.gen(function*() {
       const h = yield* initScriptPage()

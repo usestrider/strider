@@ -27,7 +27,9 @@ import type * as Watchable from "./Watchable.ts"
 export interface Registration {
   /**
    * Removes the declaration early. Running it again does nothing, and neither does closing the scope, except for a
-   * route whose handler is still running, which closing the scope interrupts.
+   * route whose handler is still running, which closing the scope interrupts. A page that doesn't answer,
+   * as one with a dialog open on it, is waited for one command timeout (`Protocol.CommandTimeout`, 30 seconds by
+   * default) at most, and `remove` returns. The page catches up once it answers.
    *
    * **Example** (Going back online after the first load)
    *
