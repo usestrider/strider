@@ -3720,7 +3720,7 @@ apply, and Chromium has no 32,767-pixel cap either — matching `API.md` and the
 PNG via `OffscreenCanvas`, whose encoder limits are separate from `Page.snapshotRect`'s own PNG capture.) Firefox
 refuses images wider or taller than 65,535 pixels on `browsingContext.captureScreenshot`. Strider reports that refusal as
 `InvalidInput` naming `area` and includes Firefox's message. Where Strider would have to complete an image past the
-document's edge (below, "A clip is a rectangle of the page"), it refuses one over that limit itself, before allocating
+document's edge (above, "A clip is a rectangle of the page"), it refuses one over that limit itself, before allocating
 a canvas. Rejected: adding Playwright's 32,767-pixel client-side
 guard for non-macOS WebKit (a carryover from Cairo-based builds that Playwright skips on macOS), which would reject
 captures stock WebKitGTK renders cleanly and split WebKit from Chromium without cause.

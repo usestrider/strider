@@ -95,9 +95,9 @@ export const screenshot = Effect.fnUntraced(
       box = area.box
       imageSize = area.imageSize
     } else if (clip !== undefined && view !== undefined) {
-      box = deviceBox(view, origin, box!)
+      box = deviceBox(view, origin, box!, "clip")
     }
-    const send = (format: Adapter.ScreenshotOptions["format"]) =>
+    const send = (format: Adapter.ScreenshotOptions["format"], area = box) =>
       state.send(BrowsingContext.captureScreenshot({
         context: navigable.bidi,
         origin,
@@ -107,19 +107,24 @@ export const screenshot = Effect.fnUntraced(
             ? { quality: options.quality.value / 100 }
             : {})
         },
-        ...(box === undefined ? {} : { clip: { type: "box", ...box } }),
+        ...(area === undefined ? {} : { clip: { type: "box", ...area } }),
         ...(imageSize === undefined ? {} : { imageSize })
       }))
     if (whole === undefined) {
       const { data } = yield* send(options.format).pipe(CaptureGuard.native, Effect.mapError(captureError), gone)
       return yield* Kit.decodeBase64(data, "browsingContext.captureScreenshot")
     }
-    // `null` where nothing of the clip is on the page
-    const sendClip = (format: Adapter.ScreenshotOptions["format"]) =>
-      send(format).pipe(
-        Effect.map(({ data }) => data === "" ? null : data),
-        Effect.catchIf(missesDocument, () => Effect.succeed(null))
-      )
+    // `null` where nothing of the clip is on the page. At device scale an empty image says that less than one device
+    // pixel of a side is, and that pixel is asked for alone: a document that grows between the two requests doesn't
+    // change the image, which has what the first one found
+    const sendClip = Effect.fnUntraced(function*(format: Adapter.ScreenshotOptions["format"]) {
+      let { data } = yield* send(format)
+      if (data === "" && !css) {
+        yield* CaptureGuard.reopen
+        data = (yield* send(format, deviceBox(view!, origin, box!, "page"))).data
+      }
+      return data === "" ? null : data
+    }, Effect.catchIf(missesDocument, () => Effect.succeed(null)))
     // The PNG to complete the image from, once it is known to need completing; `undefined` until it is captured
     let part: string | null | undefined
     // At CSS scale a clip the measured size misses has no image size to be captured at
@@ -277,25 +282,32 @@ const missesDocument = (error: Protocol.ProtocolError): boolean =>
   error.reason._tag === "Rejected" && error.reason.description.includes(BidiWire.screenshotDimensionsRefusal)
 
 /**
- * A device-scale capture's clip. Firefox answers a side under one device pixel with no image at all, so a side with
- * less than that on the page is widened to one, moved inward where that would cross the captured area's edge. Every
- * other side is left for Firefox to cut, at the size the area has when it captures.
+ * A device-scale capture's clip. Firefox answers a side with less than one device pixel on the page with no image at
+ * all, so such a side is widened to one, moved inward where that would cross the captured area's edge: by the `clip`'s
+ * own length before the first request, and by what of it is on the `page` once Firefox has answered with no image.
+ * Every other side is left for Firefox to cut, at the size the area has when it captures.
  */
-const deviceBox = (view: View, origin: "document" | "viewport", box: Box): Box => {
+const deviceBox = (view: View, origin: "document" | "viewport", box: Box, by: "clip" | "page"): Box => {
   const [, , innerWidth, innerHeight, ratio, scrollWidth, scrollHeight] = view
   const areaWidth = origin === "viewport" ? Math.round(innerWidth) : scrollWidth
   const areaHeight = origin === "viewport" ? Math.round(innerHeight) : scrollHeight
   if (areaWidth === null || areaHeight === null) return box
-  const [x, width] = deviceSide(box.x, box.width, areaWidth, ratio)
-  const [y, height] = deviceSide(box.y, box.height, areaHeight, ratio)
+  const [x, width] = deviceSide(box.x, box.width, areaWidth, ratio, by)
+  const [y, height] = deviceSide(box.y, box.height, areaHeight, ratio, by)
   return { x, y, width, height }
 }
 
 /** One side of a device-scale clip, as its start and length. */
-const deviceSide = (start: number, length: number, areaEnd: number, ratio: number): readonly [number, number] => {
+const deviceSide = (
+  start: number,
+  length: number,
+  areaEnd: number,
+  ratio: number,
+  by: "clip" | "page"
+): readonly [number, number] => {
   const from = Math.max(0, start)
   const visible = Math.min(areaEnd, start + length) - from
-  if (!(visible > 0) || visible * ratio >= 1) return [start, length]
+  if (!(visible > 0) || (by === "clip" ? length : visible) * ratio >= 1) return [start, length]
   // A little over one device pixel, as Firefox's arithmetic can make exactly one fall short. Firefox starts a capture
   // at a whole CSS pixel, so the side moves inward to the last one with a device pixel left before the edge
   return [Math.max(0, Math.min(from, Math.floor(areaEnd - 1 / ratio + 1e-9))), 1.001 / ratio]
