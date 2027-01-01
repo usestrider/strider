@@ -66,6 +66,8 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
           yield* page.routeWebSocket("**/ws-routed", answering("routed"), consent)
           yield* page.observeWebSockets(consent)
           for (const path of ["/ws-first", "/ws-second"]) {
+            // Both were registered after the load, and nothing the console kept is what brings them back
+            yield* page.evaluateInMainWorld(() => console.clear())
             yield* leaveFromPage(page, fixtureUrl(origin, "other"))
             yield* back(page)
             assert.strictEqual(yield* page.evaluateInMainWorld(ask, "/ws-routed"), "got routed")
@@ -99,6 +101,17 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
             doc.write("<p>replacement</p>")
             doc.close()
           })
+          // The restored frame's own `pageshow` opens a socket before Strider reaches it
+          yield* (yield* page.frame(page.locator("iframe")).resolve).evaluateInMainWorld(() => {
+            addEventListener("pageshow", () => {
+              const global = window as any
+              global.early = new Promise<string>((resolve) => {
+                const socket = new WebSocket(`ws://${location.host}/ws`)
+                socket.onclose = (event) => resolve(`closed ${event.code}`)
+                setTimeout(resolve, 2000, "no answer")
+              })
+            })
+          })
           yield* leaveFromPage(page, fixtureUrl(origin, "other"))
           yield* route.remove
           yield* back(page)
@@ -106,6 +119,11 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
           assert.deepStrictEqual(
             yield* frame.evaluateInMainWorld(() => [(window as any).socket.readyState, ...(window as any).log]),
             [3, "error", "close 1006"]
+          )
+          // Still waiting for its handler as the route went, so closed as a removed route's socket is
+          assert.strictEqual(
+            yield* frame.evaluateInMainWorld(() => (window as any).early as Promise<string>),
+            "closed 1000"
           )
           assert.strictEqual(yield* frame.evaluateInMainWorld(ask, "/ws"), "got ping")
         }).pipe(Effect.scoped))
@@ -171,44 +189,40 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
           )
         }).pipe(Effect.scoped))
 
-      it.effect("a route registered after the page loaded lasts through a restore once the console was cleared", () =>
+      it.effect("a routed socket left open fails on restore, whether its route was kept or removed while cached", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
           const page = yield* newPage
+          yield* page.routeWebSocket("**/ws-kept", answering("kept"), consent)
+          const removed = yield* page.routeWebSocket("**/ws-removed", answering("removed"), consent)
           yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
-          yield* page.routeWebSocket("**/ws", answering("routed"), consent)
-          yield* page.evaluateInMainWorld(() => console.clear())
-          yield* leaveFromPage(page, fixtureUrl(origin, "other"))
-          yield* back(page)
-          assert.strictEqual(yield* page.evaluateInMainWorld(ask, "/ws"), "got routed")
-        }).pipe(Effect.scoped))
-
-      for (const when of ["kept", "removed"] as const) {
-        it.effect(`a routed socket left open fails on restore with its route ${when} while cached`, () =>
-          Effect.gen(function*() {
-            const { origin } = yield* site
-            const page = yield* newPage
-            const route = yield* page.routeWebSocket("**/ws", answering("routed"), consent)
-            yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
-            yield* page.evaluateInMainWorld(() =>
+          yield* page.evaluateInMainWorld(() =>
+            Promise.all(["/ws-kept", "/ws-removed"].map((path) =>
               new Promise<void>((resolve) => {
                 const global = window as any
-                global.log = []
-                global.socket = new WebSocket(`ws://${location.host}/ws`)
-                global.socket.onopen = () => resolve()
-                global.socket.onerror = () => global.log.push("error")
-                global.socket.onclose = (event: CloseEvent) => global.log.push(`close ${event.code}`)
+                const log: Array<string> = []
+                const socket = new WebSocket(`ws://${location.host}${path}`)
+                global[path] = { socket, log }
+                socket.onopen = () => resolve()
+                socket.onerror = () => log.push("error")
+                socket.onclose = (event) => log.push(`close ${event.code}`)
               })
-            )
-            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
-            if (when === "removed") yield* route.remove
-            yield* back(page)
+            ))
+          )
+          yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+          yield* removed.remove
+          yield* back(page)
+          for (const path of ["/ws-kept", "/ws-removed"]) {
             assert.deepStrictEqual(
-              yield* page.evaluateInMainWorld(() => [(window as any).socket.readyState, ...(window as any).log]),
-              [3, "error", "close 1006"]
+              yield* page.evaluateInMainWorld((path) => {
+                const { socket, log } = (window as any)[path]
+                return [socket.readyState, ...log]
+              }, path),
+              [3, "error", "close 1006"],
+              path
             )
-          }).pipe(Effect.scoped))
-      }
+          }
+        }).pipe(Effect.scoped))
 
       it.effect("routes a socket a restored page opens as it shows", () =>
         Effect.gen(function*() {
@@ -245,11 +259,16 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
               ...consent,
               workers: true
             })
+            yield* page.observeWebSockets({ ...consent, workers: true })
             yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
             yield* page.evaluateInMainWorld(() => {
               const code = `let kept
               const events = []
               onmessage = ({ data }) => {
+                if (data === "clear") {
+                  console.clear()
+                  return postMessage("cleared")
+                }
                 if (data === "status") {
                   const channels = Object.getOwnPropertyNames(self).filter(name => name.startsWith("__strider_ws_"))
                   return postMessage([channels.length, kept.readyState, ...events])
@@ -276,9 +295,13 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
             assert.strictEqual(yield* askWorker("/ws-kept"), "got kept")
             assert.strictEqual(yield* askWorker("/ws"), "got routed")
             assert.deepStrictEqual(yield* askWorker("status"), [0, 1])
+            assert.strictEqual(yield* askWorker("clear"), "cleared")
             yield* leaveFromPage(page, fixtureUrl(origin, "other"))
             yield* registration.remove
             yield* back(page)
+            const observed = yield* reportOf(page, "/ws-seen")
+            assert.strictEqual(yield* askWorker("/ws-seen"), "got ping")
+            yield* observed
             assert.strictEqual(yield* askWorker("/ws"), "got ping")
             assert.deepStrictEqual(yield* askWorker("status"), [0, 3, "error", "close 1006"])
           }).pipe(Effect.scoped))

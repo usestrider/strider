@@ -284,6 +284,8 @@ export interface Restorable {
   readonly page: Model.PageEntry | undefined
   /** Puts the registration in place in a restored document of `page`, over whatever the document still has of it. */
   readonly install: (page: Model.PageEntry, document: Target.DocumentId) => Effect.Effect<void, unknown>
+  /** Reconnects what a worker of `page` already has of the registration, in the realm it is in now. */
+  readonly reconnect: (page: Model.PageEntry, realm: Target.RealmId) => Effect.Effect<void, unknown>
 }
 
 interface Restores {
@@ -328,10 +330,19 @@ const catchUp = (runtime: Runtime.Runtime, { live, secret }: Restores) => (page:
           )
         )
       ).pipe(Effect.catchCause(report))
-    // A dedicated worker lasts through the restore in its realm, and its init script doesn't run in it again
+    // A dedicated worker lasts through the restore, in a new realm on Chromium, and its init script doesn't run in it
+    // again
     const workers = Effect.forEach(
       state.workers,
-      (worker) => sweep(Effect.succeed(worker.realm)),
+      (worker) =>
+        Effect.gen(function*() {
+          for (const each of live) {
+            if (each.page === undefined || each.page.id === page.id) {
+              yield* each.reconnect(page, worker.realm).pipe(Effect.catchCause(report))
+            }
+          }
+          yield* sweep(Effect.succeed(worker.realm))
+        }),
       { concurrency: "unbounded", discard: true }
     )
     return Effect.forEach(documents, (document) =>
@@ -1559,20 +1570,35 @@ export const register = <E, R>(
     yield* registration.addFinalizer
     yield* intake
     yield* faultIntake
-    const installInto = (each: Model.PageEntry, document: Target.DocumentId, reconnect: string) =>
-      adapter.realm(document, { _tag: "Main" }).pipe(
+    /** The ids of the sockets this route has in a realm. */
+    const held = (realm: Target.RealmId) =>
+      Array.from(connections.values()).flatMap((each) => each.realm === realm ? [each.id] : [])
+    const declaring = (restored: boolean) => (realm: Target.RealmId) =>
+      `(old) => {
+                  const holder = old ?? ${Shim.join(restoring.secret)};
+                  ${
+        restored
+          ? `holder.reconnect(${JSON.stringify(token)}, ${JSON.stringify(name)}, ${JSON.stringify(held(realm))});`
+          : ""
+      }
+                  holder.add(${JSON.stringify(name)}, ${JSON.stringify(token)}, ${JSON.stringify(shimPattern)}, ${
+        JSON.stringify(transport)
+      }, ${rank});
+                  return holder;
+                }`
+    const installInto = (
+      each: Model.PageEntry,
+      found: ReturnType<typeof adapter.realm>,
+      declare: (realm: Target.RealmId) => string,
+      /** Whether the realm may have nothing of the route to hand back. */
+      optional = false
+    ) =>
+      found.pipe(
         Effect.flatMap((realm) => {
           const evaluation = Effect.suspend(() => {
             const old = shims.get(realm)
             return adapter.evaluate(realm, {
-              functionDeclaration: `(old) => {
-                  const holder = old ?? ${Shim.join(restoring.secret)};
-                  ${reconnect}
-                  holder.add(${JSON.stringify(name)}, ${JSON.stringify(token)}, ${JSON.stringify(shimPattern)}, ${
-                JSON.stringify(transport)
-              }, ${rank});
-                  return holder;
-                }`,
+              functionDeclaration: declare(realm),
               arguments: old === undefined ? [] : [{ _tag: "Handle", handle: old.handle }],
               awaitPromise: false,
               result: "handle",
@@ -1596,7 +1622,7 @@ export const register = <E, R>(
         }),
         Effect.mapError(mapped),
         Effect.flatMap((installed) =>
-          Option.isNone(installed) || installed.value ? Effect.void : Effect.fail(
+          Option.isNone(installed) || installed.value || optional ? Effect.void : Effect.fail(
             fail(
               new Reason.BackendFailure({
                 kind: "Rejected",
@@ -1611,8 +1637,14 @@ export const register = <E, R>(
     const restorable: Restorable = {
       token,
       page,
-      install: (each, document) =>
-        installInto(each, document, `holder.reconnect(${JSON.stringify(token)}, ${JSON.stringify(name)});`)
+      install: (each, document) => installInto(each, adapter.realm(document, { _tag: "Main" }), declaring(true)),
+      reconnect: (each, realm) =>
+        installInto(
+          each,
+          Effect.succeed(realm),
+          (realm) => Shim.reconnectWorker(restoring.secret, token, name, held(realm)),
+          true
+        )
     }
     restoring.live.add(restorable)
     yield* Effect.gen(function*() {
@@ -1640,7 +1672,7 @@ export const register = <E, R>(
         ]
         for (const document of documents) {
           if (!live) return
-          yield* installInto(each, document, "")
+          yield* installInto(each, adapter.realm(document, { _tag: "Main" }), declaring(false))
         }
       }
     }).pipe(Effect.onError(() => remove))

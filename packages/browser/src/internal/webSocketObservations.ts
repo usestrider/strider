@@ -236,6 +236,11 @@ export const observe = (
       )))
     /** Each realm's lifecycle reports taken and not yet acknowledged. */
     const lifecycles = new Map<Target.RealmId, number>()
+    /**
+     * The sockets each realm's script has reported creating. A restored document's script still reports those it was
+     * left with, which this realm has no connection for.
+     */
+    const creations = new Map<Target.RealmId, Set<string>>()
     const fold = Effect.fnUntraced(function*(realm: Target.RealmId, value: Report) {
       if (value.type === "observerOverflow") return yield* overflow(realm)
       if (lifecycleTypes.has(value.type)) {
@@ -247,6 +252,12 @@ export const observe = (
       }
       const fact = toFact(token, realm, value)
       if (Option.isNone(fact)) return
+      let created = creations.get(realm)
+      if (value.type === "socketCreated") {
+        if (created === undefined) creations.set(realm, created = new Set())
+        created.add(value.id)
+      } else if (created?.has(value.id) !== true) return
+      else if (value.type === "socketClosed") created.delete(value.id)
       let sockets = open.get(realm)
       if (sockets === undefined) {
         sockets = new Map()
@@ -271,6 +282,7 @@ export const observe = (
           const sockets = [...(open.get(item.realm)?.keys() ?? [])]
           open.delete(item.realm)
           lifecycles.delete(item.realm)
+          creations.delete(item.realm)
           regain(item.realm)
           return Effect.forEach(
             sockets,
@@ -427,19 +439,27 @@ export const observe = (
     // Runs apart from its callers, so that interrupting one neither cuts it short nor lets another return early
     const remove = DeclarationCleanup.once(cleanup, teardown, runtime.model.scope)
     yield* Effect.addFinalizer(() => remove)
-    const installInto = (each: Model.PageEntry, document: Target.DocumentId, reconnect: string) =>
-      adapter.realm(document, { _tag: "Main" }).pipe(
+    const declaring = (restored: boolean) => () =>
+      `(old) => {
+                  const holder = old ?? ${Shim.join(restoring.secret)};
+                  ${restored ? `holder.reconnect(${JSON.stringify(token)}, ${JSON.stringify(name)});` : ""}
+                  holder.observe(${JSON.stringify(name)}, ${JSON.stringify(token)}, ${JSON.stringify(transport)});
+                  return holder;
+                }`
+    const installInto = (
+      each: Model.PageEntry,
+      found: ReturnType<typeof adapter.realm>,
+      declare: (realm: Target.RealmId) => string,
+      /** Whether the realm may have nothing of the observation to hand back. */
+      optional = false
+    ) =>
+      found.pipe(
         Effect.flatMap((realm) => {
           const evaluation = Effect.suspend(() => {
             // The shim already in the document is joined: a route's, so that routed sockets stay unobserved
             const old = shims.get(realm)
             return adapter.evaluate(realm, {
-              functionDeclaration: `(old) => {
-                  const holder = old ?? ${Shim.join(restoring.secret)};
-                  ${reconnect}
-                  holder.observe(${JSON.stringify(name)}, ${JSON.stringify(token)}, ${JSON.stringify(transport)});
-                  return holder;
-                }`,
+              functionDeclaration: declare(realm),
               arguments: old === undefined ? [] : [{ _tag: "Handle", handle: old.handle }],
               awaitPromise: false,
               result: "handle",
@@ -449,6 +469,8 @@ export const observe = (
             Effect.flatMap((result) =>
               result._tag === "Value" && "handle" in result.value && result.value.handle !== undefined
                 ? installing.keep(realm, result.value.handle, bridge.captured(realm, result.value.handle))
+                : optional
+                ? Effect.void
                 : Effect.die("Watching a loaded document's WebSockets returned no handle")
             )
           )
@@ -467,8 +489,14 @@ export const observe = (
     const restorable: Routes.Restorable = {
       token,
       page,
-      install: (each, document) =>
-        installInto(each, document, `holder.reconnect(${JSON.stringify(token)}, ${JSON.stringify(name)});`)
+      install: (each, document) => installInto(each, adapter.realm(document, { _tag: "Main" }), declaring(true)),
+      reconnect: (each, realm) =>
+        installInto(
+          each,
+          Effect.succeed(realm),
+          () => Shim.reconnectWorker(restoring.secret, token, name, []),
+          true
+        )
     }
     restoring.live.add(restorable)
     yield* Effect.gen(function*() {
@@ -496,7 +524,7 @@ export const observe = (
         ]
         for (const document of documents) {
           if (!live) return
-          yield* installInto(each, document, "")
+          yield* installInto(each, adapter.realm(document, { _tag: "Main" }), declaring(false))
         }
       }
     }).pipe(Effect.onError(() => remove))

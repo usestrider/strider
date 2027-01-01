@@ -151,17 +151,16 @@ export const install = (secret?: string) => {
     socket.closed(1006, "", false, false)
   }
   /**
-   * Gives a registration of a restored document the channel the host put back, and starts its limits afresh. A
-   * route's sockets from before the document was left are unknown to the host now: one still waiting for the handler
-   * is offered to it again, and one already decided ends as a native one the browser cut off does. One opened since
-   * may have been offered over a channel the restore cut, so it is offered again too; the host ignores a repeat.
+   * Gives a registration of a restored document or worker the channel the host put back, and starts its limits
+   * afresh. `held` are the ids of the route's sockets the host has in the realm. One it doesn't have was left with the
+   * page: still waiting for the handler, it is offered again, and already decided, it ends. Gives whether the shim has
+   * the registration.
    */
-  const reconnect = (token: string, name: string) => {
-    catchUp()
+  const reconnect = (token: string, name: string, held: Array<string> = []) => {
     const observer = observers.find((each) => each.token === token)
     const route = routes.find((each) => each.token === token)
     const each = observer ?? route
-    if (each === undefined) return
+    if (each === undefined) return false
     if (each.transport === "binding") {
       if (typeof global[name] === "function") each.binding = global[name]
       hide(name)
@@ -170,69 +169,20 @@ export const install = (secret?: string) => {
       observer.lifecycle = 0
       observer.lost = false
       for (const state of watchedById.values()) state.flows.delete(token)
-      return
+      return true
     }
     route!.failed = false
     for (const socket of sockets.values()) {
-      if (P(socket).route !== route || socket.readyState === 3) continue
-      if (socket.stale) {
-        socket.stale = false
-        if (!socket.pending) {
-          cutOff(socket)
-          continue
-        }
-        // The host that now hears of it grants it anew
-        P(socket).queues = { page: pool(), server: pool() }
+      if (P(socket).route !== route || socket.readyState === 3 || held.includes(socket.id)) continue
+      if (!socket.pending) {
+        cutOff(socket)
+        continue
       }
-      if (socket.pending) emit(route!, { type: "create", id: socket.id, url: socket.url, protocols: socket.protocols })
+      // The host that now hears of it grants it anew
+      P(socket).queues = { page: pool(), server: pool() }
+      emit(route!, { type: "create", id: socket.id, url: socket.url, protocols: socket.protocols })
     }
-  }
-  /**
-   * Marks the sockets a document had when it was left, as it is restored from the back/forward cache: they are from
-   * before, and no observation hears more of those it watched.
-   */
-  const leftBehind = () => {
-    for (const state of watchedById.values()) state.observers = []
-    watchedById.clear()
-    for (const socket of sockets.values()) socket.stale = true
-  }
-  const restored = (event: any) => {
-    if (event.persisted) leftBehind()
-  }
-  const answer = (event: any) => {
-    event.detail.holder = holder
-  }
-  const dispatchEvent = global.EventTarget.prototype.dispatchEvent
-  const ProbeEvent = global.Event
-  /** An event the window's listeners answer while they are there. */
-  const probe = secret === undefined ? undefined : `${secret}:listening`
-  let heard = false
-  const hear = () => {
-    heard = true
-  }
-  // Added again with each socket and command, as `document.open` drops a window's listeners
-  const listen = () => {
-    try {
-      addListener.call(global, "pageshow", restored)
-      if (probe !== undefined) addListener.call(global, probe, hear)
-    } catch {}
-  }
-  /**
-   * Run as the restore step reaches the shim, before anything listens again: where `document.open` dropped the
-   * window's listeners since the last socket or command, the shim didn't see the page come back, so every socket it
-   * has is from before.
-   */
-  const catchUp = () => {
-    if (probe === undefined) return
-    heard = false
-    try {
-      dispatchEvent.call(global, new ProbeEvent(probe))
-    } catch {
-      return
-    }
-    if (heard) return
-    leftBehind()
-    listen()
+    return true
   }
   // Reports keep each socket's order, past the asynchronous reading of a Blob.
   const report = (state: Watched, message: any, to?: Array<(typeof observers)[number]>) => {
@@ -319,7 +269,6 @@ export const install = (secret?: string) => {
     return result
   }
   const watch = (native: any, url: string, protocols: Array<string>) => {
-    listen()
     const state: Watched = {
       id: `observed-${++watchedNext}`,
       observers: observers.slice(),
@@ -445,8 +394,6 @@ export const install = (secret?: string) => {
     nativeTerminals = Promise.resolve()
     nativeError = false
     nativeClosed = false
-    /** From before the document was last restored. */
-    stale = false
     terminalEnded = false
     terminalWait: (() => void) | undefined
     constructor(input: string | URL, protocols?: string | Array<string>) {
@@ -487,7 +434,6 @@ export const install = (secret?: string) => {
       }
       this.url = url.href
       this.protocols = offered
-      listen()
       P(this).route = route
       // Rejected constructors keep no entry in the shim's lookup table.
       if (route.failed || pendingConstructors >= 16) {
@@ -635,7 +581,6 @@ export const install = (secret?: string) => {
     }
   }
   const dispatch = async (token: string, command: any) => {
-    listen()
     if (command.type === "observedLifecycle") {
       // The host acknowledges `count` lifecycle reports it took.
       const observer = observers.find((each) => each.token === token)
@@ -671,10 +616,6 @@ export const install = (secret?: string) => {
       ) delete global[removed.name]
       const owned = [...sockets.values()].filter((socket) => P(socket).route.token === token)
       for (const socket of owned) {
-        if (socket.stale && !socket.pending) {
-          cutOff(socket)
-          continue
-        }
         socket.endTerminals()
         socket.readyState = 2
         P(socket).native?.close(1000, "route removed")
@@ -794,9 +735,13 @@ export const install = (secret?: string) => {
     reconnect,
     /** Removes the routes and observers the host no longer has, which an earlier revision's preload script added. */
     retain: (tokens: Array<string>) => {
-      catchUp()
       for (const each of [...routes, ...observers]) {
-        if (!tokens.includes(each.token)) void dispatch(each.token, { type: "remove" })
+        if (tokens.includes(each.token)) continue
+        // A decided socket of a route removed without this document hearing of it ended with the page it was left on
+        for (const socket of sockets.values()) {
+          if (P(socket).route === each && !socket.pending && socket.readyState !== 3) cutOff(socket)
+        }
+        void dispatch(each.token, { type: "remove" })
       }
     },
     dispatch
@@ -806,8 +751,10 @@ export const install = (secret?: string) => {
   const nativeConstructor = global.Object.getOwnPropertyDescriptor(Native.prototype, "constructor")
   global.Object.defineProperty(Native.prototype, "constructor", { value: Mock, configurable: true, writable: true })
   global.WebSocket = Mock
-  listen()
   if (secret !== undefined) {
+    const answer = (event: any) => {
+      event.detail.holder = holder
+    }
     // On the visual viewport, whose listeners last through `document.open`, a restore, and Firefox's reuse of a
     // frame's first window for a same-origin document. A worker has none.
     try {
@@ -875,6 +822,15 @@ export const join = (secret: string) => `(${find(secret)} ?? (${install.toString
 
 /** What a routing preload script ends with: only the routes the host has when it was registered stay. */
 export const retain = (tokens: ReadonlyArray<string>) => `${holder}.retain(${JSON.stringify(tokens)});`
+
+/**
+ * Reconnects what a restored page's worker already has of a registration, and takes its channel off the worker's
+ * global. A worker gets no shim or registration it didn't start with. Gives the shim where it has the registration.
+ */
+export const reconnectWorker = (secret: string, token: string, name: string, held: ReadonlyArray<string>) =>
+  `() => { const holder = ${find(secret)}; const has = holder?.reconnect(${JSON.stringify(token)}, ${
+    JSON.stringify(name)
+  }, ${JSON.stringify(held)}) === true; delete globalThis[${JSON.stringify(name)}]; return has ? holder : undefined }`
 
 export const command = (token: string, value: unknown) =>
   `(holder) => holder.dispatch(${JSON.stringify(token)},${JSON.stringify(value)})`
