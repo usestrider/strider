@@ -923,8 +923,9 @@ const removeScript = (target: TargetEntry, identifier: string, key?: string) =>
 // `Page.addScriptToEvaluateOnNewDocument` reaches only documents made after it, and a new tab has its blank document,
 // main world included, before its setup reaches it, even paused. So a page target's first configuration also runs each
 // script in that document (`runImmediately`). On a page that isn't held, that write comes after the initial sync
-// (`targets.ts`): a script runs as it is added, and may wait on a pause the sync holds. A later write doesn't, since an init script added to a page is for its
-// later documents, and neither does a frame's: one paused has no document, and would answer only once it resumes.
+// (`targets.ts`): a script runs as it is added, and may wait on a pause the sync holds. A later write doesn't pass
+// `runImmediately`, since an init script added to a page is for its later documents, and neither does a frame's: one
+// paused has no document, and would answer only once it resumes.
 const writeScripts = Effect.fnUntraced(function*(
   state: State,
   target: TargetEntry,

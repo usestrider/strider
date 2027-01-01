@@ -1987,14 +1987,16 @@ const snapshot = Effect.fnUntraced(function*(
       }
       // A frame held before its first document shows none that the session committed
       if (!paused && target.kind === "iframe") target.origin = result.frameTree.frame.securityOrigin
-      if (page !== undefined && target.kind === "page") {
+      // Only what configures a page reports how that went, once: a resync's snapshot reports nothing. Where the page
+      // isn't held, a setup that succeeded still has its scripts to write (`writeDueScripts`), which reports
+      if (configure && page !== undefined && target.kind === "page") {
         if (failure._tag === "Some") {
           state.buffer.emit({ _tag: "PageInitializationFailed", page: page.id, description: failure.value.message })
           Deferred.doneUnsafe(
             page.ready,
             Effect.fail(Kit.protocolError(failure.value))
           )
-        } else if (target.scriptsDue !== true) {
+        } else if (waiting) {
           state.buffer.emit({ _tag: "PageReady", page: page.id })
           Deferred.doneUnsafe(page.ready, Effect.void)
         }
@@ -2011,13 +2013,12 @@ const snapshot = Effect.fnUntraced(function*(
  */
 const writeDueScripts = (state: State, target: TargetEntry, page: PageEntry) =>
   Effect.suspend(() => {
-    // The rest of its setup failed, which the sync reported, or the page ended
+    // The rest of its setup failed, which its sync reported, or the page ended
     if (Deferred.isDoneUnsafe(page.ready)) return Effect.void
     return applyScripts(state, target, page, true).pipe(
       Effect.exit,
       Effect.flatMap((written) =>
         state.control.run(Effect.suspend(() => {
-          target.scriptsDue = false
           if (page.ended || Deferred.isDoneUnsafe(page.ready)) return Effect.void
           if (Exit.isSuccess(written)) {
             target.configured = true
@@ -2053,7 +2054,6 @@ const gate = Effect.fnUntraced(
     // `Page.createIsolatedWorld` there hangs the page's load).
     const staged = waiting && target.kind === "page"
     const due = !waiting && target.kind === "page" && page !== undefined ? page : undefined
-    if (due !== undefined) target.scriptsDue = true
     const synced = yield* snapshot(
       state,
       target,
