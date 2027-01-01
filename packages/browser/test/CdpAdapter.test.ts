@@ -5765,6 +5765,19 @@ describe("Chromium screenshot viewport containment", () => {
         { ...clip, scale: 1 }
       ],
       [
+        // Chromium 155 at a real ratio of 1.5. The two viewport widths give a little more than 2/3 CSS px per
+        // device pixel. At this scroll distance the error is large enough to change the whole pixel we floor to.
+        "a left-to-right page scrolled far down at a device pixel ratio of 1.5",
+        scrolled({
+          layout: [0, 750000],
+          visual: [0, 500000],
+          size: [498.66668701171875, 293.3333435058594],
+          deviceWidth: 748
+        }),
+        { clip },
+        { ...clip, scale: 1 }
+      ],
+      [
         // Under Chromium's fractional scroll offsets, which the raw layout viewport floors
         "a left-to-right page at a fractional scroll",
         scrolled({ layout: [33, 40], visual: [33.7, 40.7], size: [500, 500] }),
