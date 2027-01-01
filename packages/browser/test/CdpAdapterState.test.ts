@@ -9565,6 +9565,21 @@ describe("CDP iframes handed back to their page's session", () => {
       assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.disable"])
     }).pipe(Effect.scoped))
 
+  it.effect("stops when the iframe's load ends without a commit after its renderer crashes", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup()
+      const child = yield* harness.moving
+      yield* harness.answer
+      Targets.register(Kit.handlers<State.Event>()).apply("Inspector.targetCrashed", {}, {
+        state: harness.state,
+        target: child,
+        received: 2
+      })
+      harness.loaded("child", child, 3)
+      yield* harness.delivered
+      assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable", "browser Fetch.disable"])
+    }).pipe(Effect.scoped))
+
   it.effect("stops once the iframe's navigation ends with nothing committed, or the frame goes", () =>
     Effect.gen(function*() {
       for (const end of ["loaded", "gone"] as const) {
