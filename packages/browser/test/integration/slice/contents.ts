@@ -8029,6 +8029,83 @@ document.getElementById("form").addEventListener("submit", (event) => {
 
       // Stock WebKit refuses history traversal
       if (name !== "WebKit") {
+        // Leaves a page and restores it, and returns once what the browser sends again of it has come
+        const restore = Effect.fnUntraced(function*(page: Page.Page, shownAgain?: string) {
+          const shown = shownAgain === undefined ? undefined : yield* ConsoleMessage.next(page, { text: shownAgain })
+          assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+          if (shown !== undefined) {
+            yield* shown
+          }
+          // What the browser sends again of a restored page comes before what the page does next
+          const after = yield* UncaughtException.next(page)
+          yield* page.evaluateInMainWorld(() =>
+            void setTimeout(() => {
+              throw new Error("after")
+            })
+          )
+          yield* after
+        })
+        const visit = Effect.fnUntraced(function*(page: Page.Page, url: string) {
+          const thrown = yield* UncaughtException.next(page)
+          yield* page.goto(url, { waitUntil: "load" })
+          yield* thrown
+        })
+        const reported = Effect.fnUntraced(function*(page: Page.Page) {
+          return {
+            console: (yield* ConsoleMessage.history(page)).entries.map((each) =>
+              each.text
+            ),
+            exceptions: (yield* UncaughtException.history(page)).entries.map((each) => each.message)
+          }
+        })
+
+        it.effect("reports a restored page's messages and exceptions once, and what it logs as it is shown", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            // The object has changed by the time a restore could send it again
+            const shown = fixtureUrl(
+              origin,
+              `<body><script>const box = { a: 1 }; console.log(box); box.b = 2; console.log("load")
+                onpagehide = () => console.log("hide")
+                onpageshow = (event) => { if (event.persisted) console.log("show") }
+                setTimeout(() => { throw new Error("thrown") }, 0)</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* visit(page, shown)
+              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              yield* restore(page, "show")
+              yield* page.forward({ waitUntil: "load" })
+              yield* restore(page, "show")
+
+              const { console, exceptions } = yield* reported(page)
+              assert.deepStrictEqual(console, [console[0]!, "load", "hide", "show", "hide", "show"])
+              assert.deepStrictEqual(exceptions, ["thrown", "after", "after"])
+            }))
+          }), timeout)
+
+        it.effect("reports nothing again as back() restores the older of two history entries at one URL", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const shown = fixtureUrl(
+              origin,
+              `<body><script>console.log("load"); setTimeout(() => { throw new Error("thrown") }, 0)</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* visit(page, shown)
+              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              yield* visit(page, shown)
+              yield* page.back({ waitUntil: "load" })
+              yield* restore(page)
+
+              assert.deepStrictEqual(yield* reported(page), {
+                console: ["load", "load"],
+                exceptions: ["thrown", "thrown", "after"]
+              })
+            }))
+          }), timeout)
+
         it.effect("lists a restored page's frames, nested ones too, as back() and forward() return", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
@@ -8084,15 +8161,21 @@ document.getElementById("form").addEventListener("submit", (event) => {
                 const outer = page.frame(page.locator("#outer"))
                 yield* outer.frame(outer.locator("#inner")).locator("p").pipe(Expect.toHaveText("inner"))
                 assert.strictEqual(
-                  yield* frame.evaluate(() => document.querySelector("p")!.textContent),
+                  yield* frame.evaluate(() =>
+                    document.querySelector("p")!.textContent
+                  ),
                   "inner"
                 )
               })
               const readsLate = Effect.gen(function*() {
                 yield* page.frames.waitFor((tree) =>
-                  tree.children.length === 4 && tree.children.some((child) => child.url === late)
+                  tree.children.length === 4 && tree.children.some((child) =>
+                    child.url === late
+                  )
                 )
-                const blank = (yield* page.frames).children.find((child) => child.url === "about:blank")
+                const blank = (yield* page.frames).children.find((child) =>
+                  child.url === "about:blank"
+                )
                 const written = yield* page.frameById(blank!.id)
                 assert.strictEqual(
                   yield* written.evaluateInMainWorld(() => document.querySelector("p")!.textContent),
