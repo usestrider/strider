@@ -11,7 +11,8 @@
  *   Firefox, a document that opens while a script is still being added may run it after scripts it would normally
  *   run before; once `addInitScript` returns, the order holds.
  * - **When.** A script runs as its document starts, before `document.documentElement` exists, in every frame
- *   of the page, cross-site ones included. Added to a loaded page, it runs from the next document; removed, it
+ *   of the page, cross-site ones included. The exception is a new page's blank document on Chromium and Firefox,
+ *   where the element is already there. Added to a loaded page, a script runs from the next document; removed, it
  *   stops at the next, along with the scripts that come after it.
  * - **A script that throws** is reported as the page's `UncaughtException`. The scripts added after it still
  *   run, unless they name it in `after`.
