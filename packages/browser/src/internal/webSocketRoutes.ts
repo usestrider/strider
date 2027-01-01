@@ -162,7 +162,7 @@ export const realmRemoval = (runtime: Runtime.Runtime, options: {
           )
           // A document can have run the script before the adapter has reported it: bring in what the browser has sent
           if (!unanswered.has(owner)) {
-            yield* runtime.model.inPage(owner, runtime.model.adapter.settled(owner.id, Option.none())).pipe(
+            yield* runtime.model.inPage(owner, runtime.model.adapter.settled(owner.id, Option.none()), "removal").pipe(
               Effect.catchCause((cause) =>
                 Cause.hasInterruptsOnly(cause)
                   ? Effect.interrupt
@@ -234,7 +234,9 @@ export const installation = (runtime: Runtime.Runtime, options: {
           userActivation: false
         })
         const owner = Option.getOrUndefined(runtime.model.realmPage(realm))
-        return (owner === undefined ? Effect.asVoid(removal) : Effect.asVoid(runtime.model.inPage(owner, removal)))
+        return (owner === undefined
+          ? Effect.asVoid(removal)
+          : Effect.asVoid(runtime.model.inPage(owner, removal, "removal")))
           .pipe(
             Effect.catchCause(report),
             // Built only once the removal has run: an adapter may drop the handle as the release is made
@@ -292,7 +294,7 @@ export const realmShims = (runtime: Runtime.Runtime, entry: Model.ContextEntry) 
         if (shim.users.size > 0) return Effect.void
         shims.delete(realm)
         const releasing = adapter.releaseHandles([shim.handle])
-        return page === undefined ? releasing : Effect.asVoid(runtime.model.inPage(page, releasing))
+        return page === undefined ? releasing : Effect.asVoid(runtime.model.inPage(page, releasing, "removal"))
       })
   }
 }
@@ -1398,7 +1400,7 @@ export const register = <E, R>(
         const owner = state?.page ?? ownerPage(realm)
         const result = yield* (owner === undefined
           ? Effect.as(removal, false)
-          : runtime.model.inPage(owner, removal)).pipe(Effect.exit)
+          : runtime.model.inPage(owner, removal, "removal")).pipe(Effect.exit)
         // Held by a closing page, the removal stays unconfirmed
         if (Exit.isSuccess(result)) {
           if (!result.value) acknowledged.add(realm)

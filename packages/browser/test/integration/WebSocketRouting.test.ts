@@ -1164,6 +1164,7 @@ for (const [name, backend] of backends) {
                         socket.close()
                         done(event.data)
                       }
+                      setTimeout(done, 2000, "no reply")
                     })
                   const frame = document.querySelector("iframe")?.contentWindow
                   const end = Date.now() + 3000

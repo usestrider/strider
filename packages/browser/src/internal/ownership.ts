@@ -52,6 +52,7 @@ import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import type * as MonotonicInstant from "../MonotonicInstant.ts"
+import * as Protocol from "../protocol/Protocol.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
 import * as BoundedAdapter from "./boundedAdapter.ts"
@@ -59,6 +60,7 @@ import * as BrowserClock from "./browserClock.ts"
 import * as Handoff from "./handoff.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
+import * as ProtocolClient from "./protocolClient.ts"
 
 export interface Ownership {
   /** The adapter, once the model has it: a release before then waits for it. */
@@ -131,8 +133,13 @@ export interface Ownership {
    * Runs a cleanup that the renderers of `pages` answer: `None` where its wait ended before the cleanup did. A page
    * that is closing may hold the answer until it has closed, and its close comes after the cleanup. So where all of
    * `pages` are closing, the cleanup is started in the model's scope and the wait for it ends once `held` does, or once
-   * the cleanup has gone 2 s unfinished. Until that cleanup ends, one whose pages include all of its pages isn't
-   * waited for. Starting a cleanup doesn't say its commands are written. A page that stays open is waited for.
+   * the cleanup has gone 2 s unfinished.
+   *
+   * Pages that stay open are waited for one command timeout, whatever `held` does, since a dialog decided within it
+   * leaves the cleanup done as the caller goes on. The cleanup then runs on in the model's scope.
+   *
+   * Either way, until a cleanup that went unfinished ends, one whose pages include all of its pages isn't waited for.
+   * Starting a cleanup doesn't say its commands are written.
    */
   readonly whileAnswering: <A, E, R>(
     pages: ReadonlyArray<Model.PageEntry>,
@@ -141,11 +148,14 @@ export interface Ownership {
   ) => Effect.Effect<Option.Option<A>, E, R>
   /**
    * `whileAnswering` for a cleanup inside one page's documents, held while a navigation is pending in the page or a
-   * dialog is open on it. Says whether the wait ended before the cleanup did.
+   * dialog is open on it. Says whether the wait ended before the cleanup did. A page that stays open is waited for
+   * as long as the cleanup takes, as an installation needs, unless the cleanup is a `"removal"`, which gets the one
+   * command timeout `whileAnswering` gives.
    */
   readonly inPage: <A, E, R>(
     page: Model.PageEntry,
-    cleanup: Effect.Effect<A, E, R>
+    cleanup: Effect.Effect<A, E, R>,
+    kind?: "removal"
   ) => Effect.Effect<boolean, E, R>
 }
 
@@ -360,45 +370,76 @@ export const make = Effect.fnUntraced(function*() {
   }
   /** The pages of each cleanup that went unfinished for too long and still is. */
   const overdueCleanups = new Set<ReadonlyArray<Model.PageEntry>>()
-  const whileAnswering = <A, E, R>(
+  const answering = <A, E, R>(
     pages: ReadonlyArray<Model.PageEntry>,
     cleanup: Effect.Effect<A, E, R>,
-    held: Effect.Effect<unknown>
+    held: Effect.Effect<unknown>,
+    removal: boolean
   ) =>
     Effect.suspend((): Effect.Effect<Option.Option<A>, E, R> => {
-      if (pages.length === 0 || !pages.every(isClosing) || closed(modelScope)) return Effect.asSome(cleanup)
+      if (pages.length === 0 || closed(modelScope)) return Effect.asSome(cleanup)
+      const leaving = pages.every(isClosing)
+      if (!leaving && !removal) return Effect.asSome(cleanup)
+      // On a page that stays open, a command the cleanup sends first waits past this wait. One that gave up as the
+      // wait did would end the cleanup, as though the page had answered it, and the next would wait all over again.
+      // Interruptible, even where it starts from a finalizer, so that closing the model's scope ends it
+      const work = Effect.interruptible(
+        leaving ? cleanup : Effect.flatMap(Protocol.CommandTimeout, (timeout) =>
+          Effect.provideService(
+            cleanup,
+            ProtocolClient.CommandFloor,
+            Option.some(
+              (clock.now() + 2 * Duration.toMillis(timeout) * 1e6) as MonotonicInstant.MonotonicInstant
+            )
+          ))
+      )
       // Started at once, so a command it can write is written before whatever the caller sends next
-      return Effect.flatMap(Effect.forkIn(cleanup, modelScope, { startImmediately: true }), (running) => {
+      return Effect.flatMap(Effect.forkIn(work, modelScope, { startImmediately: true }), (running) => {
         const done = Effect.asSome(Fiber.join(running))
         if (running.pollUnsafe() !== undefined) return done
         // A page that doesn't answer is surely among these only if all of an overdue cleanup's pages are
         const stalled = [...overdueCleanups].some((overdue) => overdue.every((page) => pages.includes(page)))
         if (stalled) return Effect.succeedNone
-        const overdue = Effect.andThen(
-          clock.sleep(unansweredAfter),
-          Effect.sync(() => {
-            if (running.pollUnsafe() !== undefined) return
-            const own = [...pages]
-            overdueCleanups.add(own)
-            running.addObserver(() => overdueCleanups.delete(own))
-          })
-        )
-        return Effect.raceFirst(done, Effect.as(Effect.raceFirst(held, overdue), Option.none()))
+        const overdue = (after: number, warn: Effect.Effect<void>) =>
+          Effect.andThen(
+            clock.sleep(after),
+            Effect.suspend(() => {
+              if (running.pollUnsafe() !== undefined) return Effect.void
+              const own = [...pages]
+              overdueCleanups.add(own)
+              running.addObserver(() => overdueCleanups.delete(own))
+              return warn
+            })
+          )
+        const ended = leaving
+          ? Effect.raceFirst(held, overdue(unansweredAfter, Effect.void))
+          : Effect.flatMap(Protocol.CommandTimeout, (timeout) =>
+            overdue(
+              Duration.toMillis(timeout),
+              Effect.logWarning(
+                `${pages.length === 1 ? "Page" : "Pages"} ${listed(pages)} didn't answer a removal within ${
+                  Duration.format(timeout)
+                }. It takes effect once answered`
+              ).pipe(Effect.annotateLogs("browser.page.id", listed(pages)))
+            ))
+        return Effect.raceFirst(done, Effect.as(ended, Option.none()))
       })
     })
+  const whileAnswering: Ownership["whileAnswering"] = (pages, cleanup, held) => answering(pages, cleanup, held, true)
   const ownership: Ownership = {
     isClosing,
     whileAnswering,
-    inPage: <A, E, R>(page: Model.PageEntry, cleanup: Effect.Effect<A, E, R>) =>
+    inPage: <A, E, R>(page: Model.PageEntry, cleanup: Effect.Effect<A, E, R>, kind?: "removal") =>
       Effect.suspend(() =>
         Effect.map(
-          whileAnswering(
+          answering(
             [page],
             cleanup,
             page.state.changes.pipe(
               Stream.filter((state) => state.navigating.length > 0 || Option.isSome(state.dialog)),
               Stream.runHead
-            )
+            ),
+            kind === "removal"
           ),
           Option.isNone
         )

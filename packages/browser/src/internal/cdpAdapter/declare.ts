@@ -31,6 +31,7 @@ import * as Cleanup from "../declarationCleanup.ts"
 import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
+import * as SetupWait from "../setupWait.ts"
 import * as TimeZone from "../timeZone.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
@@ -918,6 +919,11 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
     if (!bundles.has(key)) yield* removeScript(target, identifier, key)
   }
   const owners = target.scriptOwners ??= new Map<string, ReadonlyArray<Adapter.RegistrationId>>()
+  /** Whether a script holds one whose registration has been released. */
+  const holdsReleased = (identifier: string) => {
+    const registered = new Set(state.registry.all().map((entry) => entry.id))
+    return owners.get(identifier)?.some((id) => !registered.has(id)) === true
+  }
   for (const [key, bundle] of bundles) {
     if (bundle.hostBridges !== undefined) {
       if (setup === undefined && crashedIframe(target)) return yield* Effect.fail(crashedError)
@@ -940,15 +946,19 @@ const writeScripts = Effect.fnUntraced(function*(state: State, target: TargetEnt
       continue
     }
     if (crashedIframe(target)) return yield* Effect.fail(crashedError)
-    const added = yield* command.pipe(Protocol.on(target.session), Effect.exit)
+    const releasing = previous !== undefined && holdsReleased(previous)
+    // The add that takes a released script's place waits until it is answered, as while a dialog is open: given up
+    // on, it would be undone by its late reply, and removing the released script would leave the target with neither
+    const added = yield* command.pipe(
+      Protocol.on(target.session),
+      releasing ? Effect.provideService(ProtocolClient.CommandFloor, SetupWait.untilEnded) : (self) => self,
+      Effect.exit
+    )
     if (Exit.isFailure(added)) {
       // The old bundle stays in force, unless it holds a script whose registration has been released
-      if (previous !== undefined) {
-        const registered = new Set(state.registry.all().map((entry) => entry.id))
-        if (owners.get(previous)?.some((id) => !registered.has(id))) {
-          // The add's failure is the one to report: a removal that goes unanswered is sent again by the next write
-          yield* removeScript(target, previous, key).pipe(Effect.ignore)
-        }
+      if (releasing) {
+        // The add's failure is the one to report: a removal that goes unanswered is sent again by the next write
+        yield* removeScript(target, previous, key).pipe(Effect.ignore)
       }
       return yield* Effect.failCause(added.cause)
     }
