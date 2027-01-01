@@ -5843,39 +5843,63 @@ describe("Chromium screenshot viewport containment", () => {
       }).pipe(onTestClock))
   }
 
-  it.effect("keeps one device pixel of right-to-left overflow when scrolled all the way left", () =>
-    Effect.gen(function*() {
-      const h = yield* sentHeaders(true)
-      const ready = h.facts.find((fact) => fact._tag === "PageReady")!
-      assert(ready._tag === "PageReady")
-      const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
-        format: "png",
-        quality: Option.none(),
-        fullPage: false,
-        scale: "device",
-        omitBackground: false,
-        clipScale: 1,
-        clip: Option.some({ x: 0, y: 0, width: 24, height: 8 })
-      }))
-      const layout = yield* Queue.take(h.preparation)
-      yield* h.browser.receive({
-        id: layout.id,
-        sessionId: layout.sessionId,
-        result: scrolled({
+  // Chromium 155 at a ratio of 1.5 reports a rounded CSS viewport width. Over 15 million device pixels
+  // the error in the width ratio alone can move the start of a clip by a device pixel.
+  const wide = (layoutX: number, visualX: number) => ({
+    ...scrolled({
+      layout: [layoutX, 0],
+      visual: [visualX, 0],
+      size: [498.66668701171875, 278],
+      deviceWidth: 748
+    }),
+    cssContentSize: { x: 0, y: 0, width: 10000499, height: 700 }
+  })
+  for (
+    const [name, reply, x, width, expected] of [
+      [
+        "keeps one device pixel of right-to-left overflow when scrolled all the way left",
+        scrolled({
           layout: [0, 0],
           visual: [-0.800000011920929, 0],
           size: [622.4000244140625, 375.20001220703125],
           deviceWidth: 778
+        }),
+        0,
+        24,
+        0.8
+      ],
+      ["captures the left edge of a wide right-to-left page before scrolling", wide(15000000, 0), -10000000, 40, 0],
+      ["captures the left edge of a wide right-to-left page after scrolling", wide(0, -10000000), -10000000, 40, 0]
+    ] as const
+  ) {
+    it.effect(name, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders(true)
+        const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+        assert(ready._tag === "PageReady")
+        const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+          format: "png",
+          quality: Option.none(),
+          fullPage: false,
+          scale: "device",
+          omitBackground: false,
+          clipScale: 1,
+          clip: Option.some({ x, y: 0, width, height: 8 })
+        }))
+        const layout = yield* Queue.take(h.preparation)
+        yield* h.browser.receive({
+          id: layout.id,
+          sessionId: layout.sessionId,
+          result: reply
         })
-      })
-      yield* replyScreenshotGeometry(h)
-      const capture = yield* Queue.take(h.captures)
-      // At a ratio of 1.25, page x = 0 is one device pixel from the left edge.
-      const sent = capture.params?.clip as { readonly x: number }
-      assert.approximately(sent.x, 0.8, 0.000001)
-      yield* replyCapture(h.browser, capture)
-      yield* Fiber.join(pending)
-    }).pipe(onTestClock))
+        yield* replyScreenshotGeometry(h)
+        const capture = yield* Queue.take(h.captures)
+        const sent = capture.params?.clip as { readonly x: number }
+        assert.approximately(sent.x, expected, 0.000001)
+        yield* replyCapture(h.browser, capture)
+        yield* Fiber.join(pending)
+      }).pipe(onTestClock))
+  }
 
   // CSS positions are 32-bit floats, so the farther a page is scrolled, the more device pixels they are off by
   it.effect("measures a long way from the scrollable area's edge at a device pixel ratio of 1.1", () =>
