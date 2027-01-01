@@ -7609,9 +7609,11 @@ describe("Chromium init-script writes cut short by a deadline", () => {
 })
 
 describe("CDP WebSocket bridge", () => {
-  it.effect("delivers a binding call that arrived while its target's session was held, once the sync folds its realm", () =>
-    Effect.gen(function*() {
+  const heldBridge = Effect.fnUntraced(
+    function*(lookup: "listed" | "failed") {
       const browser = yield* makeBrowser
+      const retired = yield* Deferred.make<string>()
+      const outcome = yield* Deferred.make<string>()
       const received = yield* Deferred.make<string>()
       const bridgeScope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(bridgeScope, Exit.void))
@@ -7624,8 +7626,8 @@ describe("CDP WebSocket bridge", () => {
           Deferred.doneUnsafe(received, Effect.succeed(realm))
           return true
         },
-        ended: () => {},
-        failed: () => {}
+        ended: () => void Deferred.doneUnsafe(outcome, Effect.succeed("ended")),
+        failed: () => void Deferred.doneUnsafe(outcome, Effect.succeed("failed"))
       }
       const ready = yield* Deferred.make<void>()
       yield* Effect.gen(function*() {
@@ -7653,6 +7655,10 @@ describe("CDP WebSocket bridge", () => {
               params: { name: bridge.name, payload: "{}", executionContextId: 1 }
             })
           }
+          if (command.method === "Target.getTargets" && lookup === "failed") {
+            yield* browser.receive({ id: command.id, error: { code: -32000, message: "Target lookup failed" } })
+            continue
+          }
           yield* browser.receive({
             id: command.id,
             sessionId: command.sessionId,
@@ -7663,6 +7669,10 @@ describe("CDP WebSocket bridge", () => {
                 revision: "test",
                 userAgent: "HeadlessChrome",
                 jsVersion: "test"
+              }
+              : command.method === "Target.getTargets"
+              ? {
+                targetInfos: [{ targetId: "T1", type: "page", title: "", url: "https://target.test/", attached: false }]
               }
               : command.method === "Target.getBrowserContexts"
               ? { browserContextIds: [] }
@@ -7687,7 +7697,9 @@ describe("CDP WebSocket bridge", () => {
       const adapter = yield* CdpAdapter.connect(browser.transport, {
         ownership: "launched",
         sink: (fact) =>
-          fact._tag === "PageReady" || fact._tag === "PageInitializationFailed"
+          fact._tag === "RealmRemoved"
+            ? Deferred.succeed(retired, fact.realm).pipe(Effect.asVoid)
+            : fact._tag === "PageReady" || fact._tag === "PageInitializationFailed"
             ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
             : Effect.void
       })
@@ -7712,8 +7724,22 @@ describe("CDP WebSocket bridge", () => {
       yield* Deferred.await(ready)
       const realm = yield* Deferred.await(received).pipe(Effect.timeoutOption("1 second"), TestClock.withLive)
       assert.isTrue(Option.isSome(realm), "the parked binding call must reach the bridge")
+      // Detach retires the realm without executionContextDestroyed. The target outlives its session.
+      yield* browser.receive({
+        method: "Target.detachedFromTarget",
+        params: { sessionId: "S1", targetId: "T1" }
+      })
+      assert.strictEqual(yield* Deferred.await(retired), Option.getOrThrow(realm))
+      assert.strictEqual(yield* Deferred.await(outcome), "ended")
       yield* browser.lose("test complete")
-    }).pipe(Effect.scoped))
+    },
+    Effect.scoped
+  )
+
+  it.effect("delivers a held binding call and ends its retired realm when the target stays listed", () =>
+    heldBridge("listed"))
+
+  it.effect("ends a retired realm even when the detached session's target lookup fails", () => heldBridge("failed"))
 
   it.effect(
     "holds host-bridge captures and binding calls until RealmAdded reaches the sink after a held document response",
