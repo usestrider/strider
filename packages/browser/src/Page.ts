@@ -1034,6 +1034,14 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
    * dialog is open, they are listed once it is handled. On Firefox, those an iframe started can be listed shortly
    * after the traversal returns.
    *
+   * On Chromium, a page that was already open and running when Strider attached to it, as on connecting, lists the
+   * workers it had once they have answered their setup, and this waits until then. A page, or a cross-site iframe,
+   * that has a dialog open or a script busy answers nothing until that ends, so where such a page has a worker,
+   * reading it waits with no deadline. A worker that answers nothing itself, as in a synchronous request, holds it
+   * until its setup is given up after `Protocol.CommandTimeout`, and is listed once it answers. A page with no worker
+   * reads empty at once. To bound the wait, put `waitFor(() => true)` under a `Deadline.within`, which fails with
+   * `Timeout`, or `Effect.timeout` on the read.
+   *
    * **Example** (Listing the page's workers)
    *
    * ```ts import.meta.vitest
@@ -1566,6 +1574,14 @@ export interface Page extends ReadonlyPage {
    * handles by the time the traversal returns. Handles from before the page left stay closed. On Chromium, while a
    * dialog is open, they are listed once it is handled. On Firefox, those an iframe started can be listed shortly
    * after the traversal returns.
+   *
+   * On Chromium, a page that was already open and running when Strider attached to it, as on connecting, lists the
+   * workers it had once they have answered their setup, and this waits until then. A page, or a cross-site iframe,
+   * that has a dialog open or a script busy answers nothing until that ends, so where such a page has a worker,
+   * reading it waits with no deadline. A worker that answers nothing itself, as in a synchronous request, holds it
+   * until its setup is given up after `Protocol.CommandTimeout`, and is listed once it answers. A page with no worker
+   * reads empty at once. To bound the wait, put `waitFor(() => true)` under a `Deadline.within`, which fails with
+   * `Timeout`, or `Effect.timeout` on the read.
    */
   readonly workers: Watchable.Watchable<ReadonlyArray<BrowserWorker.BrowserWorker>>
   readonly localStorage: OriginStorage.OriginStorage

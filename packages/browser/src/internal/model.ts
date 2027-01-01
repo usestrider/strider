@@ -492,6 +492,8 @@ export interface PageState {
   readonly frames: ReadonlyArray<FrameEntry>
   /** Its dedicated workers. */
   readonly workers: ReadonlyArray<WorkerEntry>
+  /** Whether dedicated workers it had as it was attached to have yet to join `workers`. */
+  readonly workersPending?: boolean | undefined
   /**
    * The navigations to a new document under way in the page's frames, its main frame's included, from their start
    * to their end. A browser may answer nothing evaluated in a frame's document until such a navigation commits.

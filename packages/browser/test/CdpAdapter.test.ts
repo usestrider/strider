@@ -13966,3 +13966,399 @@ describe("CDP setup of a cross-site iframe that was already there", () => {
       assert.notMatch(String(yield* evaluate), unanswered)
     }).pipe(Effect.scoped))
 })
+
+// A page attached while already running has its workers still to list. `page.workers` waits meanwhile, with no
+// deadline of its own, so the mark has to clear however the workers fail to be listed
+describe("CDP workers a running page already had", () => {
+  type Send = (method: string, params: object, sessionId?: string) => Effect.Effect<void>
+  interface Harness {
+    readonly send: Send
+    readonly attach: (sessionId: string, targetInfo: object, parent?: string) => Effect.Effect<void>
+    /** Answers what was held for `sessionId:method`, as a blocked target does once it can. */
+    readonly answer: (key: string) => Effect.Effect<void>
+    /** The marks set and cleared, and the realms added, in order. */
+    readonly log: () => ReadonlyArray<string>
+    readonly drain: Effect.Effect<void>
+    /** The public API over the adapter's model. */
+    readonly api: Context.Service.Shape<typeof Browser.Browser>
+  }
+
+  const run = (
+    options: {
+      readonly discovered: ReadonlyArray<object>
+      readonly held?: ReadonlyArray<string>
+      readonly rejected?: string | undefined
+      /** A session that answers nothing, whose commands are given up after 200 ms. */
+      readonly silent?: string | undefined
+    },
+    body: (harness: Harness) => Effect.Effect<void>
+  ) =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const facts: Array<Adapter.Fact> = []
+        const held = new Set(options.held)
+        const pending = new Map<string, Array<{ readonly id: number; readonly sessionId?: string | undefined }>>()
+        const send: Send = (method, params, sessionId) =>
+          browser.receive({ method, params, ...(sessionId === undefined ? {} : { sessionId }) })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            const key = `${command.sessionId}:${command.method}`
+            if (command.sessionId !== undefined && command.sessionId === options.silent) continue
+            if (held.has(key)) {
+              pending.set(key, [...pending.get(key) ?? [], command])
+              continue
+            }
+            if (command.method === "Target.setDiscoverTargets") {
+              for (const targetInfo of options.discovered) {
+                yield* send("Target.targetCreated", {
+                  targetInfo: { title: "", url: "http://127.0.0.1/w.js", attached: false, ...targetInfo }
+                })
+              }
+            }
+            if (key === options.rejected) {
+              yield* browser.receive({
+                id: command.id,
+                sessionId: command.sessionId,
+                error: { code: -32000, message: "rejected" }
+              })
+              continue
+            }
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: command.sessionId === "S1" ? "T1" : "F1",
+                    loaderId: command.sessionId === "S1" ? "page" : "cross",
+                    url: "http://127.0.0.1/",
+                    securityOrigin: "http://127.0.0.1",
+                    mimeType: "text/html"
+                  }
+                }
+              }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          }
+        }).pipe(Effect.forkScoped)
+        const model = yield* Model.make()
+        const connection = yield* CdpAdapter.connect(browser.transport, {
+          ownership: "attached",
+          sink: (fact) => Effect.suspend(() => (facts.push(fact), model.sink(fact)))
+        }).pipe(options.silent === undefined ? (self) => self : Protocol.withCommandTimeout("200 millis"))
+        const api = yield* BrowserImpl.make(yield* model.attach(connection))
+        yield* body({
+          api,
+          send,
+          drain,
+          attach: (sessionId, targetInfo, parent) =>
+            send(
+              "Target.attachedToTarget",
+              {
+                sessionId,
+                targetInfo: { title: "", url: "http://127.0.0.1/", attached: true, ...targetInfo },
+                waitingForDebugger: false
+              },
+              parent
+            ),
+          answer: Effect.fnUntraced(function*(key) {
+            held.delete(key)
+            for (const command of pending.get(key) ?? []) {
+              const result = command.sessionId !== undefined && key.endsWith("Page.getFrameTree")
+                ? {
+                  frameTree: {
+                    frame: {
+                      id: "T1",
+                      loaderId: "page",
+                      url: "http://127.0.0.1/",
+                      securityOrigin: "http://127.0.0.1",
+                      mimeType: "text/html"
+                    }
+                  }
+                }
+                : {}
+              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+            }
+            pending.delete(key)
+          }),
+          log: () =>
+            facts.flatMap((fact) =>
+              fact._tag === "WorkersPending"
+                ? [fact.pending ? "pending" : "cleared"]
+                : fact._tag === "RealmAdded" && fact.kind._tag === "Worker"
+                ? ["worker"]
+                : []
+            )
+        })
+      }).pipe(Effect.scoped)
+    )
+
+  const page = { targetId: "T1", type: "page" }
+  const worker = { targetId: "W1", type: "worker", parentId: "T1" }
+  const iframe = { targetId: "F1", type: "iframe", parentId: "T1", parentFrameId: "T1" }
+  const inFrame = { targetId: "W1", type: "worker", parentId: "F1" }
+  const context = (send: Send) =>
+    send(
+      "Runtime.executionContextCreated",
+      { context: { id: 1, origin: "http://127.0.0.1", name: "", uniqueId: "w1" } },
+      "W"
+    )
+
+  it.effect.each([
+    ["a worker the page's target started", worker],
+    ["a worker a same-process iframe started", { ...worker, parentFrameId: "CHILD" }]
+  ] as ReadonlyArray<[string, object]>)(
+    "clears once it has listed %s",
+    ([, discovered]) =>
+      run(
+        { discovered: [discovered], held: ["S1:Page.getFrameTree", "W:Runtime.enable"] },
+        (browser) =>
+          Effect.gen(function*() {
+            yield* browser.attach("S1", page)
+            yield* browser.drain
+            yield* browser.attach("W", worker, "S1")
+            yield* browser.answer("S1:Page.getFrameTree")
+            yield* browser.drain
+            assert.deepStrictEqual(browser.log(), ["pending"], "attached, and not listed yet")
+            yield* context(browser.send)
+            yield* browser.answer("W:Runtime.enable")
+            yield* browser.drain
+            assert.deepStrictEqual(browser.log(), ["pending", "worker", "cleared"])
+          })
+      )
+  )
+
+  it.effect("clears when a worker is destroyed before it attaches", () =>
+    run({ discovered: [worker], held: ["S1:Page.getFrameTree"] }, (browser) =>
+      Effect.gen(function*() {
+        yield* browser.attach("S1", page)
+        yield* browser.drain
+        assert.deepStrictEqual(browser.log(), ["pending"])
+        yield* browser.send("Target.targetDestroyed", { targetId: "W1" })
+        yield* browser.drain
+        assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+      })))
+
+  it.effect("clears when an attached worker's session ends before it is listed", () =>
+    run({ discovered: [worker], held: ["W:Runtime.enable"] }, (browser) =>
+      Effect.gen(function*() {
+        yield* browser.attach("S1", page)
+        yield* browser.drain
+        // The page's `setAutoAttach` is answered by now, so only an attach before it counts
+        assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+      })).pipe(Effect.andThen(
+        run(
+          { discovered: [worker], held: ["W:Runtime.enable", "S1:Page.getFrameTree"] },
+          (browser) =>
+            Effect.gen(function*() {
+              yield* browser.attach("S1", page)
+              yield* browser.drain
+              yield* browser.attach("W", worker, "S1")
+              yield* browser.answer("S1:Page.getFrameTree")
+              yield* browser.drain
+              assert.deepStrictEqual(browser.log(), ["pending"])
+              yield* browser.send("Target.detachedFromTarget", { sessionId: "W", targetId: "W1" }, "S1")
+              yield* browser.drain
+              assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+            })
+        )
+      )))
+
+  it.effect("clears when the page's auto-attach is answered without the worker, as for a cached document's", () =>
+    run({ discovered: [worker] }, (browser) =>
+      Effect.gen(function*() {
+        yield* browser.attach("S1", page)
+        yield* browser.drain
+        assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+      })))
+
+  it.effect("clears when a worker's auto-attach is answered without the worker it started", () =>
+    run({
+      discovered: [worker, { targetId: "W2", type: "worker", parentId: "W1" }],
+      held: ["S1:Page.getFrameTree", "W:Runtime.enable"]
+    }, (browser) =>
+      Effect.gen(function*() {
+        yield* browser.attach("S1", page)
+        yield* browser.drain
+        yield* browser.attach("W", worker, "S1")
+        yield* browser.answer("S1:Page.getFrameTree")
+        yield* browser.drain
+        yield* context(browser.send)
+        yield* browser.answer("W:Runtime.enable")
+        yield* browser.drain
+        assert.deepStrictEqual(browser.log(), ["pending", "worker", "cleared"])
+      })))
+
+  it.effect.each([
+    ["the page's setup fails", "S1:Runtime.enable"],
+    ["the page's frame tree is refused", "S1:Page.getFrameTree"]
+  ] as ReadonlyArray<[string, string]>)(
+    "clears when %s",
+    ([, rejected]) =>
+      run({ discovered: [worker], rejected }, (browser) =>
+        Effect.gen(function*() {
+          yield* browser.attach("S1", page)
+          yield* browser.drain
+          assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+        }))
+  )
+
+  it.effect("clears when the page's session ends", () =>
+    run({ discovered: [worker], held: ["S1:Page.getFrameTree"] }, (browser) =>
+      Effect.gen(function*() {
+        yield* browser.attach("S1", page)
+        yield* browser.drain
+        yield* browser.send("Target.detachedFromTarget", { sessionId: "S1", targetId: "T1" })
+        yield* browser.drain
+        assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+      })))
+
+  it.effect.each([
+    ["is destroyed", "Target.targetDestroyed", { targetId: "F1" }],
+    ["detaches", "Target.detachedFromTarget", { sessionId: "S2", targetId: "F1" }]
+  ] as ReadonlyArray<[string, string, object]>)(
+    "clears when the iframe the worker is in %s",
+    ([, method, params]) =>
+      run({ discovered: [iframe, inFrame], held: ["S2:Page.getFrameTree"] }, (browser) =>
+        Effect.gen(function*() {
+          yield* browser.attach("S1", page)
+          yield* browser.drain
+          // The page's `setAutoAttach` is answered, without the iframe attached by then
+          assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+        })).pipe(Effect.andThen(
+          run(
+            { discovered: [iframe, inFrame], held: ["S1:Page.getFrameTree", "S2:Page.getFrameTree"] },
+            (browser) =>
+              Effect.gen(function*() {
+                yield* browser.attach("S1", page)
+                yield* browser.drain
+                yield* browser.attach("S2", iframe, "S1")
+                yield* browser.answer("S1:Page.getFrameTree")
+                yield* browser.drain
+                assert.deepStrictEqual(browser.log(), ["pending"])
+                yield* browser.send(method, params, method === "Target.detachedFromTarget" ? "S1" : undefined)
+                yield* browser.drain
+                assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+              })
+          )
+        ))
+  )
+
+  it.effect("clears when the iframe's auto-attach is answered without the worker", () =>
+    run({ discovered: [iframe, inFrame], held: ["S1:Page.getFrameTree"] }, (browser) =>
+      Effect.gen(function*() {
+        yield* browser.attach("S1", page)
+        yield* browser.drain
+        yield* browser.attach("S2", iframe, "S1")
+        yield* browser.answer("S1:Page.getFrameTree")
+        yield* browser.drain
+        assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+      })))
+
+  it.effect.each([
+    [
+      "navigates",
+      "Page.frameNavigated",
+      {
+        type: "Navigation",
+        frame: {
+          id: "T1",
+          loaderId: "next",
+          url: "http://127.0.0.1/next",
+          securityOrigin: "http://127.0.0.1",
+          mimeType: "text/html"
+        }
+      }
+    ],
+    ["crashes", "Inspector.targetCrashed", {}]
+  ] as ReadonlyArray<[string, string, object]>)(
+    "clears when the page %s",
+    ([, method, params]) =>
+      run(
+        { discovered: [worker], held: ["S1:Page.getFrameTree", "W:Runtime.enable"] },
+        (browser) =>
+          Effect.gen(function*() {
+            yield* browser.attach("S1", page)
+            yield* browser.drain
+            yield* browser.attach("W", worker, "S1")
+            yield* browser.answer("S1:Page.getFrameTree")
+            yield* browser.drain
+            assert.deepStrictEqual(browser.log(), ["pending"])
+            yield* browser.send(method, params, "S1")
+            yield* browser.drain
+            assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+          })
+      )
+  )
+
+  it.effect("clears when the setup of a worker that answers nothing is given up, with another listed beside it", () =>
+    run(
+      {
+        discovered: [worker, { ...worker, targetId: "W2" }],
+        held: ["S1:Page.getFrameTree"],
+        silent: "W"
+      },
+      (browser) =>
+        Effect.gen(function*() {
+          yield* browser.attach("S1", page)
+          yield* browser.drain
+          yield* browser.attach("W", worker, "S1")
+          yield* browser.attach("W2", { ...worker, targetId: "W2" }, "S1")
+          yield* browser.answer("S1:Page.getFrameTree")
+          yield* browser.drain
+          yield* browser.send(
+            "Runtime.executionContextCreated",
+            { context: { id: 1, origin: "http://127.0.0.1", name: "", uniqueId: "w2" } },
+            "W2"
+          )
+          yield* browser.drain
+          assert.deepStrictEqual(browser.log(), ["pending", "worker"])
+          // The protocol client times its replies on the live clock
+          yield* BrowserClock.onLive(Effect.sleep("600 millis"))
+          yield* browser.drain
+          assert.deepStrictEqual(browser.log(), ["pending", "worker", "cleared"])
+        })
+    ))
+
+  it.effect("names the dialog in a wait on workers that a blocked iframe of an open page holds", () =>
+    run(
+      { discovered: [iframe, inFrame], held: ["S1:Page.getFrameTree", "S2:Page.getFrameTree"] },
+      (browser) =>
+        Effect.gen(function*() {
+          yield* browser.attach("S1", page)
+          yield* browser.drain
+          yield* browser.attach("S2", iframe, "S1")
+          yield* browser.answer("S1:Page.getFrameTree")
+          yield* browser.drain
+          const listed = (yield* browser.api.pages.waitFor((pages) => pages.length > 0).pipe(Effect.orDie))[0]!
+          assert.strictEqual((yield* listed.status)._tag, "Open")
+          const error = yield* listed.workers.waitFor(() => true).pipe(
+            Deadline.within("100 millis"),
+            Effect.flip,
+            Effect.orDie
+          )
+          assert.match(error.message, /dialog/)
+        })
+    ))
+
+  it.effect("marks no page that has no worker, however long it stays blocked", () =>
+    run(
+      { discovered: [{ ...worker, parentId: "OTHER" }], held: ["S1:Page.getFrameTree"] },
+      (browser) =>
+        Effect.gen(function*() {
+          yield* browser.attach("S1", page)
+          yield* browser.drain
+          assert.deepStrictEqual(browser.log(), [])
+        })
+    ))
+})
