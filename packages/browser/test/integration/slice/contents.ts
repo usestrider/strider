@@ -8932,9 +8932,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               const heard = (text: string) =>
                 ConsoleMessage.history(page).pipe(
                   Effect.map((history) =>
-                    history.entries.filter((message) =>
-                      message.text === text
-                    ).length
+                    history.entries.filter((message) => message.text === text).length
                   )
                 )
               const once = (text: string) =>
@@ -9355,7 +9353,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
               before: before.children.map((frame) =>
                 frame.name
               ),
-              after: after.children.map((frame) => frame.name)
+              after: after.children.map((frame) =>
+                frame.name
+              )
             }, {
               page: Option.none(),
               before: [reported("uno"), Option.none(), reported("tres")],
