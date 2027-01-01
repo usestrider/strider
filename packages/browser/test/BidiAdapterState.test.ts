@@ -3420,6 +3420,44 @@ describe("BidiAdapter state", () => {
       })
     }))
 
+  it.effect("reports a fresh console call after a restore even when its timestamp gives the same hash", () =>
+    Effect.gen(function*() {
+      // The document we leave logged at the same site. Its messages aren't replayed on the restored document.
+      const restore = yield* restoring({ logged: [["console", "away", 1798799052568]] })
+      const { event, facts, page } = restore
+      yield* restore.asked
+      yield* restore.answer([])
+      yield* restore.restored
+      yield* event("log.entryAdded", logEntry("R2", page.bidi, ["console", "later", 1798805712288]), 101)
+
+      assert.deepStrictEqual(reportedLogs(facts), ["away", "later"])
+    }))
+
+  it.effect("leaves a pending realm of another origin for its own commit without checking it for replays", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring({ logged: [["console", "before", 1]] })
+      const { event, facts, page } = restore
+      yield* restore.asked
+      yield* event("script.realmCreated", {
+        realm: "next",
+        context: page.bidi,
+        type: "window",
+        origin: "http://next.example"
+      }, 6)
+      yield* restore.answer([])
+      yield* restore.restored
+
+      const pending = page.pendingRealms.find((realm) => realm.bidi === "next")
+      assert.isDefined(pending)
+      const next = { context: page.bidi, navigation: "next", url: "http://next.example/", timestamp: 1 }
+      yield* event("browsingContext.navigationStarted", next, 101)
+      yield* event("log.entryAdded", logEntry("next", page.bidi, ["console", "new document", 1]), 102)
+      yield* event("browsingContext.navigationCommitted", next, 103)
+
+      assert.isTrue(page.document!.realms.has(pending!))
+      assert.deepStrictEqual(reportedLogs(facts), ["before", "new document"])
+    }))
+
   it.effect("reports what a restore sends again once, and what it sends for the first time", () =>
     Effect.gen(function*() {
       const logged = [["console", "load", 1], ["console", "hide", 2], ["javascript", "load", 3]] as const
