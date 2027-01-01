@@ -27409,6 +27409,40 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("drops an ended iframe's log when a resync finds another document before the page clears contexts", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* traversalBegun(h)
+        yield* endedAfterLogging(h)
+        const other = `${url}other`
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "competing",
+          url: other,
+          navigationType: "historyDifferentDocument"
+        })
+        // The resync finds the competing restore. Its document has its original loader, not the traversal's.
+        h.trees.held = false
+        h.trees.current = { frame: frameInfo("T1", "L3", other) }
+        yield* resync(h)
+        assert.isTrue(h.facts.some((fact) => fact._tag === "DocumentCommitted" && fact.url === other))
+        assert.deepStrictEqual(h.messages(), [])
+        // A later traversal restores the document that had the iframe.
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "later",
+          url,
+          navigationType: "historyDifferentDocument"
+        })
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        h.trees.current = tree()
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(h.messages(), [])
+      })
+    ))
+
   it.live("reports what an iframe logged that ends before a restore commits with no contexts cleared", () =>
     run((h) =>
       Effect.gen(function*() {
