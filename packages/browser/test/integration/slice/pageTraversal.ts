@@ -40,6 +40,8 @@ export const pageTraversal = <R>(
         )).href
         const second = new URL(fixtureUrl(origin, "<p>second</p>")).href
         yield* page.goto(first, { waitUntil: "load" })
+        // A worker still starting as its page leaves may not be announced again with the restore
+        yield* page.workers.waitFor((workers) => workers.length === 1)
         yield* leaveFromPage(page, second)
 
         assert.strictEqual((yield* traverse(page, -1))._tag, "Restored")
