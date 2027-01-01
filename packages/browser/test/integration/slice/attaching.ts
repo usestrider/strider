@@ -26,6 +26,7 @@ import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
+import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import type * as Socket from "effect/socket/Socket"
 import * as ChromiumLauncher from "../../../src/internal/chromiumLauncher.ts"
@@ -480,6 +481,30 @@ export const attaching = (
               const popup = yield* (yield* opened).inspect
               yield* popup.getByRole("heading").pipe(Expect.toHaveText(/^(before|missing)$/))
               assert.strictEqual(yield* popup.getByRole("heading").readText, "before")
+            })).pipe(Effect.provide(attached))
+          }), timeout)
+
+        it.effect("has a context's binding and bestEffort script in a new attached page's first document", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* Browser.newContext()
+              yield* context.exposeBinding("add", {
+                arguments: Schema.Tuple([Schema.Number, Schema.Number]),
+                result: Schema.Number
+              }, ([a, b]) =>
+                Effect.succeed(a + b))
+              yield* context.addInitScript({ source: "(document.ran ??= []).push('once')" }, { timing: "bestEffort" })
+              const page = yield* context.newPage
+              yield* page.setContent("<p>filled</p>")
+              assert.deepStrictEqual(
+                yield* page.evaluateInMainWorld(async () => [
+                  typeof (window as any).add === "function" ? await (window as any).add(2, 3) : "no binding",
+                  (document as any).ran ?? []
+                ]),
+                [5, ["once"]]
+              )
             })).pipe(Effect.provide(attached))
           }), timeout)
 
