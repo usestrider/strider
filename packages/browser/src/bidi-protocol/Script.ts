@@ -431,7 +431,7 @@ export interface DedicatedWorkerRealmInfo {
   readonly realm: Realm
   readonly origin: string
   readonly type: "dedicated-worker"
-  readonly owners: readonly [Realm]
+  readonly owners: ReadonlyArray<Realm>
 }
 
 /**
@@ -446,7 +446,7 @@ export const DedicatedWorkerRealmInfo = /*#__PURE__*/ Schema.suspend(() =>
     realm: Realm,
     origin: Schema.String,
     type: Schema.Literal("dedicated-worker"),
-    owners: Schema.Tuple([Realm])
+    owners: Schema.Array(Realm)
   }).annotate({ identifier: "script.DedicatedWorkerRealmInfo" })
 ) as any as Schema.Codec<DedicatedWorkerRealmInfo>
 
