@@ -216,6 +216,8 @@ const restoring = Effect.fnUntraced(function*(options?: {
   readonly logged?: ReadonlyArray<Logged>
   /** What an iframe, F1, logged before the page was left; the restore announces its realm late. */
   readonly loggedInFrame?: ReadonlyArray<Logged>
+  /** Delays a context's script.getRealms reply until the test releases it. */
+  readonly beforeRealms?: (context: string) => Effect.Effect<void>
   /** The dedicated workers the page left running, by the realm that started each: the page's or its iframe F1's. */
   readonly workers?: Readonly<Record<string, "R2" | "realm-of-F1">>
 }) {
@@ -273,7 +275,7 @@ const restoring = Effect.fnUntraced(function*(options?: {
         ? (command.params as { root?: string }).root === "C2" && options?.otherTree !== undefined
           ? options.otherTree
           : Effect.andThen(Deferred.succeed(asked, undefined), Deferred.await(tree))
-        : Effect.sync(() => {
+        : Effect.map(options?.beforeRealms?.(command.params.context!) ?? Effect.void, () => {
           realmsAsked.push(command.params.context!)
           return {
             result: {
@@ -630,6 +632,57 @@ describe("BidiAdapter state", () => {
       assert.deepStrictEqual(reportedWorkers(restore.facts), [{
         url: "http://past.example/W1.js",
         owner: Option.some(restore.state.realms.get("realm-of-F1" as Script.Realm)!.id),
+        page: Option.some(restore.page.id)
+      }])
+    }))
+
+  it.effect("keeps an iframe's worker waiting when another page finishes reading its realms first", () =>
+    Effect.gen(function*() {
+      const reply = yield* Deferred.make<void>()
+      const otherRealms = yield* Deferred.make<void>()
+      const frameRealms = yield* Deferred.make<void>()
+      const restore = yield* restoring({
+        workers: { W1: "realm-of-F1" },
+        otherTraversal: Deferred.await(reply),
+        beforeRealms: (context) =>
+          context === "C2"
+            ? Deferred.await(otherRealms)
+            : context === "F1"
+            ? Deferred.await(frameRealms)
+            : Effect.void
+      })
+      yield* restore.asked
+      const { event, state } = restore
+      const other = Tree.addNavigable(state, {
+        context: "C2" as BrowsingContext.BrowsingContext,
+        userContext: "default",
+        originalOpener: null,
+        url: "about:blank"
+      }, false)!
+      const realm = { type: "window", context: other.bidi, origin: "null" }
+      yield* event("script.realmCreated", { ...realm, realm: "R3" }, 5)
+      const traversal = yield* Effect.forkChild(Navigation.traverse(state, other.id, -1))
+      yield* Effect.yieldNow
+      const navigation = { context: other.bidi, navigation: "second", url: "http://second.example/", timestamp: 2 }
+      yield* event("browsingContext.navigationStarted", navigation, 6)
+      yield* event("script.realmDestroyed", { realm: "R3" }, 7)
+      yield* event("script.realmCreated", { ...realm, realm: "realm-of-C2" }, 8)
+      yield* event("browsingContext.navigationCommitted", { ...navigation, timestamp: 5 }, 9)
+      yield* Deferred.succeed(reply, undefined)
+      yield* Fiber.join(traversal)
+      // C2 has committed. Its realm read finishes after C1 restores, before F1 answers.
+      yield* Effect.yieldNow
+      yield* restore.answer([restore.info("F1", "C1")])
+      yield* restore.restored
+      yield* Deferred.succeed(otherRealms, undefined)
+      yield* Effect.yieldNow
+      yield* state.buffer.flush
+      yield* Deferred.succeed(frameRealms, undefined)
+      yield* Preloads.awaitRealms(state, { _tag: "Browser" })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(reportedWorkers(restore.facts), [{
+        url: "http://past.example/W1.js",
+        owner: Option.some(state.realms.get("realm-of-F1" as Script.Realm)!.id),
         page: Option.some(restore.page.id)
       }])
     }))
