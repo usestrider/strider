@@ -13,6 +13,8 @@ import {
   Expect,
   Har,
   type Locator,
+  NetworkRequest,
+  NetworkRequestEnd,
   Page,
   Popup,
   Route,
@@ -735,6 +737,46 @@ export const attaching = (
         }
 
         if (name === "Chromium") {
+          it.effect("doesn't report a loaded noopener tab's redirected request as aborted on its next goto", () =>
+            Effect.gen(function*() {
+              const { hold, origin, requested } = yield* site
+              const { layer: attached } = yield* start(tabUrl(origin, "First"), tabUrl(origin, "Second"))
+              yield* Effect.scoped(Effect.gen(function*() {
+                const browser = yield* Browser.Browser
+                const page = yield* (yield* byHeading(browser, "First")).control
+                const path = "/redirect?tab"
+                const url = origin + "/landed"
+                // Let the tab attach before the redirect, so Chromium announces the destination request.
+                const release = yield* hold(path)
+                yield* page.goto(fixtureUrl(origin, `<a target="_blank" rel="noopener" href="${path}">Open</a>`))
+                yield* page.activate
+                const before = yield* browser.pages
+                yield* page.getByRole("link", { name: "Open" }).click()
+                yield* requested(path)
+                const added = (each: Page.ObservedPage) =>
+                  !before.some((old) =>
+                    old.id === each.id
+                  )
+                const tab = (yield* browser.pages.waitFor((pages) =>
+                  pages.some(added)
+                )).find(added)!
+                yield* release
+                const popup = yield* tab.control
+                yield* popup.status.waitFor((status) =>
+                  status._tag === "Open" && status.url === url && status.document.readiness === "complete"
+                )
+                assert.lengthOf((yield* NetworkRequest.history(popup, { url })).entries, 1)
+                yield* popup.goto(fixtureUrl(origin, "<title>Next</title>"))
+                const ends = yield* NetworkRequestEnd.history(popup, { url })
+                assert.deepStrictEqual(
+                  ends.entries.map((end) =>
+                    end._tag
+                  ),
+                  ["Finished"]
+                )
+              })).pipe(Effect.provide(attached))
+            }), timeout)
+
           it.effect("keeps one connection's page.evaluate globals from another connected beside it", () =>
             Effect.gen(function*() {
               const { origin } = yield* site
