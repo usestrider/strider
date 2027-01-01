@@ -9969,6 +9969,29 @@ describe("CDP iframes handed back to their page's session", () => {
       }).pipe(Effect.scoped))
   }
 
+  it.effect("remembers which iframe held a same-site parent when that iframe detached first", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup()
+      const { page, state } = harness
+      harness.pageCommits("home")
+      const outer = harness.attach("outer", "T1", page)
+      Tree.addFrame(state, "middle", outer.frame!, outer)
+      const child = harness.attach("child", "middle", outer)
+      Navigation.register(Kit.handlers<State.Event>()).apply("Page.frameStartedNavigating", {
+        frameId: "T1",
+        loaderId: "away",
+        url: "https://page.test/away",
+        navigationType: "differentDocument"
+      }, { state, target: page, received: 2 })
+      yield* harness.detach(outer)
+      assert.strictEqual(outer.frame!.owner, page)
+      yield* harness.detach(child)
+      const kept = state.keptFrames.get("child")!
+      assert.strictEqual(kept.parentFrameId, "middle")
+      assert.strictEqual(kept.holderFrameId, "outer")
+      assert.deepStrictEqual(kept.between, ["middle"])
+    }).pipe(Effect.scoped))
+
   /** As `restoredMoving`, for an iframe whose parent is a same-site frame of the page, or of a restored iframe. */
   const underSameSite = Effect.fnUntraced(function*(harness: Harness, holder: "page" | "iframe") {
     yield* harness.route
