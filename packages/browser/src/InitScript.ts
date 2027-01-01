@@ -25,16 +25,13 @@
  * declarations aren't globals there, as they are on Chromium and WebKit: assign to `window` to share something. A
  * function script's declarations are its own on every backend, since it runs as a call.
  *
- * On Firefox and Chromium, some first documents keep the window of the blank `about:blank` document their iframe or
- * popup starts with, and both browsers run a script only in a new window, so the script runs once, in that blank
- * document, reading its URL as `about:blank`. What it put on `window` carries over to the loaded document, but
- * what it did to `document`, such as a listener it added there, doesn't, and the loaded document gets no run of its
- * own (`initScripts.reusedWindow`). Which documents do this differs:
- *
- * - On Firefox, every same-origin iframe's and popup's first document.
- * - On Chromium, the first document of a same-origin popup that keeps its opener, as one from `window.open(url)` or a
- *   link with `rel="opener"` does, and of a same-origin iframe whose `contentWindow` the page reads before it loads.
- *   Other iframes get a run of their own, as do `noopener` popups, which a `target="_blank"` link opens by default.
+ * On Firefox and Chromium, some same-origin first documents keep the window of the blank `about:blank` document
+ * their iframe or popup starts with, and both browsers run a script only in a new window. So the script runs once,
+ * in that blank document, reading its URL as `about:blank`: what it put on `window` carries over to the loaded
+ * document, but what it did to `document`, such as a listener it added there, doesn't (`initScripts.reusedWindow`).
+ * On both, this is a popup that keeps its opener, as one from `window.open(url)` or a link with `rel="opener"` does,
+ * not a `noopener` one, which a `target="_blank"` link opens by default. Of iframes, it's every same-origin one on
+ * Firefox, and on Chromium only one whose `contentWindow` the page reads before it loads.
  *
  * Launched stock WebKit installs context init scripts as soon as it discovers a popup. They reach its initial URL
  * load on a best-effort basis. A synchronous `window.open("about:blank")` creates its first document before
