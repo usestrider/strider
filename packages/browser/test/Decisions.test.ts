@@ -649,6 +649,21 @@ describe("Route.fetch", () => {
     })
   }
 
+  it.effect("normalizes a __proto__ header overriding a raw response's as it does other headers", () => {
+    const fixture = routed()
+    return Effect.gen(function*() {
+      const page = yield* Browser.newPage()
+      const raw = new Response(null, { headers: [["__proto__", "inner"], ["x-other", "inner"]] })
+      const headers = Object.fromEntries([["__proto__", "  outer  "], ["x-other", "  outer  "]])
+      yield* page.route(original, () => Route.fulfill(HttpServerResponse.raw(raw, { status: 103, headers })))
+      const [decision] = yield* fixture.pause(page, original)
+      assert(decision?._tag === "Fulfill")
+      assert.strictEqual(decision.status, 103)
+      assert.strictEqual(decision.headers["x-other"], "outer")
+      assert.strictEqual(decision.headers["__proto__"], "outer")
+    }).pipe(Effect.provide(fixture.connection))
+  })
+
   it.effect("keeps the bytes and headers of a client that returns a still-encoded response", () => {
     const fixture = routed()
     const bytes = Uint8Array.from(gzipSync("encoded by the server"))
