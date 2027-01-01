@@ -29,6 +29,12 @@ const firefox = Effect.gen(function*() {
   const userContexts = new Map<string, string>()
   /** How long the creation of a blank tab, which keeps a closing page's window, takes to be answered. */
   let blankTakes = 0
+  /**
+   * Whether the late tab is left out of the next tree, as Firefox's hidden preload is, and how many trees rooted at
+   * it, which Strider asks for to add it once a tree lists it, have been refused.
+   */
+  let unlisted = false
+  let refused = 0
   let late: "none" | "waiting" | "due" | "announced" = "none"
   /** What becomes of the late tab once a tree has listed it, and the user context it is in. */
   let fate: "announced" | "never" | "closed" = "announced"
@@ -99,6 +105,14 @@ const firefox = Effect.gen(function*() {
         return
       }
       case "browsingContext.getTree": {
+        if (params.root === "late") {
+          refused++
+          return yield* browser.receive({ type: "error", id: command.id, error: "unknown error", message: "gone" })
+        }
+        if (unlisted && params.root === undefined) {
+          unlisted = false
+          return yield* reply({ contexts: tabs.map(info) })
+        }
         const all = [...tabs, ...(late === "none" ? [] : ["late"])]
         const listed = params.root === undefined ? all : all.filter((context) => context === params.root)
         yield* reply({ contexts: listed.map(info) })
@@ -177,6 +191,8 @@ const firefox = Effect.gen(function*() {
     /** The trees asked for while the late tab was open and unannounced. */
     trees: () => trees,
     announceLate,
+    hideFromNextTree: Effect.sync(() => void (unlisted = true)),
+    refused: () => refused,
     /** What the late tab's document was sent. */
     sentToLateTab: () => calls.filter((call) => call.realm === "realm-late").map((call) => call.source),
     sentTo: (realm: string) => calls.filter((call) => call.realm === realm).map((call) => call.source)
@@ -346,6 +362,29 @@ describe("a tab Firefox lists and doesn't announce", () => {
         sent.some((source) => source.includes("\"late\"")),
         `the held tab was not sent the binding: ${sent}`
       )
+    }).pipe(Effect.scoped))
+
+  it.live("is not waited for once adding it has failed, and is tried again by the next change", () =>
+    Effect.gen(function*() {
+      const fake = yield* firefox
+      yield* Effect.gen(function*() {
+        const browser = yield* Browser.Browser
+        const context = yield* browser.defaultContext.control
+        yield* context.newPage
+        // Announced as a preload is, and left out of the tree that would tell it apart: held back as one
+        yield* fake.openLateTab({ userContext: "default" })
+        yield* fake.hideFromNextTree
+        yield* fake.announceLate
+        yield* Effect.sleep("50 millis")
+        const [added, binding] = yield* Effect.timed(
+          context.exposeBinding("late", { arguments: Schema.Tuple([]), result: Schema.Void }, () => Effect.void)
+        )
+        assert.isBelow(Duration.toMillis(added), 900)
+        assert.strictEqual(fake.refused(), 1)
+        const [removed] = yield* Effect.timed(binding.remove)
+        assert.isBelow(Duration.toMillis(removed), 900)
+        assert.strictEqual(fake.refused(), 2)
+      }).pipe(Effect.scoped, Effect.provide(fake.layer))
     }).pipe(Effect.scoped))
 
   it.live("ends the wait as it closes", () =>
