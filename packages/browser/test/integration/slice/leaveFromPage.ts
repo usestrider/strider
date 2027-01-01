@@ -1,3 +1,4 @@
+import { assert } from "@effect/vitest"
 import { type Page, PageNavigation } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 
@@ -21,4 +22,12 @@ export const leaveFromPage = Effect.fnUntraced(function*(page: Page.Page, url: s
     })
   }, url)
   yield* loaded
+})
+
+/** Goes back by the page's own `history.back()`, and waits until its document is restored. */
+export const backFromPage = Effect.fnUntraced(function*(page: Page.Page) {
+  const restored = yield* PageNavigation.next(page, { url: "**" })
+  // No timer: one of an installed page clock's waits for the clock
+  yield* page.evaluateInMainWorld(() => history.back())
+  assert.strictEqual((yield* restored)._tag, "Restored")
 })

@@ -7,7 +7,7 @@ import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import { site } from "../adapter/harness.ts"
 import { framed } from "./framed.ts"
-import { leaveFromPage } from "./leaveFromPage.ts"
+import { backFromPage, leaveFromPage } from "./leaveFromPage.ts"
 import * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
@@ -140,7 +140,7 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
           yield* leaveFromPage(page, fixtureUrl(origin, "other"))
           yield* removed.remove
           yield* page.routeWebSocket("**/ws-added", answering("added"), consent)
-          yield* back(page)
+          yield* backFromPage(page)
           for (
             const [path, expected] of [["/ws-kept", "got kept"], ["/ws-removed", "got ping"], [
               "/ws-added",
@@ -162,7 +162,7 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
             if (when === "kept") yield* observe
             yield* leaveFromPage(page, fixtureUrl(origin, "other"))
             if (when === "added") yield* observe
-            yield* back(page)
+            yield* (when === "added" ? backFromPage(page) : back(page))
             const reports = yield* Effect.forEach(["top", "same", "cross"], (each) => reportOf(page, `/ws-${each}`))
             // Each document asks at a path of its own: an iframe's text, and `top` for the page, which has none
             yield* inEach(() =>

@@ -28,7 +28,7 @@ import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { site } from "../adapter/harness.ts"
 import { fullySupports, supports } from "./capabilities.ts"
 import { framed } from "./framed.ts"
-import { leaveFromPage } from "./leaveFromPage.ts"
+import { backFromPage, leaveFromPage } from "./leaveFromPage.ts"
 import * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
@@ -962,7 +962,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             yield* Deferred.await(answered)
             // Each failure has found no document to reject
             yield* Deferred.await(reported).pipe(Effect.timeout("5 seconds"))
-            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            yield* backFromPage(page)
             yield* Deferred.succeed(after, undefined)
             const got = yield* inEach(() =>
               Promise.all(
