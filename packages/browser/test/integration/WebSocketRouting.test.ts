@@ -888,13 +888,15 @@ for (const [name, backend] of backends) {
             )
             yield* page.goto(url, { waitUntil: "load" })
             const without = yield* read
-            yield* page.routeWebSocket("**", (connection) => connection.open({}), {
+            const socket = origin.replace("http:", "ws:")
+            const options = {
               implementation: "script",
-              ...(name === "WebKit" ? { timing: "bestEffort" } : {})
-            })
+              ...(name === "WebKit" ? { timing: "bestEffort" as const } : {})
+            } as const
+            yield* page.routeWebSocket(`${socket}/socket`, (connection) => connection.open({}), options)
+            const all = yield* page.routeWebSocket("**", (connection) => connection.open({}), options)
             const routed = yield* read
             assert.deepStrictEqual(routed.map((realm) => realm.native), [false, false, false])
-            const socket = origin.replace("http:", "ws:")
             assert.deepStrictEqual(
               routed.map((realm) => realm.urls),
               // Firefox's own constructor ignores `<base href>`; a routed socket follows the standard
@@ -903,6 +905,22 @@ for (const [name, backend] of backends) {
               )
             )
             assert.deepStrictEqual(routed[0]!.urls, [`${socket}/deep/er/socket`, `${socket}/socket`, "SyntaxError"])
+            yield* all.remove
+            // Only /socket is intercepted now. The browser must get the /deep/er/socket address the shim checked,
+            // even if it ignores the base or the page changes it while the browser reads the protocols.
+            const passed = yield* page.evaluateInMainWorld(() => {
+              const first = new WebSocket("socket")
+              first.close()
+              const second = new WebSocket("socket", [{
+                toString() {
+                  document.querySelector("base")!.remove()
+                  return "chat"
+                }
+              } as any])
+              second.close()
+              return [first.url, second.url]
+            })
+            assert.deepStrictEqual(passed, [`${socket}/deep/er/socket`, `${socket}/deep/er/socket`])
           }),
         60_000
       )
