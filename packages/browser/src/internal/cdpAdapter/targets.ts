@@ -73,6 +73,7 @@ import {
   dispatchContext,
   type DocumentEntry,
   dropPendingWhere,
+  dropUnlisted,
   dropUnroutedAuthPauses,
   endConnections,
   endObligations,
@@ -82,6 +83,7 @@ import {
   type KeptFrame,
   loseButton,
   markRequestEventGap,
+  type Orphan,
   type PageEntry,
   pageless,
   placement,
@@ -1313,6 +1315,8 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
     (target.kind === "page" && target.page !== undefined ? state.navigables.get(target.page.id) : undefined)
   // The protocol client fails pending commands at session end. A successful reply on that session arrived earlier.
   if (frame !== undefined) beforeUnloadRendererEnding(state, frame, target, Infinity)
+  // What its page said is reported before its realms go
+  if (target.kind === "page") dropUnlisted(target, true)
   target.ended = true
   settled(state, target)
   if (reason.why === "connectionLost" || reason.why === "modelUnavailable") target.lost = true
@@ -1686,7 +1690,14 @@ export const restoreFrames = (
     adoptKept(state, page, document.loaderId, heard)
     // Across frames and sessions, in the order the changes happened. One about a frame that is never listed does nothing
     for (const event of [...events, ...heard].sort((a, b) => a.received - b.received)) {
-      if (!dropped.has(event)) event.fold()
+      if (dropped.has(event)) continue
+      // A message whose realm is still to be reported waits on, and so does every message behind it
+      const message = "waits" in event ? event as Orphan : undefined
+      if (
+        message?.waits !== undefined &&
+        (target.orphans?.some((orphan) => orphan.waits !== undefined) === true || message.waits())
+      ) (target.orphans ??= []).push(message)
+      else event.fold()
     }
   }
   const read = whileSwapping(target.session.sendSequenced(Page.getFrameTree())).pipe(

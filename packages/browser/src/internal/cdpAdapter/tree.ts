@@ -25,6 +25,7 @@ import {
   type DocumentEntry,
   dropOwnedCollectors,
   dropPendingWhere,
+  dropUnlisted,
   endConnections,
   endObligations,
   type FrameEntry,
@@ -37,6 +38,7 @@ import {
   type PageEntry,
   type RealmEntry,
   removeCloseRequest,
+  reportKept,
   restorePending,
   retireFrame,
   retireLeft,
@@ -78,7 +80,7 @@ const forgetNavigation = (state: State, navigation: NavigationEntry) => {
 /** Once no restore may be under way, attaches the frames held for one and drops what waited for restored frames. */
 export const releaseAfterTraversal = (state: State, page: PageEntry): void => {
   if (restorePending(state, page)) return
-  page.target.orphans = undefined
+  dropUnlisted(page.target)
   // A traversal that ended without a commit left the document it was to replace, which what was kept is then about
   const incoming = page.incoming
   if (incoming !== undefined) {
@@ -227,6 +229,8 @@ export const adoptPending = (state: State, frame: FrameEntry, document: Document
       HostBridge.flush(state, realm.target)
     })
   }
+  // What they logged, and what came behind it
+  reportKept(frame.page.target)
 }
 
 /** Where `frame` is an out-of-process frame's own, the button pressed in it is gone. */
