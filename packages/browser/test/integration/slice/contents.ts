@@ -2639,6 +2639,88 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("fails with a thrown Error's own name and message, an empty one too", () =>
+        Effect.gen(function*() {
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const evaluate = yield* evaluator(page)
+            const thrown = {
+              noMessage: () => {
+                throw new TypeError()
+              },
+              rejectedNoMessage: () =>
+                Promise.reject(new RangeError()),
+              nameNotIdentifier: () => {
+                throw Object.assign(new Error("boom"), { name: "My Error" })
+              },
+              nameNotIdentifierNoMessage: () => {
+                throw Object.assign(new Error(), { name: "My Error" })
+              },
+              emptyName: () => {
+                throw Object.assign(new Error("boom"), { name: "" })
+              },
+              prototypeName: () => {
+                class Failed extends Error {}
+                Failed.prototype.name = "FailedError"
+                throw new Failed("boom")
+              },
+              aggregate: () =>
+                Promise.any([]),
+              domException: () => {
+                throw new DOMException("", "AbortError")
+              },
+              multilineMessage: () => {
+                throw new Error("a\n    at b")
+              },
+              throwingName: () => {
+                throw Object.defineProperty(new Error("boom"), "name", {
+                  get: () => {
+                    throw new Error("no name")
+                  }
+                })
+              },
+              string: () => {
+                throw "TypeError"
+              },
+              // Chromium's description is cut at its first `: `
+              ...(name === "Chromium" ? {} : {
+                nameWithColon: () => {
+                  throw Object.assign(new Error("boom"), { name: "A: B" })
+                }
+              })
+            }
+            const read: Record<string, readonly [string, string]> = {}
+            const stacks: Record<string, Option.Option<string>> = {}
+            for (const [key, fn] of Object.entries(thrown)) {
+              const failure = reasonOf(yield* Effect.exit(evaluate(fn as () => unknown))) as unknown as Page.PageError
+              assert(failure.reason._tag === "EvaluationThrown", key)
+              read[key] = [failure.reason.exception.name, failure.reason.exception.message]
+              stacks[key] = failure.reason.exception.stack
+            }
+            // Each browser words it in its own way
+            const aggregateMessage = yield* evaluate(() =>
+              Promise.any([]).catch((error: Error) =>
+                error.message
+              )
+            )
+            assert.deepStrictEqual(read, {
+              noMessage: ["TypeError", ""],
+              rejectedNoMessage: ["RangeError", ""],
+              nameNotIdentifier: ["My Error", "boom"],
+              nameNotIdentifierNoMessage: ["My Error", ""],
+              emptyName: ["Error", "boom"],
+              prototypeName: ["FailedError", "boom"],
+              aggregate: ["AggregateError", aggregateMessage],
+              domException: ["AbortError", ""],
+              multilineMessage: ["Error", "a\n    at b"],
+              throwingName: ["Error", "boom"],
+              string: ["Error", "TypeError"],
+              ...(name === "Chromium" ? {} : { nameWithColon: ["A: B", "boom"] })
+            })
+            assert.isTrue(Option.isSome(stacks["prototypeName"]!))
+          }))
+        }), timeout)
+
       it.effect(
         "fails with a thrown Error's stack, written as V8 writes it, and with no stack for a thrown string",
         () =>
@@ -3401,22 +3483,16 @@ register(function (self, n) {
               42
             )
             assert.strictEqual(String(number), `JSHandle(${number.realm} 42)`)
-            const text = yield* page.evaluateHandleInMainWorld(() =>
-              "hi"
-            )
+            const text = yield* page.evaluateHandleInMainWorld(() => "hi")
             assert.strictEqual(String(text), `JSHandle(${text.realm} "hi")`)
             const array = yield* page.evaluateHandleInMainWorld(() => [1, 2, 3])
             assert.strictEqual(String(array), `JSHandle(${array.realm} array)`)
-            const node = yield* page.evaluateHandleInMainWorld(() =>
-              document.querySelector("p")
-            )
+            const node = yield* page.evaluateHandleInMainWorld(() => document.querySelector("p"))
             assert.strictEqual(String(node), `JSHandle(${node.realm} node <p>)`)
             assert.strictEqual(String(secret), `JSHandle(${secret.realm} object)`)
             if (
               yield* isolatedRefused(
-                page.locator("#x").evaluateHandle((element) =>
-                  element
-                )
+                page.locator("#x").evaluateHandle((element) => element)
               )
             ) {
               return

@@ -17,6 +17,7 @@ import * as Serializer from "../src/internal/pageSerializer.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 import * as Serialization from "../src/internal/serialization.ts"
 import * as Utility from "../src/internal/webkitUtility.ts"
+import * as Reason from "../src/Reason.ts"
 import * as Target from "../src/Target.ts"
 
 const runtime = (evaluate: Adapter.AdapterConnection["evaluate"]) =>
@@ -946,6 +947,30 @@ describe("Evaluation.exception", () => {
   it("reads an object's name and message from the browser's text", () => {
     const read = thrown("Uncaught TypeError: boom", { type: "object" })
     assert.deepStrictEqual([read.name, read.message], ["TypeError", "boom"])
+  })
+
+  it("takes the name and message the adapter read from an Error, over the browser's text", () => {
+    const read = Evaluation.exception({
+      _tag: "Exception",
+      text: "Uncaught TypeError",
+      exception: { type: "error" },
+      stack: Option.none(),
+      error: { name: "TypeError", message: "" }
+    })
+    assert.deepStrictEqual([read.name, read.message], ["TypeError", ""])
+  })
+
+  it("reads a bare word of an object the adapter doesn't call an Error as the message", () => {
+    const read = thrown("TypeError", { type: "object" })
+    assert.deepStrictEqual([read.name, read.message], ["Error", "TypeError"])
+  })
+
+  it("prints an Error with no message as its name and the hint", () => {
+    const reason = new Reason.EvaluationThrown({
+      exception: { name: "TypeError", message: "", stack: Option.none() },
+      hint: "The function threw"
+    })
+    assert.strictEqual(reason.message, "TypeError (The function threw)")
   })
 })
 
