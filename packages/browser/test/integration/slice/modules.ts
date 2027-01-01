@@ -3854,7 +3854,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
         )
       }
 
-      if (name === "Chromium") {
+      if (name === "Chromium" || name === "Firefox") {
         it.effect(
           "lists the dedicated worker of a page restored from the back/forward cache",
           () =>
@@ -3891,11 +3891,14 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const workers = yield* page.workers
               assert.lengthOf(workers, 1, "the restored page lists only its dedicated worker")
               assert.deepStrictEqual(yield* worker.closed, closed)
-              const gone = yield* Effect.flip(worker.evaluate(() => Reflect.get(self, "count")))
-              assert.strictEqual(gone._tag, "TargetGone", String(gone))
               const restored = workers[0]!
+              assert.strictEqual(restored.url, worker.url)
               assert.notStrictEqual(restored.realm, worker.realm)
-              assert.strictEqual(yield* restored.evaluate(() => Reflect.get(self, "count")), 42)
+              if (yield* supports("workers.evaluate")) {
+                const gone = yield* Effect.flip(worker.evaluate(() => Reflect.get(self, "count")))
+                assert.strictEqual(gone._tag, "TargetGone", String(gone))
+                assert.strictEqual(yield* restored.evaluate(() => Reflect.get(self, "count")), 42)
+              }
               assert.strictEqual((yield* other.closed)._tag, "RealmDestroyed")
               const forward = yield* page.forward()
               assert.strictEqual(Option.getOrThrow(forward)._tag, "Restored")
@@ -3905,7 +3908,9 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             }),
           timeout
         )
+      }
 
+      if (name === "Chromium") {
         it.effect(
           "restores a cross-site frame's dedicated worker and the worker it started",
           () =>

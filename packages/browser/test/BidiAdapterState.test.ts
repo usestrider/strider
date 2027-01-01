@@ -216,6 +216,8 @@ const restoring = Effect.fnUntraced(function*(options?: {
   readonly logged?: ReadonlyArray<Logged>
   /** What an iframe, F1, logged before the page was left; the restore announces its realm late. */
   readonly loggedInFrame?: ReadonlyArray<Logged>
+  /** The dedicated workers the page left running, by the realm that started each: the page's or its iframe F1's. */
+  readonly workers?: Readonly<Record<string, "R2" | "realm-of-F1">>
 }) {
   const observed = yield* Deferred.make<void>()
   const asked = yield* Deferred.make<void>()
@@ -226,6 +228,23 @@ const restoring = Effect.fnUntraced(function*(options?: {
     type: "window",
     origin: "http://past.example"
   })
+  const workerInfo = (realm: string, owners: ReadonlyArray<string>) => ({
+    realm,
+    type: "dedicated-worker",
+    origin: `http://past.example/${realm}.js`,
+    owners
+  })
+  /** The realms `script.getRealms` lists for a context: its window's, and the workers that window started. */
+  const realmsIn = (context: string) => {
+    const window = context === "C1" ? { ...realmOf(context), realm: "R2" } : realmOf(context)
+    return [
+      window,
+      ...Object.entries(options?.workers ?? {}).flatMap(([realm, owner]) =>
+        owner === window.realm ? [workerInfo(realm, [owner])] : []
+      )
+    ]
+  }
+  const realmsAsked: Array<string> = []
   const root = {
     key: undefined,
     send: (command: { method: string; params: { expression?: string; context?: string } }) => {
@@ -254,9 +273,18 @@ const restoring = Effect.fnUntraced(function*(options?: {
         ? (command.params as { root?: string }).root === "C2" && options?.otherTree !== undefined
           ? options.otherTree
           : Effect.andThen(Deferred.succeed(asked, undefined), Deferred.await(tree))
-        : Effect.succeed({
-          result: { realms: options?.loggedInFrame === undefined ? [realmOf(command.params.context!)] : [] },
-          received: 100
+        : Effect.sync(() => {
+          realmsAsked.push(command.params.context!)
+          return {
+            result: {
+              realms: options?.workers !== undefined
+                ? realmsIn(command.params.context!)
+                : options?.loggedInFrame === undefined
+                ? [realmOf(command.params.context!)]
+                : []
+            },
+            received: 100
+          }
         }),
     drainObserved: Deferred.await(observed)
   } as unknown as ProtocolClient.Session
@@ -305,6 +333,15 @@ const restoring = Effect.fnUntraced(function*(options?: {
       timestamp: 2
     }, 2)
   }
+  if (Object.values(options?.workers ?? {}).includes("realm-of-F1")) {
+    yield* event("browsingContext.contextCreated", info("F1", page.bidi), 3)
+    yield* event("script.realmCreated", realmOf("F1"), 3)
+  }
+  // Firefox 158 announces a worker still running just before its window, with no owner yet
+  for (const worker of Object.keys(options?.workers ?? {})) {
+    const announced = Schema.decodeUnknownSync(Script.RealmInfo)(workerInfo(worker, []))
+    yield* event("script.realmCreated", announced, 3)
+  }
   yield* event("script.realmCreated", { ...realmOf(page.bidi), realm: "R2" }, 3)
   if (options?.loggedInFrame === undefined) yield* event("script.realmCreated", realmOf("F1"), 4)
   // The traversal drains these events before reading location.href and the tree. Joining it waits for both.
@@ -313,6 +350,7 @@ const restoring = Effect.fnUntraced(function*(options?: {
     ...world,
     event,
     info,
+    realmsAsked,
     /** Waits until the restore has asked for the page's tree. */
     asked: Deferred.await(asked),
     /** Answers the tree, read at receive sequence 10, with the frames given. */
@@ -490,6 +528,121 @@ describe("BidiAdapter state", () => {
       )
       assert(committed?._tag === "DocumentCommitted" && committed.createdBy._tag === "Restored")
       assert.strictEqual(committed.createdBy.from, restore.document.id)
+    }))
+
+  /** The dedicated workers reported, each with what it was reported with. */
+  const reportedWorkers = (facts: ReadonlyArray<Adapter.Fact>) =>
+    facts.flatMap((fact) =>
+      fact._tag === "RealmAdded" && fact.kind._tag === "Worker" && fact.kind.worker._tag === "Dedicated"
+        ? [{ url: fact.kind.url, owner: fact.kind.worker.owner, page: fact.kind.page }]
+        : []
+    )
+
+  it.effect("reports the worker a restored page left running, with its owner and page", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring({ workers: { W1: "R2" } })
+      yield* restore.asked
+      assert.deepStrictEqual(reportedWorkers(restore.facts), [], "reported before its owner was known")
+      yield* restore.answer([])
+      const ended = yield* restore.restored
+      const owner = restore.state.realms.get("R2" as Script.Realm)!
+      assert.deepStrictEqual(reportedWorkers(restore.facts), [{
+        url: "http://past.example/W1.js",
+        owner: Option.some(owner.id),
+        page: Option.some(restore.page.id)
+      }])
+      assert.isBelow(
+        restore.facts.findIndex((fact) => fact._tag === "RealmAdded" && fact.kind._tag === "Worker"),
+        ended,
+        "the traversal ended before the page had its worker"
+      )
+      assert.deepStrictEqual(restore.realmsAsked.filter((context) => context === "C1"), ["C1"])
+    }))
+
+  it.effect("asks for no realms to restore a page that left no worker running", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring()
+      yield* restore.asked
+      yield* restore.answer([])
+      yield* restore.restored
+      assert.isFalse(restore.realmsAsked.includes("C1"))
+    }))
+
+  it.effect("puts no frame on a restored page's console messages while its worker runs", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring({ workers: { W1: "R2" } })
+      yield* restore.asked
+      yield* restore.event("log.entryAdded", logEntry("R2", "C1", ["console", "during", 5]), 9)
+      yield* restore.answer([])
+      yield* restore.restored
+      yield* restore.event("log.entryAdded", logEntry("R2", "C1", ["console", "after", 6]), 11)
+      assert.deepStrictEqual(
+        restore.facts.flatMap((fact) =>
+          fact._tag === "ConsoleMessage" ? [{ text: fact.message.text, frame: fact.message.frame }] : []
+        ),
+        [{ text: "during", frame: Option.none() }, { text: "after", frame: Option.none() }]
+      )
+    }))
+
+  it.effect("never reports a restored worker that ends before its owner is known", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring({ workers: { W1: "R2" } })
+      yield* restore.asked
+      yield* restore.event("script.realmDestroyed", { realm: "W1" }, 11)
+      yield* restore.answer([])
+      yield* restore.restored
+      assert.deepStrictEqual(reportedWorkers(restore.facts), [])
+      assert.isFalse(restore.state.realms.has("W1" as Script.Realm))
+    }))
+
+  it.effect("reports the worker a restored iframe left running once the iframe's realm is read", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring({ workers: { W1: "realm-of-F1" } })
+      yield* restore.asked
+      yield* restore.answer([restore.info("F1", "C1")])
+      yield* restore.restored
+      yield* restore.state.buffer.waitFor(() => restore.state.realms.has("W1" as Script.Realm) ? true : undefined)
+      yield* restore.state.buffer.flush
+      assert.deepStrictEqual(reportedWorkers(restore.facts), [{
+        url: "http://past.example/W1.js",
+        owner: Option.some(restore.state.realms.get("realm-of-F1" as Script.Realm)!.id),
+        page: Option.some(restore.page.id)
+      }])
+    }))
+
+  it.effect("reports a restored worker with its owner when an ordinary commit ends the restore", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring({ workers: { W1: "R2" } })
+      yield* restore.asked
+      yield* restore.event("browsingContext.navigationCommitted", {
+        context: restore.page.bidi,
+        navigation: "restore",
+        url: "http://past.example/",
+        timestamp: 3
+      }, 11)
+      yield* restore.state.buffer.waitFor(() => restore.state.realms.has("W1" as Script.Realm) ? true : undefined)
+      yield* restore.state.buffer.flush
+      assert.deepStrictEqual(reportedWorkers(restore.facts), [{
+        url: "http://past.example/W1.js",
+        owner: Option.some(restore.state.realms.get("R2" as Script.Realm)!.id),
+        page: Option.some(restore.page.id)
+      }])
+    }))
+
+  it.effect("reports a worker announced with no owner outside a restore at once", () =>
+    Effect.gen(function*() {
+      const { facts, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Kit.handlers<State.Event>()))
+      handlers.apply("script.realmCreated", {
+        realm: "W1",
+        type: "dedicated-worker",
+        origin: "http://past.example/W1.js",
+        owners: []
+      }, { state })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(reportedWorkers(facts), [
+        { url: "http://past.example/W1.js", owner: Option.none(), page: Option.none() }
+      ])
     }))
 
   for (const update of ["historyUpdated", "fragmentNavigated"] as const) {
