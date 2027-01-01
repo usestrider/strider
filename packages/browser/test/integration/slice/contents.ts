@@ -2306,7 +2306,7 @@ export const contents = (
             const bare = yield* thrown(page.evaluateInMainWorld(() =>
               (window as any).bare
             ))
-            // Both are read before either is checked, so a failure shows each that differs
+            // All are read before any is checked, so a failure shows each that differs
             assert.deepStrictEqual({
               // Each browser words its message its own way. A stack on Firefox means it reports these itself
               decode: decode === undefined

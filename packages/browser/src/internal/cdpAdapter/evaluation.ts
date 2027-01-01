@@ -778,7 +778,7 @@ const exceptionParts = (
       stack: description.startsWith(frameLine, message.end) ? Option.some(description) : Option.none()
     }
   }
-  const frames = stackStart(description, name, hint, callFrames, ownProperty("stack") !== undefined)
+  const frames = stackStart(description, name, hint, callFrames, exception.preview !== undefined)
   const head = description.slice(0, frames)
   const stack = frames < description.length ? Option.some(description) : Option.none()
   // An empty or non-string own message isn't in the description, so `head` is the bare name and must not split on `: `
@@ -1059,8 +1059,8 @@ const stackStart = (
       if (!matchesHint(end)) continue
       const tail = description.slice(firstFrame, end)
       const after = end + tail.length
-      // Without a preview of the error's own `stack`, frames must follow the repeat: one that ends the description
-      // can as well be lines a replaced `stack` repeats
+      // Without a preview of the error, as in an evaluation's reply, frames must follow the repeat: one that ends the
+      // description can as well be lines a replaced `stack` repeats. An uncaught exception's preview keeps it
       const followed = previewed
         ? after === description.length || description.startsWith(frameLine, after)
         : description.startsWith(frameLine, after) && v8FrameLine.test(description.slice(after + 1).split("\n", 1)[0]!)

@@ -23168,6 +23168,62 @@ it.effect("keeps Runtime.exceptionThrown stack only for error objects when CDP s
     )
   }).pipe(Effect.scoped))
 
+it.effect("takes repeated lines of an evaluation's Error as its message only where frames follow them", () =>
+  Effect.gen(function*() {
+    // An evaluation's reply describes the Error with no preview of it
+    let description = ""
+    const wire = {
+      ...session,
+      send: (command: { method: string }) =>
+        Effect.succeed(
+          command.method === "Runtime.callFunctionOn"
+            ? {
+              result: { type: "object", subtype: "error" },
+              exceptionDetails: {
+                exceptionId: 1,
+                text: "Uncaught",
+                lineNumber: 0,
+                columnNumber: 0,
+                exception: { type: "object", subtype: "error", className: "Error", description }
+              }
+            }
+            : {}
+        )
+    } as unknown as ProtocolClient.Session
+    const { state, target } = yield* withPage(wire)
+    const realm = Tree.addRealm(state, {
+      uniqueId: "repeated-lines",
+      contextId: 1,
+      target,
+      frame: undefined,
+      world: { _tag: "Main" },
+      origin: "http://127.0.0.1"
+    })
+    const read = Effect.fnUntraced(function*(thrown: string) {
+      description = thrown
+      const result = yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => {}",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      })
+      assert(result._tag === "Exception")
+      return result.error
+    })
+
+    // Lines that end the description, as from a replaced `stack`, are the stack
+    assert.deepStrictEqual(yield* read("TypeError: boom\n    at foo\n    at foo"), {
+      name: "TypeError",
+      message: "boom"
+    })
+    // Lines that frames follow, as from a message holding them, are the message
+    assert.deepStrictEqual(yield* read("Error: boom\n    at foo\n    at foo\n    at real (a.js:1:1)"), {
+      name: "Error",
+      message: "boom\n    at foo"
+    })
+  }).pipe(Effect.scoped))
+
 it.effect("separates Error message and stack boundaries across ownStack and repeated-tail shapes", () =>
   Effect.gen(function*() {
     const { facts, page, state, target } = yield* withPage()
@@ -23812,11 +23868,6 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       "E: boom\n    at real (a.js:1:1)",
       [{ name: "stack", type: "string", value: shorten(`Error\n    at foo (${"a".repeat(100)}.js:1:1)`) }]
     )
-    // 60. No `stack` preview, repeated lines ending the description, as from a replaced `stack` -> they are the stack
-    emit(60, "TypeError: boom\n    at foo\n    at foo", [], true)
-    // 61. No `stack` preview, repeated lines that frames follow, as from a message holding them -> the message
-    emit(61, "Error: boom\n    at foo\n    at foo\n    at real (a.js:1:1)", [], true)
-
     yield* state.buffer.flush
     const exceptions = facts
       .filter((fact) => fact._tag === "UncaughtException")
@@ -23881,9 +23932,7 @@ it.effect("separates Error message and stack boundaries across ownStack and repe
       ["Error", suffixMsg, true],
       ["A: B", "foo", true],
       ["A: B", "foo", true],
-      ["E", "boom", true],
-      ["TypeError", "boom", true],
-      ["Error", "boom\n    at foo", true]
+      ["E", "boom", true]
     ])
   }).pipe(Effect.scoped))
 
