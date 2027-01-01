@@ -1395,7 +1395,8 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   if (target.kind === "iframe") {
     // One that goes while still cached, as by moving to its parent's renderer during a restore, is never adopted: what
     // it said of its frames is kept with the rest of what the restore kept, marked as this session's. The session has
-    // ended, so of that only the start of a load that hasn't committed anywhere still counts (`restoreFrames`)
+    // ended, so of that only the start of the last load it started on the iframe still counts, as that of the move,
+    // and only while it is under way (`restoreFrames`)
     if (target.cached === true) {
       const heard = (target.heard?.splice(0) ?? []).flatMap((event) =>
         event.frame === undefined ? [] : [{ ...event, ended: target }]
@@ -1686,10 +1687,10 @@ export const restoreWorkers = (
  * attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
  * `unlisted` since the incoming document took over among them, contexts, and what the sessions kept for its cached
  * iframes heard are kept meanwhile, and folded in the order received once the tree's frames are listed. Of what an
- * ended session of an iframe heard, only the start of the iframe's load of another document is folded, and only where
- * that document hasn't committed on that session, nor the iframe any document on another since. The rest was about
- * documents that went with the session. The effect returned ends once the frames are listed, those attached inside them
- * included.
+ * ended session of an iframe heard, only the last start of the iframe's own load of another document is folded, as that
+ * of the move that ended the session, any earlier load being over. It folds only where that document hasn't committed
+ * on that session, nor the iframe any document on another since. The rest was about documents that went with the
+ * session. The effect returned ends once the frames are listed, those attached inside them included.
  */
 export const restoreFrames = (
   state: State,
@@ -1716,8 +1717,19 @@ export const restoreFrames = (
         each.document === undefined || each.document.initialBlank ? [] : [[each.frameId, each.owner] as const]
       )
     )
+    // The last load of another document each ended session started on its iframe. A move ends the session, so it is the
+    // move's: an earlier one is over, whether it committed or not. Picked before `underWay`, so that a later load that
+    // committed doesn't leave an earlier one in its place
+    const lastStarts = new Map(
+      kept.flatMap((event) =>
+        event.ended !== undefined && event.starts !== undefined && event.frame === event.ended.targetId
+          ? [[event.ended, event] as const]
+          : []
+      )
+    )
     // Whether the load an ended session started on its iframe is still under way. A commit of it on that session, or of
-    // any document on another, may have applied, or be kept too, as where the iframe's parent isn't listed yet
+    // any document on another, may have applied, or be among those the page's session holds, as where the iframe's
+    // parent isn't listed yet. Those an outer cached iframe's session holds aren't seen here: `adoptKept` adds them later
     const underWay = (ended: TargetEntry, loaderId: string) =>
       (showing.get(ended.targetId) ?? ended) === ended &&
       !kept.some((event) =>
@@ -1725,8 +1737,9 @@ export const restoreFrames = (
         (event.ended !== ended || event.commits === loaderId)
       )
     const events = kept
-      .filter(({ ended, frame, starts }) =>
-        ended === undefined || (starts !== undefined && frame === ended.targetId && underWay(ended, starts))
+      .filter((event) =>
+        event.ended === undefined ||
+        (lastStarts.get(event.ended) === event && underWay(event.ended, event.starts!))
       )
       .sort((a, b) => a.received - b.received)
     const dropped = new Set<Deferrable>()

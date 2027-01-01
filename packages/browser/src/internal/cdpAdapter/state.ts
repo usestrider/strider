@@ -968,7 +968,8 @@ export interface Deferrable {
   readonly attaches?: boolean | undefined
   /**
    * The session of a cached iframe that heard it and ended before the iframe was listed. Its documents went with it, so
-   * the event is folded only if it starts a load of the iframe that hasn't committed anywhere.
+   * the event is folded only if it is the last start of the iframe's load of another document the session heard, as the
+   * move that ended it is, and that load hasn't committed (`restoreFrames`).
    */
   readonly ended?: TargetEntry | undefined
 }
