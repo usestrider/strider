@@ -94,7 +94,8 @@ const announcementWait = 200
  * Firefox never announces a tab whose first document takes it over 100 ms to find. So a tab with no `contextCreated`
  * is given up on after a short wait and one more tree, with a warning, and isn't waited for again. A tab that was
  * announced and is held back, behind a blank tab's creation or as a possible preload, is waited for until the command
- * timeout or the operation's deadline, whichever is sooner.
+ * timeout or the operation's deadline, whichever is sooner. One Firefox refused to describe, as a tree listed it, is
+ * left with a warning, as only another tree tries again: the next change's does.
  */
 export const announced = (state: State, id: UserContext.Id): Effect.Effect<void> =>
   Effect.suspend(() => {
@@ -108,27 +109,28 @@ export const announced = (state: State, id: UserContext.Id): Effect.Effect<void>
       const tree = yield* settlePreloads(state)
       if (tree === undefined) return
       const listed = tree.contexts.filter((info) => info.userContext === context.bidi).map((info) => info.context)
-      const missing = () =>
+      const absent = () =>
         listed.filter((tab) =>
           !state.navigables.has(tab) && !destroyed.has(tab) && !state.unannounced.has(tab) &&
           !Windows.hidden(state, tab)
         )
+      // Listed by a tree and hidden, adding it failed: nothing tries again during this wait
+      const missing = () => absent().filter((tab) => !Preloads.isHidden(state, tab))
       // Neither in the model nor held back: no `contextCreated` of it has come
       const unannounced = () => missing().filter((tab) => !Preloads.isHeld(state, tab) && !Windows.tracks(state, tab))
-      const done = () =>
-        missing().length === 0 || context.removing || state.contexts.get(id) !== context ||
-          state.browserEnd !== undefined
-          ? true
-          : undefined
+      const over = () => context.removing || state.contexts.get(id) !== context || state.browserEnd !== undefined
+      const done = () => missing().length === 0 || over() ? true : undefined
+      const warn = (tabs: ReadonlyArray<string>) =>
+        Effect.logWarning(
+          `Stopped waiting for ${tabs.length === 1 ? "a tab" : `${tabs.length} tabs`} Firefox lists and hasn't ` +
+            "reported in full, so what the context's change adds or removes may not reach it",
+          tabs
+        )
       const giveUp = (tabs: ReadonlyArray<string>) =>
         Effect.suspend(() => {
           if (tabs.length === 0 || done() === true) return Effect.void
           for (const tab of tabs) state.unannounced.add(tab)
-          return Effect.logWarning(
-            `Stopped waiting for ${tabs.length === 1 ? "a tab" : `${tabs.length} tabs`} Firefox lists and hasn't ` +
-              "reported in full, so what the context's change adds or removes may not reach it",
-            tabs
-          )
+          return warn(tabs)
         })
       const clock = yield* BrowserClock.CurrentClock
       const deadline = yield* ProtocolClient.CommandDeadline
@@ -156,6 +158,9 @@ export const announced = (state: State, id: UserContext.Id): Effect.Effect<void>
         // The operation's own wait for its deadline may end this one first
         Effect.onInterrupt(() => left() <= 0 ? giveUp(missing()) : Effect.void)
       )
+      // Not remembered, so the next change's tree tries to add it again
+      const failed = absent().filter((tab) => Preloads.isHidden(state, tab))
+      if (failed.length > 0 && !over()) yield* warn(failed)
     }).pipe(Effect.ensuring(Effect.sync(() => void state.contextDestructions.delete(follow))))
   })
 
