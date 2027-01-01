@@ -1347,7 +1347,8 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     release: () => {
       disown()
       RestoredEvents.release(state, restoration.held)
-      if (RestoredWorkers.mayOwn(state, navigable)) state.buffer.later(RestoredWorkers.settle(state, navigable))
+      const workers = RestoredWorkers.heldFor(state, navigable)
+      if (workers.length > 0) state.buffer.later(RestoredWorkers.settle(state, navigable, workers))
       Deferred.doneUnsafe(released, Effect.void)
     },
     arrived: (realm: RealmEntry) => {

@@ -6,27 +6,30 @@
  *
  * Each held worker records the pages that may own it: those being restored as it was announced. A page is one until
  * its restore has ended and its realms, and its iframes', have been read, or it is gone. A worker none of them names
- * is reported with no owner.
+ * is forgotten, unreported, as no page or context would list it; realms read later that name its owner report it.
  */
 import * as Effect from "effect/Effect"
 import type * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
 import * as Preloads from "./preloads.ts"
-import type { NavigableEntry, State } from "./state.ts"
+import type { NavigableEntry, OwnerlessWorker, State } from "./state.ts"
 
 /** Whether a held worker may be `page`'s. */
 export const mayOwn = (state: State, page: NavigableEntry): boolean =>
   Array.from(state.ownerlessWorkers.values()).some((worker) => worker.candidates.has(page))
 
+/** The held workers that may be `page`'s. */
+export const heldFor = (state: State, page: NavigableEntry): ReadonlyArray<OwnerlessWorker> =>
+  Array.from(state.ownerlessWorkers.values()).filter((worker) => worker.candidates.has(page))
+
 /** Whether a worker announced with no owner is to be held, as a page being restored may turn out to own it. */
-export const hold = (state: State, info: Script.RealmInfo, received: number | undefined): boolean => {
+export const hold = (state: State, info: Script.RealmInfo): boolean => {
   if (info.type !== "dedicated-worker" || info.owners.length > 0) return false
-  // One announced again keeps its pages, and one whose last page has been ruled out is let through
-  const held = state.ownerlessWorkers.get(info.realm)
-  if (held !== undefined) return held.candidates.size > 0
+  // One announced again keeps its pages
+  if (state.ownerlessWorkers.has(info.realm)) return true
   const candidates = new Set(Array.from(state.navigables.values()).filter((each) => each.restoring !== undefined))
   if (candidates.size === 0) return false
-  state.ownerlessWorkers.set(info.realm, { info, received, candidates })
+  state.ownerlessWorkers.set(info.realm, { realm: info.realm, candidates })
   return true
 }
 
@@ -62,13 +65,18 @@ export const name = (
 }
 
 /**
- * Once a restoration has ended, reads what may still name the held workers' owners, then rules the page out. A worker
- * that leaves with no page that may own it is reported as announced, with no owner.
+ * Once a restoration has ended, reads what may still name the owners of the workers it held, then rules the page out
+ * for those. One left with no page that may own it is forgotten. Workers held since are a later traversal's.
  */
-export const settle = Effect.fnUntraced(function*(state: State, navigable: NavigableEntry) {
+export const settle = Effect.fnUntraced(function*(
+  state: State,
+  navigable: NavigableEntry,
+  workers: ReadonlyArray<OwnerlessWorker>
+) {
   // The restored frames' realms are being read, which name their workers
   yield* Preloads.awaitRealms(state, { _tag: "Browser" })
-  if (!mayOwn(state, navigable)) return
+  const held = () => workers.filter((worker) => state.ownerlessWorkers.get(worker.realm) === worker)
+  if (held().length === 0) return
   const announced = Array.from(state.realms.values()).some((realm) =>
     realm.navigable === navigable && !realm.ended && realm.world._tag === "Main"
   )
@@ -76,8 +84,9 @@ export const settle = Effect.fnUntraced(function*(state: State, navigable: Navig
   yield* state.buffer.run(() => {
     // Under a later traversal, whose end rules it out
     if (navigable.restoring !== undefined && !navigable.removed) return
-    for (const { candidates, info, received } of Array.from(state.ownerlessWorkers.values())) {
-      if (candidates.delete(navigable) && candidates.size === 0) Preloads.announce(state, info, received)
+    for (const { candidates, realm } of held()) {
+      candidates.delete(navigable)
+      if (candidates.size === 0) state.ownerlessWorkers.delete(realm)
     }
   })
 })

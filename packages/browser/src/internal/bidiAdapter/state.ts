@@ -266,6 +266,13 @@ export interface PastDocument {
   readonly urls: ReadonlySet<string>
 }
 
+/** A dedicated worker held until its owner is known (`restoredWorkers.ts`). */
+export interface OwnerlessWorker {
+  readonly realm: Script.Realm
+  /** The pages that may own it. */
+  readonly candidates: Set<NavigableEntry>
+}
+
 export interface DocumentEntry {
   readonly id: L1Target.DocumentId
   readonly navigable: NavigableEntry
@@ -679,15 +686,7 @@ export interface State extends Kit.Ending {
   /** Events about contexts not held, received while a page is restored: any page restored may own them. */
   readonly unknownEvents: Array<HeldEvent>
   /** The dedicated workers announced with no owner during a restore, until it is known (`restoredWorkers.ts`). */
-  readonly ownerlessWorkers: Map<
-    Script.Realm,
-    {
-      readonly info: Script.RealmInfo
-      readonly received: number | undefined
-      /** The pages that may own it. */
-      readonly candidates: Set<NavigableEntry>
-    }
-  >
+  readonly ownerlessWorkers: Map<Script.Realm, OwnerlessWorker>
   /** Set while held events are applied, which are not held again. */
   replaying: boolean
   /** The connection's one session, once the client is made: the fold never needs it. */

@@ -802,11 +802,10 @@ describe("BidiAdapter state", () => {
       assert.isDefined(other.restoring)
       Tree.removeNavigable(state, restore.page, new Target.PageClosed({ by: "script" }), "test")
       yield* state.buffer.flush
-      yield* state.buffer.waitFor(() => state.realms.has("W1" as Script.Realm) ? true : undefined)
+      yield* state.buffer.waitFor(() => state.ownerlessWorkers.size === 0 ? true : undefined)
       yield* state.buffer.flush
-      assert.deepStrictEqual(reportedWorkers(restore.facts), [
-        { url: "http://past.example/W1.js", owner: Option.none(), page: Option.none() }
-      ])
+      assert.deepStrictEqual(reportedWorkers(restore.facts), [])
+      assert.isFalse(state.realms.has("W1" as Script.Realm))
     }))
 
   it.effect("reports a restored worker with its owner when an ordinary commit ends the restore", () =>

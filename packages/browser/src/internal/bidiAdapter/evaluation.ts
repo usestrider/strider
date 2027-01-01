@@ -376,8 +376,8 @@ const holdMessage = (realm: RealmEntry, kind: MessageKind, fact: Adapter.Fact, k
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
-    .on(Script.realmCreated, (params, { state, received }) => {
-      if (state.realms.has(params.realm) || RestoredWorkers.hold(state, params, received)) return
+    .on(Script.realmCreated, (params, { state }) => {
+      if (state.realms.has(params.realm) || RestoredWorkers.hold(state, params)) return
       state.ownerlessWorkers.delete(params.realm)
       if (params.type === "window") {
         const navigable = navigableOf(state, params.context)
