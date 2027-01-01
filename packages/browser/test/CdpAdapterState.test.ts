@@ -26679,6 +26679,39 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("keeps the move pending when the tree arrives between the iframe's attach and commit", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "child",
+          loaderId: "moved",
+          url: moved,
+          navigationType: "differentDocument"
+        }, "kept-child")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
+        // The page has reported the frame, but its only document so far is the initial about:blank.
+        yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+        h.trees.current = tree()
+        yield* h.answerTree
+        const start = h.facts.slice(since).find((fact) => fact._tag === "NavigationStarted" && fact.url === moved)
+        if (start?._tag !== "NavigationStarted") return assert.fail("no pending navigation for the move")
+        const ended = () =>
+          h.facts.slice(since).filter((fact) => fact._tag === "NavigationEnded" && fact.navigation === start.navigation)
+        assert.strictEqual(ended().length, 0)
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "moved", moved), parentId: "T1" },
+          type: "Navigation"
+        })
+        yield* h.settle
+        assert.strictEqual(ended().length, 1)
+      })
+    ))
+
   /**
    * Restores the page, and while its frame tree is unanswered moves the iframe to the page's renderer: what the kept
    * session said is held, that session ends, and the page's session reports the new document.
