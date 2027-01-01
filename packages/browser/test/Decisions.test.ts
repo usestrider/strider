@@ -9,6 +9,7 @@ import {
   FileInput,
   FilePath,
   NetworkRequest,
+  NetworkResponse,
   type Page,
   Route,
   type UserContext
@@ -108,15 +109,30 @@ const routed = (
   const pause = Effect.fnUntraced(function*(
     page: Page.Page,
     url = "https://example.com/original",
-    method: NetworkRequest.NetworkRequest["method"] = requestBody === undefined ? "GET" : "POST"
+    method: NetworkRequest.NetworkRequest["method"] = requestBody === undefined ? "GET" : "POST",
+    phase: "request" | "response" = "request"
   ) {
     yield* send({
       _tag: "ObligationOpened",
       obligation: "request-contract" as Adapter.ObligationId,
       subject: {
         _tag: "PausedRequest",
-        phase: "request",
-        response: Option.none(),
+        phase,
+        response: phase === "request" ? Option.none() : Option.some(
+          new NetworkResponse.NetworkResponse({
+            hop: "Q1.0" as NetworkRequest.HopId,
+            url: url as NetworkRequest.NetworkRequest["url"],
+            status: 200 as NetworkResponse.StatusCode,
+            statusText: "OK",
+            httpVersion: Option.none(),
+            serverAddress: Option.none(),
+            securityDetails: Option.none(),
+            headerFields: [],
+            headers: Headers.empty,
+            servedBy: "network",
+            at: Adapter.now()
+          })
+        ),
         challenge: Option.none(),
         request: new NetworkRequest.NetworkRequest({
           hop: "Q1.0" as NetworkRequest.HopId,
@@ -603,18 +619,27 @@ describe("Route.fetch", () => {
       }))
   })
 
+  const proto = (): Record<string, string> => Object.fromEntries([["__proto__", "value"]])
   for (
-    const [tag, decide] of [
-      ["ContinueResponse", (headers: Record<string, string>) => Route.continueWith({ headers })],
-      ["Fulfill", (headers: Record<string, string>) => Route.fulfill(HttpServerResponse.text("ok", { headers }))]
+    const [tag, register] of [
+      [
+        "ContinueResponse",
+        (page: Page.Page) => page.route(original, () => Route.continueWith({ headers: proto() }), { phase: "response" })
+      ],
+      [
+        "Fulfill",
+        (page: Page.Page) =>
+          page.route(original, () => Route.fulfill(HttpServerResponse.text("ok", { headers: proto() })))
+      ]
     ] as const
   ) {
     it.effect(`keeps a header named __proto__ in a ${tag} decision`, () => {
       const fixture = routed()
       return Effect.gen(function*() {
         const page = yield* Browser.newPage()
-        yield* page.route(original, () => decide(Object.fromEntries([["__proto__", "value"]])))
-        const [decision] = yield* fixture.pause(page, original)
+        yield* register(page)
+        const phase = tag === "ContinueResponse" ? "response" : "request"
+        const [decision] = yield* fixture.pause(page, original, "GET", phase)
         assert(decision?._tag === tag)
         const headers = decision._tag === "Fulfill" ? decision.headers : Option.getOrThrow(decision.headers)
         assert.deepStrictEqual(Object.entries(headers).filter(([name]) => name === "__proto__"), [

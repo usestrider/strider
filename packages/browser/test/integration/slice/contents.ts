@@ -2040,6 +2040,14 @@ export const contents = (
             yield* page.goto(fixtureUrl(origin, `<script>window.secret = 42</script><p id="x">hello</p>`), {
               waitUntil: "load"
             })
+            // An own `__proto__` key arrives as data, and the object inherits nothing of it
+            const parsed = yield* page.evaluateInMainWorld(
+              () =>
+                JSON.parse(`{"__proto__": {"isAdmin": true}}`) as Record<string, unknown>
+            )
+            assert.deepStrictEqual(Object.keys(parsed), ["__proto__"])
+            assert.strictEqual(Object.getPrototypeOf(parsed), Object.prototype)
+            assert.isUndefined(parsed["isAdmin"])
             if (
               yield* isolatedRefused(page.evaluate(() =>
                 1
@@ -3373,9 +3381,7 @@ register(function (self, n) {
             )
             const missing = reasonOf(
               yield* Effect.exit(
-                page.locator("#nothing").evaluate((element) =>
-                  element.id
-                )
+                page.locator("#nothing").evaluate((element) => element.id)
               )
             )
             assert.strictEqual((missing as unknown as Locator.LocatorError).reason._tag, "NoMatch")
@@ -3457,7 +3463,9 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
+                : page.evaluateInMainWorld(() =>
+                  (window as { flag?: boolean }).flag === true
+                )
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3530,8 +3538,7 @@ register(function (self, n) {
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
             yield* Expect.that(
               ready,
-              Condition.make("ready", (value: boolean) =>
-                value)
+              Condition.make("ready", (value: boolean) => value)
             ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),
