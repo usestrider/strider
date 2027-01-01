@@ -605,12 +605,31 @@ const keep = (state: State, target: TargetEntry) => {
   const kept: KeptFrame = {
     page,
     targetId: target.targetId,
-    parentFrameId: target.frame?.parent?.frameId,
+    ...parentage(state, target.frame),
     loaderId: target.under,
     url: urlLeft(state, page, target.under)
   }
   state.keptFrames.set(target.targetId, kept)
   askCached(state, page, target.under)
+}
+
+/**
+ * What holds an iframe's parent frame, as the frames say as they are left. A cross-site ancestor whose session ended
+ * first has given its frame back to its own parent, and is known by being kept.
+ */
+const parentage = (state: State, frame: FrameEntry | undefined) => {
+  const between: Array<string> = []
+  let ancestor = frame?.parent
+  while (ancestor?.parent !== undefined) {
+    if (ancestor.owner.targetId === ancestor.frameId || state.keptFrames.has(ancestor.frameId)) break
+    between.push(ancestor.frameId)
+    ancestor = ancestor.parent
+  }
+  return {
+    parentFrameId: frame?.parent?.frameId,
+    holderFrameId: ancestor?.parent === undefined ? undefined : ancestor.frameId,
+    between
+  }
 }
 
 /** The URL of the page's document of `loaderId`, or undefined where the page shows another by now. */
@@ -990,7 +1009,7 @@ const keepAttached = (state: State, target: TargetEntry, { loaderId, page }: Kep
     const kept: KeptFrame = {
       page,
       targetId: inside.targetId,
-      parentFrameId: inside.frame?.parent?.frameId,
+      ...parentage(state, inside.frame),
       loaderId,
       session: inside.session,
       target: inside,
@@ -1138,6 +1157,7 @@ const dropTargetState = (
       droppedCarried = true
     }
   }
+  if (target.kind === "iframe") Moving.lostHolder(state, target.targetId)
   // An out-of-process frame whose renderer crashed or detached moves back under its parent until it reloads
   const frame = target.kind === "iframe" ? target.frame : undefined
   if (frame !== undefined && !frame.removed && frame.parent !== undefined && frame.owner === target) {
@@ -1406,13 +1426,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
       ;(target.page?.restoring ?? target.page?.incoming)?.unlisted.push(...heard)
       // So that they fold rather than being kept again
       target.cached = false
-      if (reason.why === "detached" && target.kept !== undefined && !target.kept.page.ended) {
-        state.handedBackUnlisted.set(target.targetId, {
-          page: target.kept.page,
-          parent: target.kept.parentFrameId,
-          under: target.kept.loaderId
-        })
-      }
+      if (reason.why === "detached" && target.kept !== undefined) Moving.handedBackCached(state, target.kept)
     }
     if (target.kept !== undefined && state.keptFrames.get(target.targetId) === target.kept) {
       state.keptFrames.delete(target.targetId)

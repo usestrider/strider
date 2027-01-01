@@ -177,7 +177,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       )
     })
     .on(Page.frameDetached, function detached(params, event) {
-      if (params.reason !== "swap") Moving.removedUnlisted(event.state, params.frameId)
+      if (params.reason !== "swap") Moving.removed(event.state, params.frameId)
       if (keepUntilRestored(params, event, detached, { frame: params.frameId })) return
       const { state, received } = event
       const frame = state.frames.get(params.frameId)

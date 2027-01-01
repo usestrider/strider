@@ -224,6 +224,13 @@ export interface KeptFrame {
   readonly page: PageEntry
   readonly targetId: string
   readonly parentFrameId: string | undefined
+  /**
+   * The frame of the iframe whose session owns that parent, or none where the page's session does. The parent can be
+   * a same-site frame, which nothing else records while the page is cached.
+   */
+  readonly holderFrameId: string | undefined
+  /** The same-site frames from the parent up to the holder's frame or the page's, both left out. */
+  readonly between: ReadonlyArray<string>
   /** The loader of the page's document the iframe is in. */
   readonly loaderId: string | undefined
   /** That document's URL as it was last left. Unknown where the page showed another by then. */
