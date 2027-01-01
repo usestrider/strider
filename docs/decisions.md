@@ -1296,6 +1296,16 @@ releases follow the same rule, each under five seconds of its own, a viewport's 
 has no deadline to stop waiting at, so a silent browser would otherwise hold it for `CommandTimeout` per
 declaration.
 
+A page that doesn't answer, as one with a dialog open, costs the removal of a declaration, binding, WebSocket route,
+or observation one command timeout in all, not one for each command it holds. What is left runs on. The init script
+CDP adds in place of the one being removed is waited for until the target or connection ends: added after its reply
+was given up on, it would be removed again, and the removal of the old one would then leave the page without the
+scripts that stay. Other commands only wait past the caller, so that a reply Chromium never sends holds no lock for the
+page's life; a removal left unanswered is sent again by the next write. One wait is kept
+because a dialog is usually decided at once, and the removal has then happened when `remove` returns. Rejected: no
+wait for such a page, a separate timeout for each command, and waiting without limit for every command left
+running.
+
 Rejected: retaining an expired protocol deadline for release; waiting for a fresh full cleanup budget inside
 every ordinary operation; cancelling restoration when the caller stops waiting; discarding release failures;
 and returning borrowed-context rollback as confirmed while browser restoration is still pending.

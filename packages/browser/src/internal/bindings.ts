@@ -288,7 +288,9 @@ const evaluateIn = (
   runtime: Runtime.Runtime,
   owner: Model.PageEntry,
   document: Target.DocumentId,
-  functionDeclaration: () => string
+  functionDeclaration: () => string,
+  kind?: "removal",
+  failure?: string
 ) => {
   const adapter = runtime.model.adapter
   const call = adapter.realm(document, { _tag: "Main" }).pipe(
@@ -306,7 +308,7 @@ const evaluateIn = (
     )
   )
   // A page that is closing takes the binding with it, so its answer needn't be waited for
-  return runtime.model.inPage(owner, call)
+  return runtime.model.inPage(owner, call, kind, failure)
 }
 
 const documentsIn = (state: Model.PageState): ReadonlyArray<Target.DocumentId> => [
@@ -775,7 +777,11 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       ? Effect.map(context.state.get, (state) => state.pages)
       : Effect.succeed([page])
     /** Runs a function in each of one page's documents. */
-    const inDocumentsOf = Effect.fnUntraced(function*(owner: Model.PageEntry, functionDeclaration: () => string) {
+    const inDocumentsOf = Effect.fnUntraced(function*(
+      owner: Model.PageEntry,
+      functionDeclaration: () => string,
+      kind?: "removal"
+    ) {
       // A page still opening, such as a tab adopted by this operation, has documents the model doesn't hold yet,
       // and the init script registered meanwhile doesn't run in them: wait for it to open, as evaluation does.
       yield* Runtime.openState(owner, record.id).pipe(BrowserClock.until(record.budget.at), Effect.ignore)
@@ -784,16 +790,17 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         for (const document of documentsIn(yield* owner.state.get)) {
           if (visited.has(document)) continue
           visited.add(document)
-          yield* evaluateIn(runtime, owner, document, functionDeclaration)
+          yield* evaluateIn(runtime, owner, document, functionDeclaration, kind, removalFailed)
         }
       })
       yield* visit
       // A frame's document can have the init script before the model lists it: bring in what the browser has sent,
       // and visit what that adds. Only after the first visit, so that a page that doesn't answer is waited for once.
-      yield* runtime.model.inPage(owner, adapter.settled(owner.id, Option.none()))
+      yield* runtime.model.inPage(owner, adapter.settled(owner.id, Option.none()), kind, removalFailed)
       yield* visit
     })
     const removal = `() => { ${keyOf(token)}?.remove() }`
+    const removalFailed = `Binding "${name}" removal failed`
     const cleanup = Effect.gen(function*() {
       if (!live) return
       live = false
@@ -806,8 +813,8 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       )
       // Each page on its own, so that one that doesn't answer leaves the others to lose the function
       const removeFrom = (owner: Model.PageEntry) =>
-        inDocumentsOf(owner, () => removal).pipe(
-          Effect.catchCause((cause) => Handlers.report(`Binding "${name}" removal failed`, cause))
+        inDocumentsOf(owner, () => removal, "removal").pipe(
+          Effect.catchCause((cause) => Handlers.report(removalFailed, cause))
         )
       // One page at a time, as Firefox can take some 40 ms longer to answer several pages asked at once. Those with
       // a dialog open come last and together, so that several cost one timeout.

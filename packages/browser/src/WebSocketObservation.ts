@@ -152,6 +152,10 @@ export const isWebSocketObservationError = (value: unknown): value is WebSocketO
  * `NetworkConnectionUnobserved`, since the script no longer reports it and the socket itself may still be open.
  * A document opened while it is being removed isn't watched once it is.
  *
+ * A page that doesn't answer, as one with a dialog open on it, is waited for one command timeout
+ * (`Protocol.CommandTimeout`, 30 seconds by default) at most, and `remove` returns. The page's own `WebSocket` is
+ * restored once it answers.
+ *
  * **Example** (Watching a page's WebSockets for a while)
  *
  * ```ts import.meta.vitest
