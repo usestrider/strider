@@ -4,6 +4,7 @@ import { type Browser, NetworkConnection, type Page, type WebSocketRoute } from 
 import * as Effect from "effect/Effect"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import * as Stream from "effect/Stream"
 import { site } from "../adapter/harness.ts"
 import { framed } from "./framed.ts"
 import { leaveFromPage } from "./leaveFromPage.ts"
@@ -230,8 +231,18 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
           const page = yield* newPage
           yield* page.routeWebSocket("**/ws", answering("routed"), consent)
           yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
-          yield* page.evaluateInMainWorld(() => {
+          // Chromium also delivers an unrouted socket opened here to a kept observation.
+          const observe = name === "Chromium"
+          if (observe) yield* page.observeWebSockets(consent)
+          yield* page.evaluateInMainWorld((observe) => {
             addEventListener("pageshow", () => {
+              if (observe) {
+                const watched = new WebSocket(`ws://${location.host}/ws-early`)
+                ;(window as any).watched = new Promise<WebSocket>((resolve) => {
+                  watched.onopen = () => resolve(watched)
+                  watched.onmessage = () => watched.close()
+                })
+              }
               ;(window as any).early = new Promise<string>((resolve) => {
                 const socket = new WebSocket(`ws://${location.host}/ws`)
                 socket.onopen = () => socket.send("ping")
@@ -239,9 +250,21 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
                 setTimeout(resolve, 2000, "no answer")
               })
             })
-          })
+          }, observe)
           yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+          const observed = observe ? yield* reportOf(page, "/ws-early") : undefined
           yield* back(page)
+          if (observed !== undefined) {
+            const frames = yield* (yield* observed).frames
+            yield* page.evaluateInMainWorld(async () => {
+              const socket: WebSocket = await (window as any).watched
+              socket.send("ping")
+            })
+            assert.deepStrictEqual((yield* Stream.runCollect(frames)).map((frame) => frame.direction), [
+              "sent",
+              "received"
+            ])
+          }
           assert.strictEqual(
             yield* page.evaluateInMainWorld(() => (window as any).early as Promise<string>),
             "got routed"
@@ -250,6 +273,39 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
 
       // Only Chromium runs an init script in workers
       if (name === "Chromium") {
+        it.effect("a restored worker and its child stay native when neither started with a route", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            yield* page.routeWebSocket("**/ws", answering("page"), consent)
+            yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() =>
+              new Promise<void>((resolve) => {
+                const child = URL.createObjectURL(new Blob(["postMessage('ready')"]))
+                const code = `self.child = new Worker(${
+                  JSON.stringify(child)
+                }); child.onmessage = () => postMessage("ready")`
+                const parent = new Worker(URL.createObjectURL(new Blob([code])))
+                ;(window as any).parentWorker = parent
+                parent.onmessage = () => resolve()
+              })
+            )
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            yield* page.context.routeWebSocket("**/ws", answering("late"), { ...consent, workers: true })
+            yield* back(page)
+            const workers = yield* page.workers
+            assert.strictEqual(workers.length, 2)
+            for (const worker of workers) {
+              assert.deepStrictEqual(
+                yield* worker.evaluate(() => [
+                  String(WebSocket).includes("[native code]"),
+                  Object.getOwnPropertyNames(globalThis).filter((name) => name.startsWith("__strider_ws_")).length
+                ]),
+                [true, 0]
+              )
+            }
+          }).pipe(Effect.scoped))
+
         it.effect("a restored dedicated worker loses its old sockets and a route removed while cached", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
