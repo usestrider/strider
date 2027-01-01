@@ -30,8 +30,8 @@
  * `getRealms` (or whose frame's lookup failed) and whose destruction is recorded in post-tree events
  * (`script.realmDestroyed` or `browsingContext.contextDestroyed` of their frame or an ancestor) are seeded at the
  * rooted tree's receive sequence so their post-tree events replay through their recorded lifetime before destruction
- * removes them. A snapshot has its current state only: a dedicated worker started while it was hidden is
- * missing, as `getRealms` by context reports window realms. A rebuild from the tree takes any held context's live
+ * removes them. A snapshot has its current state only: a dedicated worker started while it was hidden and still
+ * running is among the realms `getRealms` lists for its frame, but is missing where that is refused. A rebuild from the tree takes any held context's live
  * window realms as `Unsupported` fallback, adds it from that tree, and queries `script.getRealms` concurrently for each
  * added context (`realmsOf`), tracking pending realm queries so `HostBridge.prepare` waits for covered queries and
  * any realm destroyed while the lookup is pending isn't revived. A tab that took a preload when Firefox made no next
@@ -48,6 +48,7 @@ import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as BrowsingContext from "../../bidi-protocol/BrowsingContext.ts"
 import * as Script from "../../bidi-protocol/Script.ts"
+import type * as Protocol from "../../protocol/Protocol.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Declarations from "../declarations.ts"
 import * as SetupWait from "../setupWait.ts"
@@ -899,13 +900,14 @@ export const take = (state: State, context: string): Map<string, Array<Script.Re
  * Folds the realms of contexts a rebuild from the tree added, by concurrent sequenced `script.getRealms` for each,
  * falling back to `fallback` only on `Protocol.Unsupported`, skipping realms already present or destroyed while the
  * lookup is pending. Registers pending realm-query tracking synchronously so callers like `HostBridge.prepare` can
- * wait via `awaitRealms`.
+ * wait via `awaitRealms`. Fails only where the session ends: any other failure of a context's lookup leaves out that
+ * context's realms alone.
  */
-export const realmsOf = (
+export const readRealms = (
   state: State,
   contexts: ReadonlyArray<string>,
   fallback?: ReadonlyMap<string, ReadonlyArray<Script.RealmInfo>>
-): Effect.Effect<void> => {
+): Effect.Effect<void, Protocol.ProtocolError> => {
   const preloads = of(state)
   const pending: PendingRealms = {
     contexts: new Set(contexts),
@@ -933,6 +935,7 @@ export const realmsOf = (
             })
           ),
           Effect.catch((error) => {
+            if (error.reason._tag === "SessionEnded") return Effect.fail(error)
             if (error.reason._tag !== "Unsupported") return Effect.void
             const realms = fallback?.get(context)
             if (realms === undefined || realms.length === 0) return Effect.void
@@ -946,8 +949,7 @@ export const realmsOf = (
                 }
               })
             })
-          }),
-          Effect.ignore
+          })
         ),
       { concurrency: "unbounded", discard: true }
     )
@@ -958,6 +960,13 @@ export const realmsOf = (
     }))
   )
 }
+
+/** `readRealms` for a caller that runs it in the background, where the session's end is reported elsewhere. */
+export const realmsOf = (
+  state: State,
+  contexts: ReadonlyArray<string>,
+  fallback?: ReadonlyMap<string, ReadonlyArray<Script.RealmInfo>>
+): Effect.Effect<void> => Effect.ignore(readRealms(state, contexts, fallback))
 
 /**
  * Waits for any pending `realmsOf` queries covering `scope` (or all pending queries for browser scope) so host-bridge

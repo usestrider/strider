@@ -847,6 +847,8 @@ describe("BidiAdapter state", () => {
   it.effect("reports a worker announced with no owner outside a restore at once", () =>
     Effect.gen(function*() {
       const { facts, state } = yield* withPage()
+      // Connected
+      state.adopting = false
       const handlers = Contexts.register(Evaluation.register(Kit.handlers<State.Event>()))
       handlers.apply("script.realmCreated", {
         realm: "W1",
@@ -2371,6 +2373,24 @@ describe("BidiAdapter state", () => {
             fact._tag === "DocumentCommitted" && fact.navigable === id ? [fact.createdBy._tag] : []
           ),
           ["Adopted"]
+        )
+      }))
+
+    it.effect("lists the worker a hidden preload's snapshot names", () =>
+      Effect.gen(function*() {
+        const { event, facts, realms, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* tree(["C1"], 2)
+        yield* event("browsingContext.contextCreated", info("P2"), 3)
+        yield* tree(["C1", "P1"], 4)
+        yield* tree([info("P1")], 5)
+        const worker = { type: "dedicated-worker", realm: "W1", origin: "null", owners: ["R1"] }
+        yield* realms({ P1: [windowRealm("R1"), worker] }, 6)
+        assert.deepStrictEqual(
+          facts.flatMap((fact) =>
+            fact._tag === "RealmAdded" && fact.kind._tag === "Worker" ? [Option.isSome(fact.kind.page)] : []
+          ),
+          [true]
         )
       }))
 
