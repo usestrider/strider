@@ -687,6 +687,30 @@ describe("BidiAdapter state", () => {
       }])
     }))
 
+  it.effect("lets a held worker go when the only page that could own it closes during the restore", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring({ workers: { W1: "R2" }, otherTraversal: Effect.never })
+      yield* restore.asked
+      const { state } = restore
+      const other = Tree.addNavigable(state, {
+        context: "C2" as BrowsingContext.BrowsingContext,
+        userContext: "default",
+        originalOpener: null,
+        url: "about:blank"
+      }, false)!
+      // It goes back after the worker was announced, so the worker isn't its own
+      yield* Effect.forkChild(Navigation.traverse(state, other.id, -1))
+      yield* Effect.yieldNow
+      assert.isDefined(other.restoring)
+      Tree.removeNavigable(state, restore.page, new Target.PageClosed({ by: "script" }), "test")
+      yield* state.buffer.flush
+      yield* state.buffer.waitFor(() => state.realms.has("W1" as Script.Realm) ? true : undefined)
+      yield* state.buffer.flush
+      assert.deepStrictEqual(reportedWorkers(restore.facts), [
+        { url: "http://past.example/W1.js", owner: Option.none(), page: Option.none() }
+      ])
+    }))
+
   it.effect("reports a restored worker with its owner when an ordinary commit ends the restore", () =>
     Effect.gen(function*() {
       const restore = yield* restoring({ workers: { W1: "R2" } })
