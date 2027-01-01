@@ -1233,9 +1233,10 @@ export interface ReadonlyLocator
  *
  * With `inViewport` enabled, an action scrolls when no viewport fragment remains or an ancestor scroller
  * wholly clips the target, including scrollers in parent documents. Non-scrollable clipping alone does not scroll.
- * A pointer action whose target is in view but covered, as by a fixed header, scrolls it with the next alignment
- * of `end`, `center`, `start`, instantly, and checks again; a cover no alignment escapes fails with `Covered` at the
- * deadline, and a parent document's element over an iframe scrolls nothing. With an explicit `position`, the scrolls
+ * A pointer action whose target is in view but covered, as by a fixed header, scrolls it instantly and checks
+ * again: the first time to the first of the alignments `end`, `center`, and `start` where the pointer would hit it, or
+ * to `end` if all three positions are covered, and after that to the next of the three in turn. A cover no alignment escapes fails
+ * with `Covered` at the deadline, and a parent document's element over an iframe scrolls nothing. With an explicit `position`, the scrolls
  * move the point rather than the element: a point outside the visible part of the viewport or of an ancestor whose
  * scrolling moves it is scrolled to the centre of that part, even when the element is partly in view, and a covered
  * point is aligned at the edges and centre in turn. Disabling `receivesPointer` preserves the scrolling for clipping;
