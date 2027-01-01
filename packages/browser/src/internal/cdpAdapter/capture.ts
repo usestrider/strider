@@ -157,7 +157,8 @@ const originFromEdge = (
     const devicePixels = fromOrigin / scale
     // An axis that scrolls to negative offsets goes no further than the origin, give or take a pixel of snapping
     if (devicePixels > 1.5) return 0
-    // The CSS values are 32-bit floats, so their error grows with the distance scrolled
+    // The CSS values are 32-bit floats, so their error grows with the distance scrolled: millions of pixels from the
+    // edge, the result can be up to about a pixel off
     const tolerance = Math.min(0.5, 0.01 + Math.abs(devicePixels) * 2 ** -22)
     return Math.max(0, Math.ceil(fromEdge - devicePixels - tolerance)) * scale
   }

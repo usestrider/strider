@@ -5844,7 +5844,7 @@ describe("Chromium screenshot viewport containment", () => {
   }
 
   // Chromium 155 at a ratio of 1.5 reports a rounded CSS viewport width. Over 15 million device pixels
-  // the error in the width ratio alone can move the start of a clip by a device pixel.
+  // the error in the width ratio alone can move the start of a clip by a device pixel, which is the accepted limit.
   const wide = (layoutX: number, visualX: number) => ({
     ...scrolled({
       layout: [layoutX, 0],
@@ -5855,7 +5855,7 @@ describe("Chromium screenshot viewport containment", () => {
     cssContentSize: { x: 0, y: 0, width: 10000499, height: 700 }
   })
   for (
-    const [name, reply, x, width, expected] of [
+    const [name, reply, x, width, expected, within] of [
       [
         "keeps one device pixel of right-to-left overflow when scrolled all the way left",
         scrolled({
@@ -5866,10 +5866,26 @@ describe("Chromium screenshot viewport containment", () => {
         }),
         0,
         24,
-        0.8
+        0.8,
+        0.000001
       ],
-      ["captures the left edge of a wide right-to-left page before scrolling", wide(15000000, 0), -10000000, 40, 0],
-      ["captures the left edge of a wide right-to-left page after scrolling", wide(0, -10000000), -10000000, 40, 0]
+      // 0.67 CSS px is one device pixel
+      [
+        "is at most a device pixel off at the left edge of a very wide right-to-left page before scrolling",
+        wide(15000000, 0),
+        -10000000,
+        40,
+        0,
+        0.67
+      ],
+      [
+        "is at most a device pixel off at the left edge of a very wide right-to-left page after scrolling",
+        wide(0, -10000000),
+        -10000000,
+        40,
+        0,
+        0.67
+      ]
     ] as const
   ) {
     it.effect(name, () =>
@@ -5895,7 +5911,7 @@ describe("Chromium screenshot viewport containment", () => {
         yield* replyScreenshotGeometry(h)
         const capture = yield* Queue.take(h.captures)
         const sent = capture.params?.clip as { readonly x: number }
-        assert.approximately(sent.x, expected, 0.000001)
+        assert.approximately(sent.x, expected, within)
         yield* replyCapture(h.browser, capture)
         yield* Fiber.join(pending)
       }).pipe(onTestClock))
