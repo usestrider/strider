@@ -197,11 +197,12 @@ describe("Firefox capture during document replacement", () => {
               const resized = Effect.fnUntraced(function*(
                 end: number,
                 height: number,
-                format: "png" | "jpeg" | "webp"
+                format: "png" | "jpeg" | "webp",
+                y = 550
               ) {
                 yield* page.setContent(square)
                 const command = yield* holdNext("browsingContext.captureScreenshot")
-                const area = { clip: rect(10, 550, 10, height) }
+                const area = { clip: rect(10, y, 10, height) }
                 const capture = yield* Effect.forkChild(
                   format === "png" ? page.screenshot({ area }) : page.screenshot({ area, format, quality: 90 })
                 )
@@ -217,6 +218,8 @@ describe("Firefox capture during document replacement", () => {
               }
               assert.deepStrictEqual(painted(yield* resized(570, 40, "png")), { rows: 40, painted: 20 })
               assert.deepStrictEqual(painted(yield* resized(700, 100, "png")), { rows: 100, painted: 100 })
+              // Only half a pixel was on the page when measured, but Firefox can now capture all 40 rows.
+              assert.deepStrictEqual(painted(yield* resized(700, 40, "png", 599.5)), { rows: 40, painted: 40 })
               // Shrunk to above the clip, Firefox refuses it, as it misses the document
               assert.deepStrictEqual(painted(yield* resized(500, 40, "png")), { rows: 40, painted: 0 })
               const jpeg = yield* resized(570, 40, "jpeg")
