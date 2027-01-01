@@ -562,7 +562,9 @@ export const commit = (
   origin: string,
   createdBy: Adapter.DocumentCreatedBy,
   navigation: string | undefined,
-  evidence: string
+  evidence: string,
+  /** Whether the document is one restored from the back/forward cache (`DocumentEntry.restored`). */
+  restored?: boolean
 ): DocumentEntry => {
   // Frames a restored page has created already are the committing document's
   const kept = navigable.restoring?.created
@@ -584,6 +586,7 @@ export const commit = (
     startUrl: (navigation === undefined ? undefined : state.navigations.get(navigation)?.url) ?? url,
     generation: 0,
     navigation,
+    restored,
     realms: new Set(),
     displaced: new Set(),
     displacedMain: false,
@@ -1173,7 +1176,8 @@ const addFrames = (
   held: ReadonlyArray<HeldEvent>,
   ended: ReadonlySet<string>
 ) => {
-  // Those not held yet came back with the page: one the page has added since is held already
+  // A frame not held yet counts as restored with the page. One a restored frame has just added can be among them, which
+  // does no harm: its context id is new, so the page has reported nothing of it
   const known = new Set(state.navigables.keys())
   for (const child of tree?.result.contexts[0]?.children ?? []) addTree(state, child, true, navigable.bidi, ended)
   for (const [context, frame] of state.navigables) {

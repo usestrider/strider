@@ -327,23 +327,25 @@ const ownUrl = <F extends { readonly url: string }>(frame: F): F =>
   introduced.test(frame.url) ? { ...frame, url: "" } : frame
 
 /**
- * What tells a message from others of its kind: the fields Firefox sends the same each time it sends it. A console
- * call's text and arguments aren't among them, since Firefox renders an object as it is when it sends the call.
+ * What tells a message from others of its kind: the fields Firefox sends the same each time it sends it, the
+ * timestamp kept whole so that only messages of one millisecond can share a key. A console call's text and arguments
+ * aren't among them, since Firefox renders an object as it is when it sends the call.
  */
 const messageKey = (params: Log.Entry): string =>
-  messageId([
-    params.source.context,
-    params.timestamp,
-    params.level,
-    "method" in params ? params.method : "",
-    params.type === "javascript" ? params.text : "",
-    params.stackTrace?.callFrames.map((frame) => [
-      frame.url,
-      frame.functionName,
-      frame.lineNumber,
-      frame.columnNumber
-    ]) ?? []
-  ])
+  `${params.timestamp} ${
+    messageId([
+      params.source.context,
+      params.level,
+      "method" in params ? params.method : "",
+      params.type === "javascript" ? params.text : "",
+      params.stackTrace?.callFrames.map((frame) => [
+        frame.url,
+        frame.functionName,
+        frame.lineNumber,
+        frame.columnNumber
+      ]) ?? []
+    ])
+  }`
 
 /**
  * Records a live realm's message for its page and says whether to report it. A pending realm's is held with what

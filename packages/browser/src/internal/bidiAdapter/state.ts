@@ -287,8 +287,9 @@ export interface DocumentEntry {
   /** Realms retired by `NoSuchFrame` while a same-origin replacement main realm was pending. */
   readonly displaced: Set<DisplacedRealm>
   /**
-   * Whether it is a frame's document that a page restored from the back/forward cache brought back, so that Firefox
-   * sends its window messages it has reported.
+   * Whether a restore from the back/forward cache brought it back, so that a realm joining it may be sent messages the
+   * page has reported: the restored page's own document, or that of a frame not yet held when the restored page's tree
+   * was added, which can be one a restored frame has just added.
    */
   restored?: boolean | undefined
   /** Whether a main realm of this document was displaced (replacement evidence on commit). */
