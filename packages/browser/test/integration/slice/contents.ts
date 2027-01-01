@@ -8085,6 +8085,28 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
+        it.effect("reports nothing again restoring the older of two entries at one URL", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const shown = fixtureUrl(
+              origin,
+              `<body><script>console.log("load"); setTimeout(() => { throw new Error("thrown") }, 0)</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* visit(page, shown)
+              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              yield* visit(page, shown)
+              yield* page.back({ waitUntil: "load" })
+              yield* restore(page)
+
+              assert.deepStrictEqual(yield* reported(page), {
+                console: ["load", "load"],
+                exceptions: ["thrown", "thrown", "after"]
+              })
+            }))
+          }), timeout)
+
         it.effect("reports once what a restored page's iframes log and throw as they are shown", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
@@ -8165,28 +8187,6 @@ document.getElementById("form").addEventListener("submit", (event) => {
               }))
             }), timeout)
         }
-
-        it.effect("reports nothing again restoring the older of two entries at one URL", () =>
-          Effect.gen(function*() {
-            const { origin } = yield* site
-            const shown = fixtureUrl(
-              origin,
-              `<body><script>console.log("load"); setTimeout(() => { throw new Error("thrown") }, 0)</script>`
-            )
-            yield* Effect.scoped(Effect.gen(function*() {
-              const page = yield* SharedContext.newPage
-              yield* visit(page, shown)
-              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
-              yield* visit(page, shown)
-              yield* page.back({ waitUntil: "load" })
-              yield* restore(page)
-
-              assert.deepStrictEqual(yield* reported(page), {
-                console: ["load", "load"],
-                exceptions: ["thrown", "thrown", "after"]
-              })
-            }))
-          }), timeout)
 
         it.effect("lists a restored page's frames, nested ones too, as back() and forward() return", () =>
           Effect.gen(function*() {
