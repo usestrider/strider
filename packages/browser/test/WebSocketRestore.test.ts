@@ -132,3 +132,36 @@ for (const kind of ["route", "observation"] as const) {
     )
   })
 }
+
+it.effect("a restored observation acknowledges lifecycle reports even for sockets from the old realm", () => {
+  const page = restoring("unused")
+  const acknowledgements: Array<string> = []
+  return harness(
+    (getBridge, emit) =>
+      Effect.gen(function*() {
+        const target = yield* Browser.newPage()
+        yield* register(target, "observation")
+        yield* page.restore(emit, "restored")
+        const realm = Target.RealmId.make("restored")
+        const bridge = getBridge()
+        for (let i = 0; i < 64; i++) {
+          const payload = JSON.stringify({ token: bridge.token, type: "socketClosed", id: String(i) })
+          assert.isTrue(
+            bridge.receive(realm, Effect.succeed(payload), { _tag: "Frame", page: target.id, frame: target.id }, {
+              isAlive: () => true
+            })
+          )
+        }
+        yield* settle
+        assert.lengthOf(acknowledgements, 1)
+        assert.include(acknowledgements[0]!, "\"count\":64")
+      }),
+    (realm, call) => {
+      if (call.functionDeclaration.includes("\"type\":\"observedLifecycle\"")) {
+        acknowledgements.push(call.functionDeclaration)
+      }
+      return page.evaluate(realm, call)
+    },
+    { realm: page.realm, capture: false }
+  )
+})
