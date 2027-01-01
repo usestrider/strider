@@ -72,6 +72,7 @@ export const screenshot = Effect.fnUntraced(
       }
     }
     let imageSize: BrowsingContext.ImageSize | undefined
+    let outside: Outside | undefined
     if (css && view !== undefined) {
       const area = cssArea(view, origin, box)
       if (area === null) {
@@ -80,19 +81,189 @@ export const screenshot = Effect.fnUntraced(
       box = area.box
       imageSize = area.imageSize
     }
-    const { data } = yield* state.send(BrowsingContext.captureScreenshot({
+    if (clip !== undefined && view !== undefined) {
+      const scale = css ? 1 : view[4]
+      if (origin === "document") outside = outsideDocument(view, clip, scale)
+      if (!css) box = deviceBox(view, origin, box!, outside !== undefined)
+    }
+    if (outside !== undefined && outside.nothing && !outside.pixels) {
+      return yield* Effect.fail(refusedArea("an area of at least one pixel", "it misses the page"))
+    }
+    if (outside !== undefined && Math.max(outside.width, outside.height) > maxSide) {
+      return yield* Effect.fail(refusedArea(
+        "an area this browser can capture",
+        `the image would be ${outside.width} by ${outside.height} pixels, and Firefox takes at most ${maxSide} a side`
+      ))
+    }
+    // A part to be completed is captured as PNG, whatever was asked for, so nothing is lost before the encoding
+    const format = outside === undefined ? options.format : "png"
+    const capture = state.send(BrowsingContext.captureScreenshot({
       context: navigable.bidi,
       origin,
       format: {
-        type: `image/${options.format}`,
-        ...(Option.isSome(options.quality) ? { quality: options.quality.value / 100 } : {})
+        type: `image/${format}`,
+        ...(outside === undefined && Option.isSome(options.quality) ? { quality: options.quality.value / 100 } : {})
       },
       ...(box === undefined ? {} : { clip: { type: "box", ...box } }),
       ...(imageSize === undefined ? {} : { imageSize })
-    })).pipe(CaptureGuard.native, Effect.mapError(captureError), gone)
-    return yield* Kit.decodeBase64(data, "browsingContext.captureScreenshot")
+    }))
+    if (outside === undefined) {
+      const { data } = yield* capture.pipe(CaptureGuard.native, Effect.mapError(captureError), gone)
+      return yield* Kit.decodeBase64(data, "browsingContext.captureScreenshot")
+    }
+    const part = outside.nothing ? null : (yield* capture.pipe(Effect.mapError(captureError), gone)).data
+    // The last reply of the capture, so a document replaced before it invalidates the capture
+    const result = yield* state.send(Script.callFunction({
+      functionDeclaration: completeImage,
+      target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
+      arguments: [
+        part === null ? { type: "null" } : { type: "string", value: part },
+        { type: "number", value: outside.width },
+        { type: "number", value: outside.height },
+        { type: "number", value: outside.left },
+        { type: "number", value: outside.top },
+        { type: "string", value: `image/${options.format}` },
+        Option.isSome(options.quality) ? { type: "number", value: options.quality.value / 100 } : { type: "null" }
+      ],
+      awaitPromise: true,
+      resultOwnership: "none"
+    })).pipe(CaptureGuard.native, Effect.mapError(Kit.protocolError), gone)
+    if (result.type === "exception") {
+      return yield* Effect.fail(refusedArea(
+        "an area this browser can capture",
+        `Firefox couldn't make an image of ${outside.width} by ${outside.height} pixels: ${result.exceptionDetails.text}`
+      ))
+    }
+    if (result.result.type === "null") {
+      return yield* Effect.fail(refusedArea(
+        "an area within the document",
+        "the Firefox preference privacy.resistFingerprinting scrambles what a canvas reads, which completing an " +
+          "image past the document's edge needs; turn it off, or keep the area inside the document"
+      ))
+    }
+    if (result.result.type !== "string") {
+      return yield* Effect.fail(Kit.undecodable("script.callFunction", "the completed image"))
+    }
+    const url = result.result.value
+    return yield* Kit.decodeBase64(url.slice(url.indexOf(",") + 1), "script.callFunction")
   }
 )
+
+/** The most pixels Firefox takes along an image's side. */
+const maxSide = 65535
+
+const refusedArea = (expected: string, hint: string): Adapter.AdapterError =>
+  new Adapter.AdapterError({ reason: new Reason.InvalidInput({ input: "area", expected, hint }) })
+
+/**
+ * The image to give for a clip that reaches past the document: its size in pixels, and where in it the part on the
+ * page starts.
+ */
+type Outside = {
+  readonly width: number
+  readonly height: number
+  readonly left: number
+  readonly top: number
+  /** Whether the clip misses the document altogether. */
+  readonly nothing: boolean
+  /** Whether both of the clip's sides round to at least one pixel. */
+  readonly pixels: boolean
+}
+
+/** The whole pixels Firefox makes of `length`: it truncates, here with an allowance for floating-point error. */
+const wholePixels = (length: number, scale: number): number => Math.floor(length * scale + 1e-4)
+
+/**
+ * How to complete a document capture of `clip`, which Firefox cuts to the root element's scroll size: `undefined`
+ * where the cut loses no pixel, or the clip or that size leaves it to Firefox.
+ */
+const outsideDocument = (view: View, clip: Box, scale: number): Outside | undefined => {
+  const [, , , , , scrollWidth, scrollHeight] = view
+  if (scrollWidth === null || scrollHeight === null || !(clip.width > 0 && clip.height > 0)) return undefined
+  const x = Math.max(0, clip.x)
+  const y = Math.max(0, clip.y)
+  const insideWidth = Math.min(scrollWidth, clip.x + clip.width) - x
+  const insideHeight = Math.min(scrollHeight, clip.y + clip.height) - y
+  const nothing = !(insideWidth > 0 && insideHeight > 0)
+  const width = wholePixels(clip.width, scale)
+  const height = wholePixels(clip.height, scale)
+  if (!nothing && wholePixels(insideWidth, scale) === width && wholePixels(insideHeight, scale) === height) {
+    return undefined
+  }
+  return {
+    width: Math.max(1, width),
+    height: Math.max(1, height),
+    left: Math.round((x - clip.x) * scale),
+    top: Math.round((y - clip.y) * scale),
+    nothing,
+    pixels: Math.round(clip.width * scale) >= 1 && Math.round(clip.height * scale) >= 1
+  }
+}
+
+/**
+ * A device-scale capture's clip. Firefox answers a side under one device pixel with no image at all, so such a side
+ * of the part on the page is widened to one, moved inward where that would cross the captured area's edge. With
+ * `cut`, the clip is cut to that area in any case.
+ */
+const deviceBox = (view: View, origin: "document" | "viewport", box: Box, cut: boolean): Box => {
+  const [, , innerWidth, innerHeight, ratio, scrollWidth, scrollHeight] = view
+  const areaWidth = origin === "viewport" ? Math.round(innerWidth) : scrollWidth
+  const areaHeight = origin === "viewport" ? Math.round(innerHeight) : scrollHeight
+  if (areaWidth === null || areaHeight === null) return box
+  const x = Math.max(0, box.x)
+  const y = Math.max(0, box.y)
+  const width = Math.min(areaWidth, box.x + box.width) - x
+  const height = Math.min(areaHeight, box.y + box.height) - y
+  if (!(width > 0 && height > 0)) return box
+  if (!cut && width * ratio >= 1 && height * ratio >= 1) return box
+  const [left, wide] = deviceSide(x, width, areaWidth, ratio)
+  const [top, high] = deviceSide(y, height, areaHeight, ratio)
+  return { x: left, y: top, width: wide, height: high }
+}
+
+/** One side of a device-scale clip, as its start and length, widened where it is under one device pixel. */
+const deviceSide = (start: number, length: number, areaEnd: number, ratio: number): readonly [number, number] => {
+  if (length * ratio >= 1) return [start, length]
+  // A little over one device pixel, as Firefox's arithmetic can make exactly one fall short. Firefox starts a capture
+  // at a whole CSS pixel, so the side moves inward to the last one with a device pixel left before the edge
+  const least = 1.001 / ratio
+  return [Math.max(0, Math.min(start, Math.floor(areaEnd - 1 / ratio + 1e-9))), least]
+}
+
+/**
+ * Draws a PNG onto a transparent canvas and has Firefox encode that, as a `data:` URL: `null` where
+ * `privacy.resistFingerprinting` scrambles what a canvas reads. It runs in Strider's sandbox, whose globals the
+ * page can't replace, and reads the encoded blob with `FileReader`, as the sandbox can't read a page's
+ * `ArrayBuffer`.
+ */
+const completeImage = `async (part, width, height, left, top, type, quality) => {
+  const probe = new OffscreenCanvas(16, 16).getContext("2d")
+  probe.fillStyle = "rgb(17, 51, 85)"
+  probe.fillRect(0, 0, 16, 16)
+  const read = probe.getImageData(0, 0, 16, 16).data
+  for (let at = 0; at < read.length; at += 4) {
+    if (read[at] !== 17 || read[at + 1] !== 51 || read[at + 2] !== 85 || read[at + 3] !== 255) return null
+  }
+  const canvas = new OffscreenCanvas(width, height)
+  const context = canvas.getContext("2d")
+  if (part !== null) {
+    const bytes = Uint8Array.from(atob(part), (character) => character.charCodeAt(0))
+    const image = await createImageBitmap(new Blob([bytes], { type: "image/png" }))
+    context.drawImage(
+      image,
+      Math.max(0, Math.min(left, width - image.width)),
+      Math.max(0, Math.min(top, height - image.height))
+    )
+    image.close()
+  }
+  const blob = await canvas.convertToBlob(quality === null ? { type } : { type, quality })
+  return await new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(blob)
+  })
+}`
 
 /**
  * A capture's failure: Firefox's refusal of an image wider or taller than it can take (65535 pixels) is the

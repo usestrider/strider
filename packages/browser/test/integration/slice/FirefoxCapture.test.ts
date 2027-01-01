@@ -147,6 +147,18 @@ describe("Firefox capture during document replacement", () => {
           assert.deepStrictEqual(yield* size(495), yield* size(10))
         }).pipe(Effect.scoped, Effect.provide(firefoxLayer())), timeout)
 
+      it.effect("refuses to complete an image too large for Firefox to make", () =>
+        Effect.gen(function*() {
+          const page = yield* Browser.newPage()
+          yield* page.setContent(square)
+          // Past the side Firefox takes, and within it but past what a canvas holds
+          for (const clip of [rect(-10, 0, 70_000, 10), rect(-10, 0, 60_000, 60_000)]) {
+            const error = yield* Effect.flip(page.screenshot({ area: { clip } }))
+            assert(Page.isPageError(error))
+            assert.deepInclude(error.reason, { _tag: "InvalidInput", input: "area" })
+          }
+        }).pipe(Effect.scoped, Effect.provide(firefoxLayer())), timeout)
+
       it.effect(
         "refuses to complete a clip while privacy.resistFingerprinting scrambles canvases",
         () =>
