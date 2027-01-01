@@ -26696,6 +26696,14 @@ describe("CDP frames of a page the back/forward cache restores", () => {
             url: to,
             navigationType: "differentDocument"
           })
+        // The next load replaced this one and committed before the move even started.
+        yield* start("replaced", `${child}replaced`)
+        yield* said("Network.loadingFailed", {
+          requestId: "replaced",
+          type: "Document",
+          timestamp: 1,
+          errorText: "net::ERR_ABORTED"
+        })
         yield* start("earlier", `${child}earlier`)
         yield* said("Page.frameNavigated", {
           frame: { ...frameInfo("child", "earlier", `${child}earlier`), parentId: "T1" },
@@ -26715,6 +26723,16 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           url: `${child}within`,
           navigationType: "sameDocument"
         })
+        // A request blocked by the document's policy ended without a commit.
+        yield* start("blocked", `${child}blocked`)
+        yield* said("Network.loadingFailed", {
+          requestId: "blocked",
+          type: "Document",
+          timestamp: 2,
+          errorText: "",
+          blockedReason: "csp"
+        })
+        yield* said("Page.frameStoppedLoading", { frameId: "child" })
         yield* start("moved", moved)
         yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
         yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
