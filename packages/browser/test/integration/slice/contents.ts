@@ -8780,7 +8780,11 @@ document.getElementById("form").addEventListener("submit", (event) => {
               const handle = yield* frame.evaluateHandle(() => ({ where: location.origin }))
               assert.deepStrictEqual(yield* handle.read, { where: crossSite })
             } else {
-              const refused = reasonOf(yield* Effect.exit(frame.evaluateHandle(() => location.origin)))
+              const refused = reasonOf(
+                yield* Effect.exit(frame.evaluateHandle(() =>
+                  location.origin
+                ))
+              )
               assert.deepInclude(refused?.reason as object, { _tag: "Unsupported", capability: "isolatedWorlds" })
             }
             // The root's id gives the page's own frame
