@@ -847,6 +847,8 @@ describe("BidiAdapter state", () => {
   it.effect("reports a worker announced with no owner outside a restore at once", () =>
     Effect.gen(function*() {
       const { facts, state } = yield* withPage()
+      // Connected
+      state.adopting = false
       const handlers = Contexts.register(Evaluation.register(Kit.handlers<State.Event>()))
       handlers.apply("script.realmCreated", {
         realm: "W1",

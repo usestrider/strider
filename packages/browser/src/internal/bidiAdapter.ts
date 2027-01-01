@@ -43,6 +43,7 @@ import * as Input from "./bidiAdapter/input.ts"
 import * as Navigation from "./bidiAdapter/navigation.ts"
 import * as Network from "./bidiAdapter/network.ts"
 import * as Obligations from "./bidiAdapter/obligations.ts"
+import * as OwnerlessWorkers from "./bidiAdapter/ownerlessWorkers.ts"
 import * as Preloads from "./bidiAdapter/preloads.ts"
 import * as State from "./bidiAdapter/state.ts"
 import * as Storage from "./bidiAdapter/storage.ts"
@@ -657,6 +658,7 @@ export const connect = Effect.fnUntraced(
         Tree.reconcile(state, tree, blanks)
         state.adopting = false
       })
+      yield* OwnerlessWorkers.adopt(state)
       if (options.ownership === "launched" && options.allowSystemAccess === true) {
         const access = yield* SystemAccess.check(state, version)
         state.systemAccess = access.scripts

@@ -203,66 +203,65 @@ describe("the dedicated workers pages already had when BiDi connects", () => {
    * Connects to a browser with two tabs, which announces `workers` on subscribing as Firefox does: before the windows,
    * with no owner. `script.getRealms` lists, for a context, its window and the workers `owned` there.
    */
-  const connect = (options: {
+  const connect = Effect.fnUntraced(function*(options: {
     readonly workers?: ReadonlyArray<string>
     readonly owned?: Readonly<Record<string, ReadonlyArray<string>>>
     readonly refused?: string
     /** Ends while the realms are being read. */
     readonly ends?: string
-  }) =>
-    Effect.gen(function*() {
-      const browser = yield* makeBrowser
-      const facts: Array<Adapter.Fact> = []
-      const asked: Array<string> = []
-      const owned = options.owned ?? {}
-      const event = (method: string, params: unknown) => browser.receive({ type: "event", method, params })
-      yield* Effect.gen(function*() {
-        while (true) {
-          const command = yield* browser.next
-          const reply = (result: unknown) => browser.receive({ type: "success", id: command.id, result })
-          if (command.method === "session.subscribe") {
-            for (const context of contexts) yield* event("browsingContext.contextCreated", info(context))
-            for (const each of options.workers ?? []) yield* event("script.realmCreated", worker(each, []))
-            for (const context of contexts) yield* event("script.realmCreated", windowRealm(context))
-          }
-          if (command.method === "script.getRealms") {
-            const context = String(command.params!.context)
-            asked.push(context)
-            if (context === options.refused) {
-              yield* browser.receive({ type: "error", id: command.id, error: "unknown error", message: "refused" })
-              continue
-            }
-            const listed = owned[context] ?? []
-            if (options.ends !== undefined && listed.includes(options.ends)) {
-              yield* event("script.realmDestroyed", { realm: options.ends })
-            }
-            yield* reply({
-              realms: [windowRealm(context), ...listed.map((each) => worker(each, [`realm-of-${context}`]))]
-            })
+  }) {
+    const browser = yield* makeBrowser
+    const facts: Array<Adapter.Fact> = []
+    const asked: Array<string> = []
+    const owned = options.owned ?? {}
+    const event = (method: string, params: unknown) => browser.receive({ type: "event", method, params })
+    yield* Effect.gen(function*() {
+      while (true) {
+        const command = yield* browser.next
+        const reply = (result: unknown) => browser.receive({ type: "success", id: command.id, result })
+        if (command.method === "session.subscribe") {
+          for (const context of contexts) yield* event("browsingContext.contextCreated", info(context))
+          for (const each of options.workers ?? []) yield* event("script.realmCreated", worker(each, []))
+          for (const context of contexts) yield* event("script.realmCreated", windowRealm(context))
+        }
+        if (command.method === "script.getRealms") {
+          const context = String(command.params!.context)
+          asked.push(context)
+          if (context === options.refused) {
+            yield* browser.receive({ type: "error", id: command.id, error: "unknown error", message: "refused" })
             continue
           }
-          yield* reply(
-            command.method === "browsingContext.getTree"
-              ? { contexts: contexts.map(info) }
-              : command.method === "browser.getUserContexts"
-              ? { userContexts: [{ userContext: "default" }] }
-              : results[command.method] ?? {}
-          )
+          const listed = owned[context] ?? []
+          if (options.ends !== undefined && listed.includes(options.ends)) {
+            yield* event("script.realmDestroyed", { realm: options.ends })
+          }
+          yield* reply({
+            realms: [windowRealm(context), ...listed.map((each) => worker(each, [`realm-of-${context}`]))]
+          })
+          continue
         }
-      }).pipe(Effect.forkScoped)
-      const connection = yield* BidiAdapter.connect(browser.transport, {
-        ownership: "attached",
-        sink: (fact) => Effect.sync(() => void facts.push(fact))
-      })
-      /** The workers reported, each with whether a page was named. */
-      const reported = () =>
-        facts.flatMap((fact) =>
-          fact._tag === "RealmAdded" && fact.kind._tag === "Worker"
-            ? [[String(fact.kind.url).slice("http://past.example/".length), Option.isSome(fact.kind.page)]]
-            : []
+        yield* reply(
+          command.method === "browsingContext.getTree"
+            ? { contexts: contexts.map(info) }
+            : command.method === "browser.getUserContexts"
+            ? { userContexts: [{ userContext: "default" }] }
+            : results[command.method] ?? {}
         )
-      return { connection, browser, event, facts, asked, reported }
+      }
+    }).pipe(Effect.forkScoped)
+    const connection = yield* BidiAdapter.connect(browser.transport, {
+      ownership: "attached",
+      sink: (fact) => Effect.sync(() => void facts.push(fact))
     })
+    /** The workers reported, each with whether a page was named. */
+    const reported = () =>
+      facts.flatMap((fact) =>
+        fact._tag === "RealmAdded" && fact.kind._tag === "Worker"
+          ? [[String(fact.kind.url).slice("http://past.example/".length), Option.isSome(fact.kind.page)]]
+          : []
+      )
+    return { connection, browser, event, facts, asked, reported }
+  })
 
   it.effect("are listed under their pages once connected", () =>
     Effect.gen(function*() {

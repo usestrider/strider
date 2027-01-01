@@ -23,8 +23,8 @@ import * as WorldNames from "../worldNames.ts"
 import * as Cleanup from "./cleanup.ts"
 import { applyCache } from "./declare.ts"
 import { errorPage, errorText, handedOffScheme, intended, opensDataType, originOf } from "./mapping.ts"
+import * as OwnerlessWorkers from "./ownerlessWorkers.ts"
 import * as RestoredEvents from "./restoredEvents.ts"
-import * as RestoredWorkers from "./restoredWorkers.ts"
 import {
   type CacheHold,
   type Event,
@@ -1347,8 +1347,8 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     release: () => {
       disown()
       RestoredEvents.release(state, restoration.held)
-      const workers = RestoredWorkers.heldFor(state, navigable)
-      if (workers.length > 0) state.buffer.later(RestoredWorkers.settle(state, navigable, workers))
+      const workers = OwnerlessWorkers.heldFor(state, navigable)
+      if (workers.length > 0) state.buffer.later(OwnerlessWorkers.settle(state, navigable, workers))
       Deferred.doneUnsafe(released, Effect.void)
     },
     arrived: (realm: RealmEntry) => {

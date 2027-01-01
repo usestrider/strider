@@ -324,7 +324,8 @@ export const layerConfig = (
  * `endpoint` is Firefox's remote agent, as `--remote-debugging-port` starts it (`ws://127.0.0.1:9222`); `/session`
  * is added when the URL has no path. The connection starts a WebDriver BiDi session and ends it when the layer's
  * scope closes. Pages and contexts that were already open stay open. The connection needs a `WebSocketConstructor`,
- * such as `NodeSocket.layerWebSocketConstructor` from `@effect/platform-node`.
+ * such as `NodeSocket.layerWebSocketConstructor` from `@effect/platform-node`. The dedicated workers that open pages
+ * already had are listed once connected.
  *
  * **Gotchas**
  *
