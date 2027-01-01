@@ -3881,9 +3881,23 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               })
               assert.strictEqual(count, 42)
               const intervening = yield* BrowserWorker.next(page)
-              yield* leaveFromPage(page, fixtureUrl(origin, "<script>window.other = new Worker('/worker.js')</script>"))
+              const replyUrl = `/script?js=${encodeURIComponent("self.onmessage = () => self.postMessage(0)")}`
+              yield* leaveFromPage(
+                page,
+                fixtureUrl(origin, `<script>window.other = new Worker(${JSON.stringify(replyUrl)})</script>`)
+              )
               const other = yield* intervening
               const closed = yield* worker.closed
+              // Firefox may not keep a page left while its worker is still loading, which the page going forward needs
+              yield* page.evaluateInMainWorld(() => {
+                const other = Reflect.get(window, "other") as Worker
+                return new Promise<number>((resolve) => {
+                  other.addEventListener("message", (event: MessageEvent<number>) => resolve(event.data), {
+                    once: true
+                  })
+                  other.postMessage(0)
+                })
+              })
 
               const back = yield* page.back()
               assert.strictEqual(Option.getOrThrow(back)._tag, "Restored")
