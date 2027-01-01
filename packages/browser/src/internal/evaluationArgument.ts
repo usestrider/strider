@@ -59,3 +59,9 @@ export const decoder = String.raw`((BigIntType, DateType, RegExpType, SetType, M
  */
 export const call = (fn: string): string =>
   `((fn, decode) => function(kinds, ...args) { const refs = args.slice(kinds.length); return Reflect.apply(fn, this, args.slice(0, kinds.length).map((arg, i) => kinds[i] === "v" ? decode(arg, refs) : arg)) })((${fn}), ${decoder})`
+
+/**
+ * Makes one argument in the realm from its encoded form, for a protocol that can't build every object itself. The
+ * handles and nodes nested in it are the arguments after it.
+ */
+export const make = `function(value, ...refs) { return (${decoder})(value, refs) }`
