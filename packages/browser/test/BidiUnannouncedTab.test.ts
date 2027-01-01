@@ -6,8 +6,10 @@
  */
 import { assert, describe, it } from "@effect/vitest"
 import { Browser, type UserContext } from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import * as BidiAdapter from "../src/internal/bidiAdapter.ts"
@@ -40,6 +42,7 @@ const firefox = Effect.gen(function*() {
   let fate: "announced" | "never" | "closed" = "announced"
   let owner = "U1"
   let trees = 0
+  const listedLate = yield* Deferred.make<void>()
   let preloads = 0
   /** The preload scripts registered, each with its channel's name, and those the late tab's document ran. */
   const registered = new Map<string, string | undefined>()
@@ -119,6 +122,7 @@ const firefox = Effect.gen(function*() {
         // Announced some time after a tree has listed it, so that asking for the tree alone isn't enough
         if (late === "due" && params.root === undefined) {
           trees++
+          yield* Deferred.succeed(listedLate, undefined)
           if (fate === "announced") {
             yield* Effect.sleep("20 millis").pipe(Effect.andThen(announceLate), Effect.forkDetach)
           } else if (fate === "closed") {
@@ -190,6 +194,8 @@ const firefox = Effect.gen(function*() {
     slowBlankTabs: (millis: number) => Effect.sync(() => void (blankTakes = millis)),
     /** The trees asked for while the late tab was open and unannounced. */
     trees: () => trees,
+    registeredCount: () => registered.size,
+    listedLate: Deferred.await(listedLate),
     announceLate,
     hideFromNextTree: Effect.sync(() => void (unlisted = true)),
     refused: () => refused,
@@ -401,3 +407,38 @@ describe("a tab Firefox lists and doesn't announce", () => {
       assert.isBelow(removed, 150)
     }))
 })
+
+it.live("replaces the clock script after an adjustment is interrupted waiting for a tab", () =>
+  Effect.gen(function*() {
+    const fake = yield* firefox
+    yield* Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const context = yield* browser.newContext()
+      yield* context.newPage
+      yield* context.clock.install({ mode: "controlled", at: "2026-01-01T09:00:00Z" })
+      const installed = fake.registeredCount()
+      yield* fake.openLateTab({ fate: "never" })
+      const adjusting = yield* Effect.forkScoped(context.clock.adjust("1 second"))
+      yield* fake.listedLate
+      yield* Fiber.interrupt(adjusting)
+      yield* fake.announceLate
+      yield* context.clock.adjust("1 second")
+      assert.strictEqual(fake.registeredCount(), installed)
+    }).pipe(Effect.scoped, Effect.provide(fake.layer))
+  }).pipe(Effect.scoped))
+
+it.live("unregisters an observation interrupted waiting for a tab while its scope stays open", () =>
+  Effect.gen(function*() {
+    const fake = yield* firefox
+    yield* Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const context = yield* browser.newContext()
+      yield* context.newPage
+      const before = fake.registeredCount()
+      yield* fake.openLateTab({ fate: "never" })
+      const observing = yield* Effect.forkScoped(context.observeWebSockets({ implementation: "script" }))
+      yield* fake.listedLate
+      yield* Fiber.interrupt(observing)
+      assert.strictEqual(fake.registeredCount(), before)
+    }).pipe(Effect.scoped, Effect.provide(fake.layer))
+  }).pipe(Effect.scoped))
