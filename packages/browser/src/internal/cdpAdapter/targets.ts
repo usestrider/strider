@@ -1352,7 +1352,7 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   }
   if (target.kind === "iframe") {
     // One that goes while still cached, as by moving to its parent's renderer during a restore, is never adopted: what
-    // it said of its frames is kept with the rest of what the restore kept, marked as this session's
+    // it said of its frames is kept with the rest of what the restore kept, marked as this session's, which has ended
     if (target.cached === true) {
       const heard = (target.heard?.splice(0) ?? []).flatMap((event) =>
         event.frame === undefined ? [] : [{ ...event, ended: target }]
@@ -1638,10 +1638,11 @@ export const restoreWorkers = (
  * its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it. Those
  * attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
  * `unlisted` since the incoming document took over among them, contexts, and what the sessions kept for its cached
- * iframes heard are kept meanwhile, and folded in the order received once the tree's frames are listed. What an ended
- * session of an iframe heard is dropped where the iframe has committed a document on another session since, as it was
- * about the document that commit replaced. The effect returned ends once the frames are listed, those attached inside
- * them included.
+ * iframes heard are kept meanwhile, and folded in the order received once the tree's frames are listed. Of what an
+ * ended session of an iframe heard, its commits are always dropped, as a commit adds a frame that isn't listed, owned by
+ * the session that said it. The rest is dropped where the iframe has committed a document on another session since, as
+ * it was about the document that commit replaced. The effect returned ends once the frames are listed, those attached
+ * inside them included.
  */
 export const restoreFrames = (
   state: State,
@@ -1672,7 +1673,7 @@ export const restoreFrames = (
       (showing.get(ended.targetId) ?? ended) !== ended ||
       kept.some((event) => event.ended !== ended && event.frame === ended.targetId && event.commits !== undefined)
     const events = kept
-      .filter((event) => event.ended === undefined || !movedOn(event.ended))
+      .filter((event) => event.ended === undefined || (event.commits === undefined && !movedOn(event.ended)))
       .sort((a, b) => a.received - b.received)
     const dropped = new Set<Deferrable>()
     // The tree says where a frame is, not how it got there, which only the frame's own events do
