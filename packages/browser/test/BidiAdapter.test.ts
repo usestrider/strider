@@ -8,6 +8,7 @@ import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import { TestClock } from "effect/testing"
+import type * as Adapter from "../src/internal/adapter.ts"
 import * as BidiAdapter from "../src/internal/bidiAdapter.ts"
 import * as Obligations from "../src/internal/bidiAdapter/obligations.ts"
 import { makeBrowser } from "./utils/FakeBrowser.ts"
@@ -172,4 +173,153 @@ describe("the content BiDi has of a fulfilled response", () => {
   it("is empty for an empty body, whatever its coding", () => {
     assert.deepStrictEqual(read({ "content-encoding": "gzip" }, new Uint8Array()), new Uint8Array())
   })
+})
+
+describe("the dedicated workers pages already had when BiDi connects", () => {
+  const contexts = ["C1", "C2"]
+  const info = (context: string) => ({
+    context,
+    parent: null,
+    url: `http://past.example/${context}`,
+    userContext: "default",
+    originalOpener: null,
+    clientWindow: "window",
+    children: []
+  })
+  const windowRealm = (context: string) => ({
+    realm: `realm-of-${context}`,
+    context,
+    type: "window",
+    origin: "http://past.example"
+  })
+  const worker = (realm: string, owners: ReadonlyArray<string>) => ({
+    realm,
+    type: "dedicated-worker",
+    origin: `http://past.example/${realm}.js`,
+    owners
+  })
+
+  /**
+   * Connects to a browser with two tabs, which announces `workers` on subscribing as Firefox does: before the windows,
+   * with no owner. `script.getRealms` lists, for a context, its window and the workers `owned` there.
+   */
+  const connect = (options: {
+    readonly workers?: ReadonlyArray<string>
+    readonly owned?: Readonly<Record<string, ReadonlyArray<string>>>
+    readonly refused?: string
+    /** Ends while the realms are being read. */
+    readonly ends?: string
+  }) =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const facts: Array<Adapter.Fact> = []
+      const asked: Array<string> = []
+      const owned = options.owned ?? {}
+      const event = (method: string, params: unknown) => browser.receive({ type: "event", method, params })
+      yield* Effect.gen(function*() {
+        while (true) {
+          const command = yield* browser.next
+          const reply = (result: unknown) => browser.receive({ type: "success", id: command.id, result })
+          if (command.method === "session.subscribe") {
+            for (const context of contexts) yield* event("browsingContext.contextCreated", info(context))
+            for (const each of options.workers ?? []) yield* event("script.realmCreated", worker(each, []))
+            for (const context of contexts) yield* event("script.realmCreated", windowRealm(context))
+          }
+          if (command.method === "script.getRealms") {
+            const context = String(command.params!.context)
+            asked.push(context)
+            if (context === options.refused) {
+              yield* browser.receive({ type: "error", id: command.id, error: "unknown error", message: "refused" })
+              continue
+            }
+            const listed = owned[context] ?? []
+            if (options.ends !== undefined && listed.includes(options.ends)) {
+              yield* event("script.realmDestroyed", { realm: options.ends })
+            }
+            yield* reply({
+              realms: [windowRealm(context), ...listed.map((each) => worker(each, [`realm-of-${context}`]))]
+            })
+            continue
+          }
+          yield* reply(
+            command.method === "browsingContext.getTree"
+              ? { contexts: contexts.map(info) }
+              : command.method === "browser.getUserContexts"
+              ? { userContexts: [{ userContext: "default" }] }
+              : results[command.method] ?? {}
+          )
+        }
+      }).pipe(Effect.forkScoped)
+      const connection = yield* BidiAdapter.connect(browser.transport, {
+        ownership: "attached",
+        sink: (fact) => Effect.sync(() => void facts.push(fact))
+      })
+      /** The workers reported, each with whether a page was named. */
+      const reported = () =>
+        facts.flatMap((fact) =>
+          fact._tag === "RealmAdded" && fact.kind._tag === "Worker"
+            ? [[String(fact.kind.url).slice("http://past.example/".length), Option.isSome(fact.kind.page)]]
+            : []
+        )
+      return { connection, browser, event, facts, asked, reported }
+    })
+
+  it.effect("are listed under their pages once connected", () =>
+    Effect.gen(function*() {
+      const { reported } = yield* connect({ workers: ["W1", "W2"], owned: { C1: ["W1"], C2: ["W2"] } })
+      assert.deepStrictEqual(reported(), [["W1.js", true], ["W2.js", true]])
+    }))
+
+  it.effect("cost no script.getRealms where none was running", () =>
+    Effect.gen(function*() {
+      const { asked } = yield* connect({})
+      assert.deepStrictEqual(asked, [])
+    }))
+
+  it.effect("leave out one that ends before the reply", () =>
+    Effect.gen(function*() {
+      const { reported } = yield* connect({ workers: ["W1", "W2"], owned: { C1: ["W1"], C2: ["W2"] }, ends: "W1" })
+      assert.deepStrictEqual(reported(), [["W2.js", true]])
+    }))
+
+  it.effect("keep a page's where another page's read is refused", () =>
+    Effect.gen(function*() {
+      const { reported } = yield* connect({
+        workers: ["W1", "W2"],
+        owned: { C1: ["W1"], C2: ["W2"] },
+        refused: "C1"
+      })
+      assert.deepStrictEqual(reported(), [["W2.js", true]])
+    }))
+
+  it.effect("list one no page named at connect once a later announcement names its owner", () =>
+    Effect.gen(function*() {
+      const { browser, event, reported } = yield* connect({ workers: ["W1"] })
+      assert.deepStrictEqual(reported(), [])
+      // As a later `script.getRealms` reply lists it, which the adapter folds as this announcement
+      yield* event("script.realmCreated", worker("W1", ["realm-of-C1"]))
+      yield* browser.delivered
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(reported(), [["W1.js", true]])
+    }))
+
+  it.effect("leave their page's console messages with no frame", () =>
+    Effect.gen(function*() {
+      const { browser, event, facts } = yield* connect({ workers: ["W1"], owned: { C1: ["W1"] } })
+      yield* event("log.entryAdded", {
+        type: "console",
+        level: "info",
+        method: "log",
+        args: [{ type: "string", value: "either" }],
+        text: "either",
+        timestamp: 5,
+        source: { realm: "realm-of-C1", context: "C1" }
+      })
+      yield* browser.delivered
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(
+        facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact.message.frame] : []),
+        [Option.none()]
+      )
+    }))
 })
