@@ -16,7 +16,8 @@
  *   service and shared workers unhold immediately and run their gate in `Synced.after` so post-resume events fold
  *   in wire order. Resume also runs on failure. The gate never waits on another target: a paused popup blocks its
  *   opener. A page's dialogs fold while its gate waits, since a dialog holds back the renderer's replies until it
- *   closes.
+ *   closes, and a new page's requests and their pauses fold then too, since a script in its blank document can
+ *   wait on one.
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
@@ -300,7 +301,9 @@ const attached = (
         SetupWait.syncUntil(until)(
           context.gate(state, target, page, params.waitingForDebugger, state.attachedAtConnect)
         ),
-        params.waitingForDebugger ? initialProgressOrCrash : dialogsOrCrash
+        // So does a tab opened on an attached browser, which isn't held: its setup runs the scripts in its blank
+        // document, where a synchronous request keeps the renderer from answering until a route has decided it
+        params.waitingForDebugger || !state.attachedAtConnect ? initialProgressOrCrash : dialogsOrCrash
       )
       return
     }
