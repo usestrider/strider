@@ -693,12 +693,13 @@ const placing = (target: TargetEntry): boolean =>
 
 /**
  * Runs once `target` has had its `setAutoAttach` reply, or that command was given up, after the events received by now
- * have folded. A worker's setup is over by then.
+ * have folded. A worker's setup is over by then, but for a cached one's (`full` false) that has since been adopted,
+ * whose full setup is still to report it: the worker that started it can be placed while this one is under way.
  */
-const autoAttachAnswered = (state: State, target: TargetEntry) =>
+const autoAttachAnswered = (state: State, target: TargetEntry, full: boolean) =>
   state.control.run(
     Effect.suspend(() => {
-      if (!target.ended && !placing(target)) {
+      if (!target.ended && !placing(target) && (full || target.cached === true)) {
         PendingWorkers.answered(state, target)
         // After any realm it reported. One that answered none of its setup is listed once it does
         if (target.kind === "worker") PendingWorkers.stopWaiting(state, target)
@@ -719,7 +720,7 @@ const runWorkerGate = <E>(
 ) =>
   gate.pipe(
     Effect.flatMap((synced) => synced.after ?? Effect.void),
-    Effect.andThen(autoAttachAnswered(state, target)),
+    Effect.andThen(autoAttachAnswered(state, target, full)),
     Effect.catchCause((cause) =>
       Cause.hasInterruptsOnly(cause)
         ? Effect.void
@@ -2416,7 +2417,7 @@ const gate = Effect.fnUntraced(
       Effect.onError(() => resumed ? Effect.void : release),
       Effect.scoped
     )
-    const answered = autoAttachAnswered(state, target)
+    const answered = autoAttachAnswered(state, target, true)
     if (due !== undefined) return { ...synced, after: Effect.andThen(answered, writeDueScripts(state, target, due)) }
     if (!waiting) return { ...synced, after: answered }
     return staged ? synced : { ...synced, after: release }

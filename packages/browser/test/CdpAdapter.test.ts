@@ -14459,4 +14459,29 @@ describe("CDP workers a running page already had", () => {
           assert.isTrue(listed(browser))
         })
     ))
+
+  it.effect("waits for a worker's own worker where its setup as a cached one ends after the first is placed", () =>
+    run(
+      {
+        discovered: [worker, { ...worker, targetId: "W2", parentId: "W1" }],
+        held: ["S1:Page.getFrameTree", "W2:Network.enable", "W2:Runtime.enable"],
+        loading: true
+      },
+      (browser) =>
+        Effect.gen(function*() {
+          yield* running(browser)
+          yield* browser.attach("W2", { ...worker, targetId: "W2" }, "W")
+          yield* browser.drain
+          yield* browser.send("Inspector.workerScriptLoaded", {}, "W2")
+          yield* browser.send("Inspector.workerScriptLoaded", {}, "W")
+          yield* browser.drain
+          assert.include(browser.sent, "W2:Runtime.enable", "set up with the worker that started it")
+          yield* browser.answer("W2:Network.enable")
+          yield* browser.drain
+          assert.deepStrictEqual(browser.log(), ["pending"], "the second is not listed yet")
+          yield* browser.answer("W2:Runtime.enable")
+          yield* browser.drain
+          assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+        })
+    ))
 })
