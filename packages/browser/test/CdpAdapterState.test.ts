@@ -27145,6 +27145,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           yield* cached(h)
           h.trees.held = true
           yield* goBack(h)
+          yield* h.emit("Runtime.executionContextCreated", context(7, "child"), "kept-child")
+          yield* h.emit("Runtime.consoleAPICalled", consoleCall("leaving", 7, 1), "kept-child")
           yield* h.emit("Page.frameStartedNavigating", {
             frameId: "child",
             loaderId: "move",
@@ -27155,12 +27157,16 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           const destination = loaderId === "move" ? next : `${url}other`
           const frame = { ...frameInfo("child", loaderId, destination), parentId: "T1" }
           yield* h.emit("Page.frameNavigated", { frame })
+          yield* h.emit("Runtime.executionContextCreated", context(8, "child"))
+          yield* h.emit("Runtime.consoleAPICalled", consoleCall("moved", 8, 2))
           yield* h.settle
           h.trees.current = tree({ frame })
           yield* h.answerTree
           assert.deepStrictEqual(loads(h.facts, destination), [["Committed"]])
           if (destination !== next) assert.deepStrictEqual(loads(h.facts), [])
           assert.deepStrictEqual(h.frames(), [destination])
+          // Dropping what was held about the frame leaves what its ended session logged, reported ahead of what follows
+          assert.deepStrictEqual(h.messages(), ["leaving", "moved"])
         })
       ))
   }
