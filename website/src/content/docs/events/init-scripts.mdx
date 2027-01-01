@@ -45,9 +45,11 @@ const purchaseTracked = Effect.fn("purchaseTracked")(function*(page: Page.Page) 
 - A function crosses into the page, so it must be self-contained.
 - On Firefox a `{ source }` or `{ path }` script runs inside a function, so its top-level `var` and function
   declarations aren't globals: assign to `window`, as the recorder does.
-- On Firefox a same-origin iframe's or popup's first document keeps the window of its blank `about:blank` start,
-  so a script runs only in that blank document: what it put on `window` carries over, but the loaded document gets
-  no run of its own (the capability `initScripts.reusedWindow` is `partial`).
+- On Firefox and Chromium, some first documents keep the window of their blank `about:blank` start, so a script
+  runs only in that blank document: what it put on `window` carries over, but the loaded document gets no run of its
+  own (the capability `initScripts.reusedWindow` is `partial`). On Firefox that's every same-origin iframe and popup.
+  On Chromium it's a same-origin popup that keeps its opener, as one from `window.open(url)` does, and a same-origin
+  iframe whose `contentWindow` the page reads before it loads.
 - Launched WebKit installs context scripts when it discovers a popup, so they reach the first URL load on a
   best-effort basis. A synchronous `window.open("about:blank")` creates the first document before they can be
   installed. They run on subsequent navigations.
