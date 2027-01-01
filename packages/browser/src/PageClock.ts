@@ -107,9 +107,11 @@ export interface InstallOptions {
    *
    * **Details**
    *
-   * On Chromium, `install` waits for the workers that a page already open and running as Strider attached to it had.
-   * Where one is in a page or cross-site iframe that doesn't answer, as with a dialog open or a script busy, it fails
-   * with `Timeout` and leaves no page with the clock.
+   * On Chromium, `install` first waits for the workers that a page already open and running as Strider attached to
+   * it had. Where its deadline passes meanwhile, as where one is in a page or cross-site iframe with a dialog open or a
+   * script busy, it fails with `Timeout`, and no page gets the clock. A worker that answers nothing itself, as in a
+   * synchronous request, is waited for only until its setup is given up after `Protocol.CommandTimeout`, and is left
+   * without the clock.
    *
    * @default false
    */

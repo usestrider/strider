@@ -294,7 +294,8 @@ export const layerConfig = (
  *   that ends. It stays listed however long that takes and works afterwards. Until then, calls that wait for it, such
  *   as evaluations, navigations, and `page.url.waitFor`, fail with `Timeout`; `control`, listing frames, and some
  *   locator reads don't wait; and reading `page.url` or `page.status` directly waits with no deadline, as reading
- *   `page.workers` does where the page has a dedicated worker. A dialog that was already open isn't reported, so no
+ *   `page.workers` does where the page has a dedicated worker. A worker that answers nothing holds `page.workers`
+ *   only until its setup is given up after `Protocol.CommandTimeout`. A dialog that was already open isn't reported, so no
  *   `Dialog.handle` handler answers it.
  *
  * **Example** (Inspecting a tab of a browser started with `--remote-debugging-port=9222`)
