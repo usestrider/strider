@@ -10,6 +10,7 @@ import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
+import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import type * as Scope from "effect/Scope"
 import * as BidiAdapter from "../src/internal/bidiAdapter.ts"
@@ -195,6 +196,7 @@ const firefox = Effect.gen(function*() {
     /** The trees asked for while the late tab was open and unannounced. */
     trees: () => trees,
     registeredCount: () => registered.size,
+    lose: browser.lose("Firefox closed"),
     listedLate: Deferred.await(listedLate),
     announceLate,
     hideFromNextTree: Effect.sync(() => void (unlisted = true)),
@@ -463,5 +465,30 @@ it.live("still reaches an announced tab held past an earlier operation's deadlin
       assert.isTrue(Deadline.isTimeout(error))
       yield* expose("late")
       assert.isTrue(fake.sentToLateTab().some((source) => source.includes("\"late\"")))
+    }).pipe(Effect.scoped, Effect.provide(fake.layer))
+  }).pipe(Effect.scoped))
+
+it.live("ends a held tab wait when Firefox disconnects", () =>
+  Effect.gen(function*() {
+    const fake = yield* firefox
+    yield* Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const context = yield* browser.defaultContext.control
+      yield* context.newPage
+      const other = yield* browser.newContext()
+      const closing = yield* other.newPage
+      yield* fake.slowBlankTabs(1500)
+      yield* Effect.forkScoped(closing.close())
+      yield* Effect.sleep("50 millis")
+      yield* fake.openLateTab({ userContext: "default" })
+      yield* fake.announceLate
+      const adding = yield* Effect.forkScoped(
+        context.exposeBinding("late", { arguments: Schema.Tuple([]), result: Schema.Void }, () => Effect.void)
+      )
+      // Past the short wait, only the announced tab held behind the blank tab is still awaited.
+      yield* Effect.sleep("350 millis")
+      yield* fake.lose
+      const ended = yield* Fiber.await(adding).pipe(Effect.timeoutOption("1 second"))
+      assert.isTrue(Option.isSome(ended), "still waiting for a tab on the lost connection")
     }).pipe(Effect.scoped, Effect.provide(fake.layer))
   }).pipe(Effect.scoped))
