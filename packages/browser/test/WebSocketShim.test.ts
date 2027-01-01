@@ -1,7 +1,7 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as vm from "node:vm"
 import * as UrlPattern from "../src/internal/urlPattern.ts"
-import { install, join, retain } from "../src/internal/webSocketShim.ts"
+import { find, install, join, retain } from "../src/internal/webSocketShim.ts"
 
 class Closed extends Event {
   readonly code: number
@@ -107,7 +107,9 @@ describe("WebSocket shim admission and conversion", () => {
   it("shares one holder among the scripts with its secret, and leaves nothing on the global", () => {
     const context = vm.createContext({
       URL,
+      CustomEvent,
       EventTarget,
+      performance: new EventTarget(),
       Event,
       DOMException,
       // oxlint-disable-next-line typescript/no-extraneous-class -- dummy native WebSocket constructor for shim test
@@ -124,11 +126,16 @@ describe("WebSocket shim admission and conversion", () => {
     const before = vm.runInContext("Object.getOwnPropertyNames(globalThis)", context) as Array<string>
     const shared = vm.runInContext(
       `(() => {
-        const first = (() => { ${join("strider-routing:secret")} return __strider_webSocketRouting__ })();
-        const second = (() => { ${join("strider-routing:secret")} return __strider_webSocketRouting__ })();
-        const third = (() => { ${join("strider-routing:secret")} return __strider_webSocketRouting__ })();
-        let wrong;
-        try { wrong = new WebSocket("strider-routing:guess") } catch (error) { wrong = error.name }
+        const first = (() => { const __strider_webSocketRouting__ = ${
+        join("strider-routing:secret")
+      }; return __strider_webSocketRouting__ })();
+        const second = (() => { const __strider_webSocketRouting__ = ${
+        join("strider-routing:secret")
+      }; return __strider_webSocketRouting__ })();
+        const third = (() => { const __strider_webSocketRouting__ = ${
+        join("strider-routing:secret")
+      }; return __strider_webSocketRouting__ })();
+        const wrong = ${find("strider-routing:guess")};
         return { wrong, same: first === second && second === third }
       })()`,
       context
@@ -136,14 +143,16 @@ describe("WebSocket shim admission and conversion", () => {
     const after = vm.runInContext("Object.getOwnPropertyNames(globalThis)", context) as Array<string>
     assert.deepStrictEqual(
       { ...shared, added: after.filter((name) => !before.includes(name)) },
-      { wrong: "SyntaxError", same: true, added: [] }
+      { wrong: undefined, same: true, added: [] }
     )
   })
 
   it("keeps the captured holder usable when routing preload revisions overlap", async () => {
     const context = vm.createContext({
       URL,
+      CustomEvent,
       EventTarget,
+      performance: new EventTarget(),
       Event,
       DOMException,
       // oxlint-disable-next-line typescript/no-extraneous-class -- dummy native WebSocket constructor for shim test
@@ -166,10 +175,10 @@ describe("WebSocket shim admission and conversion", () => {
       )
     // Reconciliation adds the replacement preloads before removing the previous ones. A document created
     // in that interval executes both revisions in registration order. The host retains its first capture.
-    const captured = run(join("strider-routing:session"), "page", 1)
-    run(join("strider-routing:session"), "context", 0)
-    run(join("strider-routing:session"), "page", 1)
-    run(join("strider-routing:session"), "context", 0)
+    const captured = run(`const __strider_webSocketRouting__ = ${join("strider-routing:session")};`, "page", 1)
+    run(`const __strider_webSocketRouting__ = ${join("strider-routing:session")};`, "context", 0)
+    run(`const __strider_webSocketRouting__ = ${join("strider-routing:session")};`, "page", 1)
+    run(`const __strider_webSocketRouting__ = ${join("strider-routing:session")};`, "context", 0)
     vm.runInContext("globalThis.ws = new WebSocket(\"ws://example.com/socket\")", context)
     await captured.dispatch("page", { id: "1", type: "open" })
     assert.strictEqual(vm.runInContext("ws.readyState", context), 1)
@@ -179,7 +188,9 @@ describe("WebSocket shim admission and conversion", () => {
     const created: Array<string> = []
     const context = vm.createContext({
       URL,
+      CustomEvent,
       EventTarget,
+      performance: new EventTarget(),
       Event,
       DOMException,
       // oxlint-disable-next-line typescript/no-extraneous-class -- dummy native WebSocket constructor for shim test
@@ -202,7 +213,7 @@ describe("WebSocket shim admission and conversion", () => {
     const run = (tokens: Array<[string, string]>, live: Array<string>) =>
       vm.runInContext(
         `(() => {
-        ${join("strider-routing:session")}
+        const __strider_webSocketRouting__ = ${join("strider-routing:session")};
         ${
           tokens.map(([token, pattern]) =>
             `__strider_webSocketRouting__.add("bridge", ${JSON.stringify(token)}, ${
@@ -235,7 +246,9 @@ describe("WebSocket shim admission and conversion", () => {
     const calls: Array<string> = []
     const context = vm.createContext({
       URL,
+      CustomEvent,
       EventTarget,
+      performance: new EventTarget(),
       Event,
       // oxlint-disable-next-line typescript/no-extraneous-class -- dummy native WebSocket constructor for shim test
       WebSocket: class Native {},
@@ -321,6 +334,16 @@ describe("WebSocket shim admission and conversion", () => {
       { _tag: "Binary", data: "AgM=" },
       { _tag: "Text", data: "x" }
     ])
+  })
+
+  it("removes a route even with all its credit spent and no acknowledgement coming", async () => {
+    const { context, dispatch, waitFor } = setup()
+    await dispatch({ type: "grant", direction: "page", bytes: 1 })
+    await dispatch({ type: "open" })
+    vm.runInContext(`ws.send("x")`, context)
+    await waitFor(1)
+    await dispatch({ type: "remove" })
+    assert.strictEqual(vm.runInContext("ws.readyState", context), 3)
   })
 
   it("spends credit before Blob conversion and waits for its cancellation drain", async () => {
