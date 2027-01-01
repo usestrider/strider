@@ -250,7 +250,10 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
               const code = `let kept
               const events = []
               onmessage = ({ data }) => {
-                if (data === "status") return postMessage([kept.readyState, ...events])
+                if (data === "status") {
+                  const channels = Object.getOwnPropertyNames(self).filter(name => name.startsWith("__strider_ws_"))
+                  return postMessage([channels.length, kept.readyState, ...events])
+                }
                 const socket = new WebSocket("ws://${location.host}" + data)
                 if (data === "/ws-kept") {
                   kept = socket
@@ -272,11 +275,12 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
                 }), path)
             assert.strictEqual(yield* askWorker("/ws-kept"), "got kept")
             assert.strictEqual(yield* askWorker("/ws"), "got routed")
+            assert.deepStrictEqual(yield* askWorker("status"), [0, 1])
             yield* leaveFromPage(page, fixtureUrl(origin, "other"))
             yield* registration.remove
             yield* back(page)
             assert.strictEqual(yield* askWorker("/ws"), "got ping")
-            assert.deepStrictEqual(yield* askWorker("status"), [3, "error", "close 1006"])
+            assert.deepStrictEqual(yield* askWorker("status"), [0, 3, "error", "close 1006"])
           }).pipe(Effect.scoped))
       }
     })
