@@ -26357,6 +26357,36 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  for (
+    const [which, named] of [["leaves the iframe out", false], ["names the old document", true]] as const
+  ) {
+    it.live(`keeps an iframe that moved to another site ahead of its page's commit, where the tree ${which}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.trees.held = true
+          h.trees.current = named ? tree({ frame: frameInfo("child", "cached") }) : tree()
+          h.attaching.held = ["child Page.getFrameTree"]
+          yield* h.leaveAndReturn
+          yield* movedTo(h)
+          yield* h.settle
+          yield* h.browser.receive({
+            id: yield* h.pendingRead,
+            sessionId: "child",
+            result: { frameTree: node("child", child) }
+          })
+          yield* h.settle
+          yield* commitsMoved(h)
+          yield* h.restore
+          yield* h.settle
+          yield* h.answerTree
+          assert.deepStrictEqual(h.frames(), [next])
+          const added = h.facts.flatMap((fact) => fact._tag === "FrameAdded" ? [fact.frame] : [])
+          assert.strictEqual(added.length, 1)
+          assert.isFalse(h.facts.some((fact) => fact._tag === "NavigableRemoved" && fact.navigable === added[0]))
+        })
+      ))
+  }
+
   it.live("reports one load where a restored frame's commit comes ahead of its page's", () =>
     run((h) =>
       Effect.gen(function*() {
