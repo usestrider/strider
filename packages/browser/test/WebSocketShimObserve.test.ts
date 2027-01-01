@@ -150,6 +150,35 @@ describe("WebSocket shim observation", () => {
     assert.deepStrictEqual(reports().map((envelope) => [envelope.type, envelope.token]), [["create", "route"]])
   })
 
+  it("reconnects a failed route and an observer past its lifecycle limit", async () => {
+    const { context, holder, reports, settled } = setup()
+    holder.add("bridge", "route", UrlPattern.matcherOf("", "ws://example.com/routed"), "console", 0)
+    await holder.dispatch("route", { type: "faultRealm" })
+    holder.observe("watcher", "watch", "console")
+    vm.runInContext(`for (let i = 0; i < 1025; i++) new WebSocket("ws://example.com/socket")`, context)
+    await settled()
+    assert.strictEqual(reports().at(-1)?.type, "observerOverflow")
+    holder.reconnect("route", "bridge")
+    holder.reconnect("watch", "watcher")
+    vm.runInContext(`new WebSocket("ws://example.com/routed"); new WebSocket("ws://example.com/socket")`, context)
+    await settled()
+    assert.deepStrictEqual(reports().slice(-2).map((report) => report.type), ["create", "socketCreated"])
+  })
+
+  it("forgets unacknowledged frames of a socket opened during restore on reconnect", async () => {
+    const { context, holder, reports, settled } = setup()
+    holder.observe("bridge", "watch", "console")
+    const socket = vm.runInContext(`globalThis.ws = new WebSocket("ws://example.com/socket"); ws`, context)
+    socket.readyState = 1
+    vm.runInContext(`for (let i = 0; i < 256; i++) ws.send("m")`, context)
+    await settled()
+    assert.strictEqual(reports().length, 257)
+    holder.reconnect("watch", "bridge")
+    socket.send("after")
+    await settled()
+    assert.deepStrictEqual(reports().at(-1)?.message, { _tag: "Text", data: "after" })
+  })
+
   it("bounds lifecycle reports at 1024 per observer and restores acknowledged credit", async () => {
     const { context, holder, settled, reports } = setup()
     holder.observe("bridge", "watch", "console")

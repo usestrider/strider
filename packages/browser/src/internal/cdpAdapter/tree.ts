@@ -56,7 +56,7 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
     state.realmsByContext.delete(contextKey(realm.target, realm.contextId))
     state.realmsByUnique.delete(realm.uniqueId)
     if (realm.target.realm === realm) realm.target.realm = undefined
-    HostBridge.discard(state, realm)
+    HostBridge.discard(state, realm, reason)
     forgetHandles(state, realm)
   })
   // No message waits for a realm that is gone, and one at the head of the queue would hold all behind it
