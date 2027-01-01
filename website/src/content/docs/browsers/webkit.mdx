@@ -338,6 +338,10 @@ capability `console.method` is `partial` here.
 [`frame`](/docs/events/console#where-a-message-came-from) is always `none`, from the main frame or an iframe alike.
 The capability `console.frame` is `unsupported` here.
 
+**A closing page's `pagehide` goes unreported.** As the page closes, console messages and exceptions from `pagehide`
+handlers, in the page and its iframes, aren't reported. See
+[what `pagehide` logs](/docs/events/console#what-pagehide-logs).
+
 **File choosers only when launched.** Launched, the browser cancels each chooser as it opens, so the input gets a
 `cancel` event before any decision, and the files a handler chooses arrive after it. A chooser opened by an input inside
 a closed shadow root, other than by a script's `click` or `showPicker`, is reported without its input, and files for it

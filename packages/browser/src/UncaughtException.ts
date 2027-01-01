@@ -78,6 +78,13 @@ import type * as UserContext from "./UserContext.ts"
  *   preview (over 100 characters ending with the same 49 characters, or an exact 100-character literal with `…` at
  *   index 50), trailing V8-formatted message lines cannot be told apart on the wire from duplicated recursive frames
  *   and are cut at the first frame line.
+ * - Some exceptions thrown from a `pagehide` handler aren't reported:
+ *     - when the page closes, all of them on Firefox and WebKit, and those of its iframes on Chromium
+ *     - when the page navigates, all of them on Chromium and Firefox, unless `page.back()` restores the page: Chromium
+ *       then reports them, and Firefox only the page's own
+ *     - when the page reloads, all of them on Chromium, and all but a same-site iframe's on Firefox
+ *     - when an iframe navigates, all of them on Firefox, and those of a cross-site iframe on Chromium
+ *     - when an iframe is removed, all of them on Firefox.
  *
  * **Example** (Where a page's script failed to parse)
  *
