@@ -136,7 +136,7 @@ const releaseReserved = (state: State, popup: L1Target.NavigableId) => {
  */
 export const cancelRestoration = (navigable: NavigableEntry) => {
   if (navigable.restoring === undefined) return
-  navigable.restorationAmbiguous = true
+  if (navigable.restoring.byPage !== true) navigable.restorationAmbiguous = true
   finishRestoration(navigable)
 }
 

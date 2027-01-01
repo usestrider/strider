@@ -7436,7 +7436,11 @@ describe("BidiAdapter state", () => {
         yield* Deferred.succeed(release, undefined)
         const navigation = yield* Fiber.join(fiber)
         assert(Option.isSome(navigation))
-        assert.strictEqual(page.restoring, undefined, "a stale reply must not reinstall restoration")
+        // The newer navigation the page started is watched on its own
+        assert.isFalse(
+          page.restoring !== undefined && page.restoring.byPage !== true,
+          "a stale reply must not reinstall restoration"
+        )
         handlers.apply("script.realmCreated", {
           realm: "R2",
           context: page.bidi,
@@ -14963,6 +14967,8 @@ it.effect("discards parked host-bridge messages and disowns handles when a pendi
       params: { realm: "pending-discard" }
     })
     yield* Deferred.await(destroyed)
+    // The realm is first asked whether its document was restored
+    assert.strictEqual((yield* browser.next).method, "script.evaluate")
     const disown = yield* browser.next
     assert.strictEqual(disown.method, "script.disown")
     assert.deepStrictEqual(disown.params, {
