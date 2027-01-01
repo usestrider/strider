@@ -13979,6 +13979,8 @@ describe("CDP workers a running page already had", () => {
     /** The marks set and cleared, and the realms added, in order. */
     readonly log: () => ReadonlyArray<string>
     readonly drain: Effect.Effect<void>
+    /** The public API over the adapter's model. */
+    readonly api: Context.Service.Shape<typeof Browser.Browser>
   }
 
   const run = (
@@ -14046,11 +14048,14 @@ describe("CDP workers a running page already had", () => {
             yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
           }
         }).pipe(Effect.forkScoped)
-        yield* CdpAdapter.connect(browser.transport, {
+        const model = yield* Model.make()
+        const connection = yield* CdpAdapter.connect(browser.transport, {
           ownership: "attached",
-          sink: (fact) => Effect.sync(() => void facts.push(fact))
+          sink: (fact) => Effect.suspend(() => (facts.push(fact), model.sink(fact)))
         })
+        const api = yield* BrowserImpl.make(yield* model.attach(connection))
         yield* body({
+          api,
           send,
           drain,
           attach: (sessionId, targetInfo, parent) =>
@@ -14287,6 +14292,27 @@ describe("CDP workers a running page already had", () => {
           })
       )
   )
+
+  it.effect("names the dialog in a wait on workers that a blocked iframe of an open page holds", () =>
+    run(
+      { discovered: [iframe, inFrame], held: ["S1:Page.getFrameTree", "S2:Page.getFrameTree"] },
+      (browser) =>
+        Effect.gen(function*() {
+          yield* browser.attach("S1", page)
+          yield* browser.drain
+          yield* browser.attach("S2", iframe, "S1")
+          yield* browser.answer("S1:Page.getFrameTree")
+          yield* browser.drain
+          const listed = (yield* browser.api.pages.waitFor((pages) => pages.length > 0).pipe(Effect.orDie))[0]!
+          assert.strictEqual((yield* listed.status)._tag, "Open")
+          const error = yield* listed.workers.waitFor(() => true).pipe(
+            Deadline.within("100 millis"),
+            Effect.flip,
+            Effect.orDie
+          )
+          assert.match(error.message, /dialog/)
+        })
+    ))
 
   it.effect("marks no page that has no worker, however long it stays blocked", () =>
     run(
