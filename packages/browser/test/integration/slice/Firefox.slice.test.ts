@@ -47,6 +47,7 @@ import { styleTags } from "./styleTags.ts"
 import { tooling } from "./tooling.ts"
 import { toolkit } from "./toolkit.ts"
 import { webauthn } from "./webauthn.ts"
+import { webSocketRestore } from "./webSocketRestore.ts"
 
 // This file's Firefox writes the crash reports of a content process it kills, kept when a test fails
 // (`firefoxCrashReports.ts`); the file undoes it when it ends, so later files launch Firefox as usual
@@ -102,6 +103,7 @@ sharedContextChecks("Firefox", backend)
 stalledReadProbes("Firefox", backend)
 styleTags("Firefox", backend)
 
+webSocketRestore("Firefox", backend)
 bindings("Firefox", backend)
 clientCertificates("Firefox", backend)
 screenshotBaselines("Firefox", backend)
