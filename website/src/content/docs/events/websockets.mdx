@@ -209,12 +209,12 @@ const mockOnePage = Effect.fn("mockOnePage")(function*(page: Page.Page) {
 
 ## A page restored from history
 
-A page restored from the back/forward cache, as `page.back()` can restore it, has the routes registered then: one
-added while it was cached takes its new sockets, and one removed no longer does. A socket still waiting for a handler
-is offered again, and one already decided fails, with `error` and `close` 1006, whether its route was kept or removed:
-its connection ended as the page was left. The page's own `pageshow` runs first,
-so a route added meanwhile doesn't take a socket it opens there. A restore the page starts itself, such as by
-`history.back()`, goes unnoticed on Firefox and WebKit, and the page doesn't catch up.
+A page restored from the back/forward cache, as `page.back()` can restore it, has the routes registered then: one added
+while it was cached takes its new sockets, and one removed no longer does. A socket still waiting for a handler is
+offered again, and one already decided fails, with `error` and `close` 1006, whether its route was kept or removed: its
+connection ended as the page was left. The page's own `pageshow` runs first, so a route added meanwhile doesn't take a
+socket it opens there. A restore the page starts itself, such as by `history.back()`, goes unnoticed on Firefox and
+WebKit, and the page doesn't catch up.
 
 ## Limits and overflow
 

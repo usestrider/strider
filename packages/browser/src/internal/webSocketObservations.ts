@@ -236,11 +236,6 @@ export const observe = (
       )))
     /** Each realm's lifecycle reports taken and not yet acknowledged. */
     const lifecycles = new Map<Target.RealmId, number>()
-    /**
-     * The sockets each realm's script has reported creating. A restored document's script still reports those it was
-     * left with, which this realm has no connection for.
-     */
-    const creations = new Map<Target.RealmId, Set<string>>()
     const fold = Effect.fnUntraced(function*(realm: Target.RealmId, value: Report) {
       if (value.type === "observerOverflow") return yield* overflow(realm)
       if (lifecycleTypes.has(value.type)) {
@@ -252,12 +247,8 @@ export const observe = (
       }
       const fact = toFact(token, realm, value)
       if (Option.isNone(fact)) return
-      let created = creations.get(realm)
-      if (value.type === "socketCreated") {
-        if (created === undefined) creations.set(realm, created = new Set())
-        created.add(value.id)
-      } else if (created?.has(value.id) !== true) return
-      else if (value.type === "socketClosed") created.delete(value.id)
+      // A restored document's script still reports the sockets it was left with, which this realm has no connection for
+      if (value.type !== "socketCreated" && open.get(realm)?.has(value.id) !== true) return
       let sockets = open.get(realm)
       if (sockets === undefined) {
         sockets = new Map()
@@ -282,7 +273,6 @@ export const observe = (
           const sockets = [...(open.get(item.realm)?.keys() ?? [])]
           open.delete(item.realm)
           lifecycles.delete(item.realm)
-          creations.delete(item.realm)
           regain(item.realm)
           return Effect.forEach(
             sockets,
