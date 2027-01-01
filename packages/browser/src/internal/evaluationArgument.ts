@@ -62,6 +62,6 @@ export const call = (fn: string): string =>
 
 /**
  * Makes one argument in the realm from its encoded form, for a protocol that can't build every object itself. The
- * handles nested in it are the arguments after it.
+ * handles and nodes nested in it are the arguments after it.
  */
 export const make = `function(value, ...refs) { return (${decoder})(value, refs) }`

@@ -235,29 +235,54 @@ const refusedByFirefox = (value: Adapter.RemoteValue): boolean => {
   }
 }
 
-/** An argument's encoded form (`Kit.withReferences`) as a BiDi value. Its objects have none of `prototypeKeys`. */
-const encodedValue = (encoded: unknown): Script.LocalValue => {
-  if (Array.isArray(encoded)) return { type: "array", value: encoded.map(encodedValue) }
-  switch (typeof encoded) {
-    case "string":
-      return { type: "string", value: encoded }
-    case "boolean":
-      return { type: "boolean", value: encoded }
-    case "number":
-      // JSON has no -0, NaN or infinity, and BiDi names each
-      return {
-        type: "number",
-        value: Object.is(encoded, -0) ? "-0" : Number.isFinite(encoded) ? encoded : String(encoded) as "NaN"
-      }
-    case "object":
-      return encoded === null ? { type: "null" } : {
-        type: "object",
-        value: Object.entries(encoded).flatMap(([key, item]) =>
-          item === undefined ? [] : [[key, encodedValue(item)] as const]
-        )
-      }
-    default:
-      return { type: "undefined" }
+/**
+ * An argument as the page makes it (`Argument.make`): each value, as `localValue` built it, described as the decoder's
+ * `{ type, value }`, whose own keys are none of `prototypeKeys`. A handle or a node can't be described, so it goes
+ * beside, as it is, added to `references`, and its index takes its place.
+ */
+const encodedValue = (local: Script.LocalValue, references: Array<Script.LocalValue>): Script.LocalValue => {
+  const text = (value: string): Script.LocalValue => ({ type: "string", value })
+  const described = (type: string, value?: Script.LocalValue): Script.LocalValue => ({
+    type: "object",
+    value: [["type", text(type)], ...(value === undefined ? [] : [["value", value] as const])]
+  })
+  const encoded = (item: Script.LocalValue) => encodedValue(item, references)
+  const entry = (key: string | Script.LocalValue, item: Script.LocalValue): Script.LocalValue => ({
+    type: "array",
+    value: [typeof key === "string" ? text(key) : encoded(key), encoded(item)]
+  })
+  if ("type" in local) {
+    switch (local.type) {
+      case "undefined":
+      case "null":
+        return described(local.type)
+      // The page makes each from its own BiDi form, -0 and NaN included
+      case "string":
+      case "boolean":
+      case "number":
+      case "bigint":
+        return described(local.type, local)
+      case "date":
+        return described(local.type, text(local.value))
+      case "regexp":
+        return described(local.type, {
+          type: "object",
+          value: Object.entries(local.value).flatMap(([key, item]) =>
+            item === undefined ? [] : [[key, text(item)] as const]
+          )
+        })
+      case "array":
+      case "set":
+        return described(local.type, { type: "array", value: local.value.map(encoded) })
+      case "object":
+      case "map":
+        return described(local.type, { type: "array", value: local.value.map(([key, item]) => entry(key, item)) })
+    }
+  }
+  references.push(local)
+  return {
+    type: "object",
+    value: [["type", text("handle")], ["index", { type: "number", value: references.length - 1 }]]
   }
 }
 
@@ -958,10 +983,12 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     const passed = [...args]
     for (const [index, local] of call.arguments.entries()) {
       if (local._tag !== "Value" || !refusedByFirefox(local.value)) continue
-      const { handles, value } = Kit.withReferences(local.value)
+      // Encoded from what was built before anything was sent: a handle released since is still sent, not lost
+      const references: Array<Script.LocalValue> = []
+      const encoded = encodedValue(args[index]!, references)
       const reply = yield* send(
         Argument.make,
-        [encodedValue(value), ...handles.map((handle) => reference(handle) ?? { type: "undefined" as const })],
+        [encoded, ...references],
         true,
         0,
         undefined,
