@@ -288,7 +288,7 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
   if (frame === undefined && auxData.frameId !== undefined && target.page !== undefined) {
     if (restorePending(state, target.page)) {
       ;(target.orphans ??= []).push({
-        ...deferred(params, target.event, contextCreated),
+        ...deferred(params, target.event, heldContextCreated),
         context: { id: context.id as number, frame: auxData.frameId, leftOut: false },
         contextId: context.id as number,
         uniqueId: context.uniqueId
@@ -329,6 +329,15 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
     realm.delivered = true
     HostBridge.flush(state, target)
   })
+}
+
+/** {@link contextCreated} of a context that was kept for a frame the model didn't have. */
+function heldContextCreated(params: Runtime.ExecutionContextCreatedParams, event: Event): void {
+  const auxData = params.context.auxData as { readonly frameId?: string } | undefined
+  const frame = frameOf(event.state, auxData?.frameId)
+  // Another session has taken the frame over, so the context's document is never listed: it isn't the frame's now
+  if (frame !== undefined && frame.owner !== event.target) return
+  contextCreated(params, event)
 }
 
 /** The frame of a context the model didn't have the frame of, while its creation is kept. */
