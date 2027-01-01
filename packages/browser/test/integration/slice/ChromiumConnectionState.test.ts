@@ -30,6 +30,10 @@ connectionState(
 
 const dedicatedWorkerFixture = (url: string, port: number): string | undefined => {
   switch (url) {
+    case "/sync-worker":
+      return "<script>window.w = new Worker('/sync.js'); w.onmessage = () => { document.title = 'ready' }</script>"
+    case "/sync.js":
+      return "postMessage('ready'); const xhr = new XMLHttpRequest(); xhr.open('GET', '/pending', false); xhr.send()"
     case "/dialog-worker":
       return "<script>new Worker('/inner.js').onmessage = () => setTimeout(() => alert('x'), 100)</script>"
     case "/dialog-frame-worker-page":
@@ -84,6 +88,8 @@ const serve = Effect.acquireRelease(
         response.end("onconnect = event => event.ports[0].postMessage('ready')")
         return
       }
+      // Keep the worker in its synchronous request until the page closes
+      if (request.url === "/pending") return
       // Pages with dedicated workers; each is titled "ready" once every worker it has has answered
       const dedicated = dedicatedWorkerFixture(request.url!, request.socket.localPort!)
       if (dedicated !== undefined) {
@@ -677,6 +683,20 @@ describe("connecting to a Chromium that has a dedicated worker", () => {
       60_000
     )
   }
+
+  it.live(
+    "a responsive page lists its worker while the worker waits for a synchronous request",
+    () =>
+      Effect.gen(function*() {
+        const { context } = yield* connectedTo("/sync-worker").pipe(Protocol.withCommandTimeout("1 second"))
+        const pages = yield* Effect.forEach(yield* context.pages, (page) => page.control)
+        const titles = yield* Effect.forEach(pages, (page) => page.evaluateInMainWorld(() => document.title))
+        const page = pages[titles.indexOf("ready")]!
+        const workers = yield* page.workers.pipe(Effect.timeout("2 seconds"))
+        assert.deepStrictEqual(workers.map((worker) => new URL(String(worker.url)).pathname), ["/sync.js"])
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    60_000
+  )
 
   it.live(
     "a clock installed at once reaches the worker a page already had",
