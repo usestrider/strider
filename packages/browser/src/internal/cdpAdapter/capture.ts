@@ -155,11 +155,11 @@ const originFromEdge = (
   // Chromium floors the former to whole device pixels, so their difference is the distance less a fraction of a pixel.
   const axis = (fromEdge: number, fromOrigin: number) => {
     const devicePixels = fromOrigin / scale
-    const estimate = fromEdge - devicePixels
-    // Under a pixel is no distance at all
-    if (estimate < 1) return 0
+    // An axis that scrolls to negative offsets goes no further than the origin, give or take a pixel of snapping
+    if (devicePixels > 1.5) return 0
     // The CSS values are 32-bit floats, so their error grows with the distance scrolled
-    return Math.ceil(estimate - Math.min(0.5, 0.01 + Math.abs(devicePixels) * 2 ** -22)) * scale
+    const tolerance = Math.min(0.5, 0.01 + Math.abs(devicePixels) * 2 ** -22)
+    return Math.max(0, Math.ceil(fromEdge - devicePixels - tolerance)) * scale
   }
   return {
     x: axis(layoutViewport.pageX, css.pageX - css.offsetX),
