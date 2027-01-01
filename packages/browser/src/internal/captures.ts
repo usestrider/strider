@@ -153,7 +153,7 @@ const elementBox = (
           )
         // What each round sampled, for the next to go on from: the page keeps none of it, so a capture that ends,
         // however it ends, leaves nothing there
-        let samples: Engine.MeasureSamples | undefined
+        let samples: Engine.StabilitySamples | undefined
         let frameSamples: Runtime.FrameEvidence["samples"]
         const rounds = Effect.gen(function*() {
           while (true) {

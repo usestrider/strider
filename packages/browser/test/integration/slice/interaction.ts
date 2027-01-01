@@ -3512,6 +3512,158 @@ export const interaction = (name: "Chromium" | "Firefox" | "WebKit", backend: La
         timeout
       )
 
+      it.effect(
+        "continues at center when a locator handler runs after the first covered scroll to end",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><style>body{margin:0}.cover{position:fixed;left:0;width:200px;background:red}</style>
+              <div id="s" style="width:200px;height:200px;overflow:auto">
+                <div style="height:1000px"></div><button id="go" style="display:block;width:100%;height:40px;border:0;padding:0">Go</button><div style="height:1000px"></div>
+              </div>
+              <div class="cover" id="upper" style="top:0;height:60px"></div>
+              <div class="cover" id="middle" style="top:60px;height:80px"></div>
+              <div class="cover" style="top:140px;height:60px"></div>
+              <div id="trigger" hidden>Dismiss</div>
+              <script>
+                s.scrollTop=920
+                s.onscroll=()=>{
+                  if(s.scrollTop===840) trigger.hidden=false
+                  if(s.scrollTop===920 && upper.hidden) middle.hidden=true
+                }
+              </script>`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            // No alignment is free at first. The handler frees start immediately, but center becomes free
+            // only if the page gets its scroll event there.
+            yield* page.addLocatorHandler(page.locator("#trigger"), () =>
+              page.evaluateInMainWorld(() => {
+                document.getElementById("trigger")!.hidden = true
+                document.getElementById("upper")!.hidden = true
+              }))
+            yield* page.locator("#go").click()
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => document.getElementById("s")!.scrollTop), 920)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "starts stability over when a locator handler outlasts the round that called it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() => `<button id="go">Go</button><div hidden>Overlay</div>`)
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const button = page.locator("#go")
+            assert(button instanceof LocatorImpl)
+            let handled = false
+            yield* page.addLocatorHandler(page.locator("div"), () =>
+              Effect.gen(function*() {
+                // Let the one-second round end while its callback has the page.
+                yield* Effect.sleep("1100 millis")
+                yield* page.evaluateInMainWorld(() => {
+                  document.querySelector("div")!.hidden = true
+                })
+                handled = true
+              }))
+            const adapter = button.owner.runtime.model.adapter
+            const original = adapter.evaluate
+            let before = 0
+            let after = 0
+            let final = false
+            const evaluate: typeof original = Effect.fnUntraced(function*(realm, call) {
+              const argument = call.arguments[0]
+              const command = call.functionDeclaration === Engine.cooperate && argument?._tag === "Value" &&
+                  argument.value.type === "string"
+                ? JSON.parse(argument.value.value) as Engine.CooperativeCommand
+                : undefined
+              if (command?.command === "start" && command.final) final = true
+              const result = yield* original(realm, call)
+              if (!final && command?.command === "resume" && command.decision !== "restart") {
+                // A live session samples on invalidate too. An expired one just returns its saved answer.
+                assert(result._tag === "Value" && result.value.type === "string")
+                const reply = JSON.parse(result.value.value) as Engine.CooperativeResponse
+                if (reply._tag !== "Check" && !(reply._tag === "Done" && reply.response._tag === "Ready")) return result
+                if (handled) after++
+                else if (++before === 3) {
+                  // Show the trigger between samples, with the button still at the same coordinates.
+                  yield* page.evaluateInMainWorld(() => {
+                    document.querySelector("div")!.hidden = false
+                  }).pipe(Effect.orDie)
+                }
+              }
+              return result
+            })
+            yield* Effect.acquireRelease(
+              Effect.sync(() => Object.assign(adapter, { evaluate })),
+              () => Effect.sync(() => Object.assign(adapter, { evaluate: original }))
+            )
+            yield* button.click({ checks: { stable: { frames: 4 } } })
+            assert.isTrue(handled)
+            // The readiness check needs a fresh baseline and four further samples before the input permit.
+            assert.isAtLeast(after, 5)
+          })),
+        timeout
+      )
+
+      it.effect(
+        "clicks a still button when its rendering updates come too far apart for one round to settle it",
+        () =>
+          Effect.scoped(Effect.gen(function*() {
+            const { url } = yield* fixture(() =>
+              `<!doctype html><button id="go">Go</button><output id="out"></output>${recordsClick}`
+            )
+            const page = yield* newPage
+            yield* page.goto(url, { waitUntil: "load" })
+            const button = page.locator("#go")
+            assert(button instanceof LocatorImpl)
+            const adapter = button.owner.runtime.model.adapter
+            const descriptor = Object.getOwnPropertyDescriptor(adapter, "evaluate")!
+            const original = adapter.evaluate
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                Object.defineProperty(adapter, "evaluate", {
+                  ...descriptor,
+                  value: ((realm, call) => {
+                    const run = original(realm, call)
+                    if (call.functionDeclaration !== Engine.install) return run
+                    return Effect.andThen(
+                      original(realm, {
+                        ...call,
+                        arguments: [],
+                        // A round lasts a second at most, and the button is settled after two updates
+                        functionDeclaration: `() => {
+                          globalThis.requestAnimationFrame = (callback) => setTimeout(() => {
+                            const root = document.documentElement
+                            root.dataset.updates = Number(root.dataset.updates ?? 0) + 1
+                            callback(performance.now())
+                          }, 600)
+                          globalThis.cancelAnimationFrame = (id) => clearTimeout(id)
+                        }`
+                      }),
+                      run
+                    )
+                  }) as typeof adapter.evaluate
+                })
+              }),
+              () => Effect.sync(() => Object.defineProperty(adapter, "evaluate", descriptor))
+            )
+            const result = yield* button.click().pipe(Deadline.within("4 seconds"), Effect.result)
+            const updates = yield* page.evaluateInMainWorld(() => document.documentElement.dataset.updates)
+            assert(
+              Result.isSuccess(result),
+              Result.isFailure(result)
+                ? `${String(result.failure)} after ${updates} updates: ${
+                  JSON.stringify(Deadline.isTimeout(result.failure) ? result.failure.history : [])
+                }`
+                : ""
+            )
+            assert.strictEqual(JSON.parse(yield* page.locator("#out").readText).target, "go")
+          })),
+        timeout
+      )
+
       // With receivesPointer off, the click is sent to the first geometric centre and lands on whatever is there
       it.effect("clicks through to a cover when receivesPointer is disabled", () =>
         Effect.gen(function*() {

@@ -145,6 +145,10 @@ export type Handler<A extends ReadonlyArray<unknown>, B, E, R> = (
  * interrupted by it, though its finalizers run on. Closing the binding's scope waits for the handlers to end, unless
  * one of them is closing it.
  *
+ * A page that doesn't answer, as one with a dialog open on it, is waited for one command timeout
+ * (`Protocol.CommandTimeout`, 30 seconds by default) at most, and `remove` returns. The page loses the function once
+ * it answers.
+ *
  * **Example** (Removing a binding early)
  *
  * ```ts import.meta.vitest

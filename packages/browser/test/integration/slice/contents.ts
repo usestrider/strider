@@ -8046,6 +8046,63 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
+        it.effect("reports what a frame a restored cross-site frame removed had logged in pageshow", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const child = fixtureUrl(
+              crossSite,
+              `<iframe id="in" srcdoc="<p>in</p>"></iframe><iframe id="hidden" srcdoc="<p>hidden</p>"></iframe><script>let n = 0;
+              // Only as the restored page is left again
+              onpagehide = () => {
+                if (n !== 1) return
+                const hidden = document.getElementById("hidden")
+                hidden.contentWindow.console.log("hidden")
+                hidden.remove()
+              }
+              onpageshow = event => {
+                if (!event.persisted) return
+                n++
+                const added = document.createElement("iframe")
+                document.body.append(added)
+                added.contentWindow.console.log("added " + n)
+                added.remove()
+                const existing = document.getElementById("in")
+                if (existing) {
+                  existing.contentWindow.console.log("existing " + n)
+                  existing.remove()
+                }
+                console.log("after " + n)
+              }</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              // A route keeps a session on the cached frame
+              yield* page.route("https://unused.test/**", () =>
+                Route.fulfill(HttpServerResponse.text("unused")))
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
+              const restore = Effect.fnUntraced(function*(nth: number) {
+                yield* page.goto(fixtureUrl(origin, `away ${nth}`), { waitUntil: "load" })
+                const after = yield* ConsoleMessage.next(page, { text: `after ${nth}` }).pipe(
+                  Deadline.within("5 seconds")
+                )
+                assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+                yield* after
+                return (yield* ConsoleMessage.history(page)).entries.map((message) =>
+                  message.text
+                )
+              })
+              assert.deepStrictEqual(yield* restore(1), ["added 1", "existing 1", "after 1"])
+              assert.deepStrictEqual(yield* restore(2), [
+                "added 1",
+                "existing 1",
+                "after 1",
+                "hidden",
+                "added 2",
+                "after 2"
+              ])
+            }))
+          }), timeout)
+
         it.effect("reports history changes across restored frames in the order pageshow made them", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -8378,7 +8435,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
+                yield* frame.evaluate(() =>
+                  Reflect.get(window, "innerGlobal") ?? null
+                ),
                 null
               )
               assert.strictEqual(

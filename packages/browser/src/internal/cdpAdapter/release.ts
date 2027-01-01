@@ -21,7 +21,7 @@ export const navigationPending = (state: State, target: TargetEntry) =>
 /**
  * Sends a release's commands to a target and waits for their replies. On a page that is closing, only until a
  * navigation is pending in the target, a dialog is open on it, or the page stops answering. The commands run on in the
- * connection's scope.
+ * connection's scope. A page that stays open is waited for one command timeout.
  */
 export const releaseOn = <E, R>(state: State, target: TargetEntry, release: Effect.Effect<void, E, R>) =>
   Effect.suspend(() => {

@@ -376,11 +376,18 @@ export const observe = (
     })
     const cleanup = Effect.suspend(() => {
       live = false
+      const removalFailed = "WebSocket observation removal failed"
       const removal = Routes.realmRemoval(runtime, {
         realms: () => realms,
         pageOf: (realm) => Option.getOrUndefined(runtime.model.realmPage(realm)),
-        remove: (realm) => command(realm, { type: "remove" }),
-        failure: "WebSocket observation removal failed",
+        remove: (realm) => {
+          const owner = Option.getOrUndefined(runtime.model.realmPage(realm))
+          const removing = command(realm, { type: "remove" })
+          return owner === undefined
+            ? removing
+            : Effect.asVoid(runtime.model.inPage(owner, removing, "removal", removalFailed))
+        },
+        failure: removalFailed,
         budget: Duration.toMillis(budget)
       })
       const pagesNow = page === undefined

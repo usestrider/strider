@@ -1352,7 +1352,8 @@ export interface FrameEnded {
 
 /**
  * The model's wait for a release that `pages` answer (`ownership.ts`, `whileAnswering`): `None` where the wait ended
- * before the release did, which it does only where those pages are closing.
+ * before the release did: where those pages are closing, once they may hold it, and otherwise after one command
+ * timeout.
  */
 export type ClosingWait = <A, E, R>(
   pages: ReadonlyArray<Target.NavigableId>,
