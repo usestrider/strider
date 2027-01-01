@@ -1183,8 +1183,6 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       timing: "beforeAuthorScript",
       after: []
     }).pipe(Scope.provide(script), Effect.onError(() => Scope.close(script, Exit.void)))
-    // What follows goes through the pages the model lists
-    yield* Runtime.announcedPages(owner.runtime, owner.scope)
     return script
   })
 
@@ -1302,6 +1300,9 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           })
         )
       ))
+      // What follows goes through the pages the model lists. Waited for only once the clock owns the new script, so
+      // that an interruption leaves the one that matches the timeline
+      if (Exit.isSuccess(declared)) yield* Runtime.announcedPages(owner.runtime, owner.scope)
       // Sent after the declaration, it carries the marks as of now: a document that missed a pause has counted the
       // time the declaration took as well. What is sent in this order leaves the clock running or paused as it was
       const sent = sentFirst ?? (yield* Effect.suspend(() => {
@@ -1402,7 +1403,9 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
             reached
           )
         )
-        yield* Effect.andThen(send, send).pipe(
+        yield* Runtime.announcedPages(owner.runtime, owner.scope).pipe(
+          Effect.andThen(send),
+          Effect.andThen(send),
           Effect.mapError((hint) => Deadline.isTimeout(hint) ? hint : fail(backendFailure("evaluate", hint))),
           Effect.onError(() => Scope.close(scope, Exit.void))
         )

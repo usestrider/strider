@@ -47,6 +47,7 @@ const firefox = Effect.gen(function*() {
   let preloads = 0
   /** The preload scripts registered, each with its channel's name, and those the late tab's document ran. */
   const registered = new Map<string, string | undefined>()
+  const sources = new Map<string, string>()
   let ran: ReadonlyArray<string | undefined> = []
 
   const info = (context: string) => ({
@@ -146,6 +147,7 @@ const firefox = Effect.gen(function*() {
       case "script.addPreloadScript": {
         const script = `preload-${++preloads}`
         registered.set(script, params.arguments?.[0]?.value?.channel)
+        sources.set(script, params.functionDeclaration)
         yield* reply({ script })
         if (late === "waiting") late = "due"
         return
@@ -196,6 +198,7 @@ const firefox = Effect.gen(function*() {
     /** The trees asked for while the late tab was open and unannounced. */
     trees: () => trees,
     registeredCount: () => registered.size,
+    registeredSources: () => [...registered.keys()].map((script) => sources.get(script)!),
     lose: browser.lose("Firefox closed"),
     listedLate: Deferred.await(listedLate),
     announceLate,
@@ -490,5 +493,45 @@ it.live("ends a held tab wait when Firefox disconnects", () =>
       yield* fake.lose
       const ended = yield* Fiber.await(adding).pipe(Effect.timeoutOption("1 second"))
       assert.isTrue(Option.isSome(ended), "still waiting for a tab on the lost connection")
+    }).pipe(Effect.scoped, Effect.provide(fake.layer))
+  }).pipe(Effect.scoped))
+
+it.live("leaves no script from a clock install interrupted waiting for a tab, and installs later", () =>
+  Effect.gen(function*() {
+    const fake = yield* firefox
+    yield* Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const context = yield* browser.newContext()
+      yield* context.newPage
+      const before = fake.registeredCount()
+      yield* fake.openLateTab({ fate: "never" })
+      const install = context.clock.install({ mode: "controlled", at: "2026-01-01T09:00:00Z" })
+      const installing = yield* Effect.forkScoped(install)
+      yield* fake.listedLate
+      yield* Fiber.interrupt(installing)
+      assert.strictEqual(fake.registeredCount(), before)
+      yield* install
+      assert.strictEqual(fake.registeredCount(), before + 1)
+    }).pipe(Effect.scoped, Effect.provide(fake.layer))
+  }).pipe(Effect.scoped))
+
+it.live("keeps the script with the adjusted time when an adjustment is interrupted waiting for a tab", () =>
+  Effect.gen(function*() {
+    const fake = yield* firefox
+    yield* Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const context = yield* browser.newContext()
+      yield* context.newPage
+      yield* context.clock.install({ mode: "controlled", at: "2026-01-01T09:00:00Z" })
+      const installed = fake.registeredSources()
+      yield* fake.openLateTab({ fate: "never" })
+      const adjusting = yield* Effect.forkScoped(context.clock.adjust("1 hour"))
+      yield* fake.listedLate
+      yield* Fiber.interrupt(adjusting)
+      const adjusted = String(Date.parse("2026-01-01T10:00:00Z"))
+      const left = fake.registeredSources()
+      assert.strictEqual(left.length, installed.length)
+      assert.isFalse(installed.some((source) => source.includes(adjusted)))
+      assert.isTrue(left.some((source) => source.includes(adjusted)), `no script has the adjusted time: ${left}`)
     }).pipe(Effect.scoped, Effect.provide(fake.layer))
   }).pipe(Effect.scoped))
