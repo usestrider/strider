@@ -8,21 +8,33 @@ import type { Matcher } from "./urlPattern.ts"
 export const install = (secret?: string) => {
   const global = globalThis as any
   const Native = global.WebSocket
+  // A page can replace its global `URL`, as with `var URL`.
+  const NativeURL = global.URL
   const debug = global.console.debug.bind(global.console)
   const stringify = global.JSON.stringify.bind(global.JSON)
   const microtask = global.queueMicrotask.bind(global)
   const wellFormed = global.String.prototype.toWellFormed
   const blobBytes = global.Blob.prototype.arrayBuffer
-  const getter = (prototype: any, name: string) => {
+  const findGetter = (prototype: any, name: string) => {
     for (let at = prototype; at !== null; at = Object.getPrototypeOf(at)) {
       const get = Object.getOwnPropertyDescriptor(at, name)?.get
       if (get !== undefined) return get
     }
-    throw new TypeError(`No ${name} getter`)
+    return undefined
+  }
+  const getter = (prototype: any, name: string) => {
+    const get = findGetter(prototype, name)
+    if (get === undefined) throw new TypeError(`No ${name} getter`)
+    return get
   }
   const bufferLength = getter(global.ArrayBuffer.prototype, "byteLength")
   const blobSize = getter(global.Blob.prototype, "size")
   const isView = global.ArrayBuffer.isView
+  // From the document's own prototypes: a page can declare its own `Node`, and a `<form name="baseURI">` takes the
+  // place of `document.baseURI`. A worker has no document, or one its script made, which has no such getter.
+  const baseURI = global.document == null
+    ? undefined
+    : findGetter(Object.getPrototypeOf(global.document), "baseURI")
   // Brand checks, which hold for a buffer or Blob from another window, where `instanceof` doesn't.
   const isBuffer = (value: any) => {
     if (typeof value !== "object" || value === null) return false
@@ -343,6 +355,17 @@ export const install = (secret?: string) => {
       throw new global.DOMException("Close reason exceeds 123 bytes", "SyntaxError")
     }
   }
+  const parse = (input: string, base: string): URL | undefined => {
+    let url: URL
+    try {
+      url = new NativeURL(input, base)
+    } catch {
+      return undefined
+    }
+    if (url.protocol === "http:") url.protocol = "ws:"
+    if (url.protocol === "https:") url.protocol = "wss:"
+    return ["ws:", "wss:"].includes(url.protocol) && !url.hash ? url : undefined
+  }
   const pool = () => ({
     credit: 0,
     grant: 0,
@@ -400,22 +423,31 @@ export const install = (secret?: string) => {
       super()
       this.id = `${++next}`
       setState(this, { route: undefined, native: undefined, queues: { page: pool(), server: pool() } })
-      const url = new global.URL(String(input), global.location.href)
-      if (url.protocol === "http:") url.protocol = "ws:"
-      if (url.protocol === "https:") url.protocol = "wss:"
-      if (!["ws:", "wss:"].includes(url.protocol) || url.hash) {
-        throw new global.DOMException("Invalid WebSocket URL", "SyntaxError")
-      }
+      // With a route, the browser must open the URL the routes were checked against: given the page's own input, it
+      // would convert and resolve it again, possibly to one a route matches. So convert it once, here.
+      const given = `${input}`
+      let url: URL | undefined
       // The newest matching route of the highest rank: a page's routes come before its context's.
       let route: typeof routes[number] | undefined
-      for (const each of routes) {
-        if (each.match(url.href) && (route === undefined || each.rank >= route.rank)) route = each
+      // With no route, nothing can be bypassed, and what the URL is stays the browser's to say.
+      if (routes.length > 0) {
+        // The URL the standard gives the socket, against the base of the document the window has now: a popup's
+        // window can outlive its blank document, and a blank document's `location.href` can be empty.
+        url = parse(
+          given,
+          baseURI === undefined || global.document === undefined ? global.location.href : baseURI.call(global.document)
+        )
+        // Refused here: the browser might read it as a URL a route answers, and connect to it.
+        if (url === undefined) throw new global.DOMException("Invalid WebSocket URL", "SyntaxError")
+        for (const each of routes) {
+          if (each.match(url.href) && (route === undefined || each.rank >= route.rank)) route = each
+        }
       }
-      if (route === undefined) {
-        const native = new Native(input, protocols)
+      if (url === undefined || route === undefined) {
+        const native = new Native(url?.href ?? given, protocols)
         if (observers.length === 0) return native
         const offered = protocols === undefined ? [] : typeof protocols === "string" ? [protocols] : [...protocols]
-        return watch(native, url.href, offered.map(String))
+        return watch(native, native.url, offered.map(String))
       }
       if (url.href.length > 8192) throw new global.DOMException("Routing URL exceeds 8192 characters", "SyntaxError")
       const offered: Array<string> = []
@@ -670,7 +702,7 @@ export const install = (secret?: string) => {
         if (socket.readyState === 1) {
           socket.fire(
             "message",
-            new global.MessageEvent("message", { data: value, origin: new global.URL(socket.url).origin })
+            new global.MessageEvent("message", { data: value, origin: new NativeURL(socket.url).origin })
           )
         }
       } else P(socket).native?.send(value)
