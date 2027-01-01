@@ -14064,7 +14064,7 @@ describe("CDP workers a running page already had", () => {
                 exceptionDetails: { exceptionId: 1, text: "Uncaught", lineNumber: 0, columnNumber: 0 }
               }
               : command.method === "Runtime.evaluate"
-              ? { result: { type: "undefined" } }
+              ? { result: task ? { type: "string", value: "ran" } : { type: "undefined" } }
               : {}
             yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
           }
@@ -14418,12 +14418,19 @@ describe("CDP workers a running page already had", () => {
         assert.isTrue(listed(browser), "as one of a page that was itself frozen")
       })))
 
-  it.effect("sets up a worker whose page replaced the scheduler the task is posted with", () =>
-    run({ discovered: [worker], held: ["S1:Page.getFrameTree"], throws: "W" }, (browser) =>
-      Effect.gen(function*() {
-        yield* running(browser)
-        assert.isTrue(listed(browser))
-      })))
+  it.effect("lists no worker whose task throws, and warns", () => {
+    const warnings: Array<unknown> = []
+    return run(
+      { discovered: [worker], held: ["S1:Page.getFrameTree"], throws: "W" },
+      (browser) =>
+        Effect.gen(function*() {
+          yield* running(browser)
+          assert.isFalse(listed(browser))
+          assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+          assert.include(String(warnings), "isn't listed: Uncaught")
+        })
+    ).pipe(Effect.provide(Logger.layer([Logger.make(({ message }) => void warnings.push(message))])))
+  })
 
   it.effect("evaluates nothing in a worker whose script has yet to load", () =>
     run({ discovered: [worker], held: ["S1:Page.getFrameTree"], loading: true }, (browser) =>

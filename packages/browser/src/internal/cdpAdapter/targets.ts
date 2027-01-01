@@ -585,6 +585,17 @@ const cachedWorkerGate = (target: TargetEntry, waiting: boolean) => {
   )
 }
 
+// Posts a task with the worker global's own scheduler, which its script can't shadow or replace by name: the native
+// getter stays on the global's prototype chain, past the global's own properties. No free identifiers, so the
+// script's declarations don't reach it.
+const postedTask = "((g) => { const Obj = ({}).__proto__.constructor; " +
+  "const call = (() => {}).call.bind((() => {}).call); " +
+  "for (let o = Obj.getPrototypeOf(g); o !== null; o = Obj.getPrototypeOf(o)) { " +
+  "const own = Obj.getOwnPropertyDescriptor(o, 'scheduler'); if (own === undefined) continue; " +
+  "const scheduler = call(own.get, g); " +
+  "return call(Obj.getPrototypeOf(scheduler).postTask, scheduler, () => 'ran', { priority: 'user-blocking' }); } " +
+  "})(this)"
+
 /**
  * Finds whether a worker already running belongs to the document its page shows, and lists it only then. Nothing
  * Chromium sends tells a worker of a document in the back/forward cache from one of the current document, but a task
@@ -594,7 +605,8 @@ const cachedWorkerGate = (target: TargetEntry, waiting: boolean) => {
  *
  * Until then the worker is set up as a cached one. One found cached keeps its session, and is listed if its task runs
  * after all, as for a page that was itself frozen. One that answers nothing, as in a synchronous request, is waited
- * for no longer than a command, and is listed once its task runs.
+ * for no longer than a command, and is listed once its task runs. Only the task's own answer shows that it ran: a
+ * worker where it can't be posted isn't listed, and that is logged.
  */
 const placeWorker = (state: State, target: TargetEntry, parent: TargetEntry) => {
   const on = Protocol.on(target.session)
@@ -602,7 +614,7 @@ const placeWorker = (state: State, target: TargetEntry, parent: TargetEntry) => 
   const loaded = target.scriptLoaded
   const page = target.page!
   const evaluate = (expression: string, awaitPromise = false) =>
-    Runtime.evaluate({ expression, awaitPromise }).pipe(
+    Runtime.evaluate({ expression, awaitPromise, returnByValue: true }).pipe(
       on,
       Effect.provideService(Protocol.CommandTimeout, Duration.infinity)
     )
@@ -635,21 +647,31 @@ const placeWorker = (state: State, target: TargetEntry, parent: TargetEntry) => 
   const place = Effect.gen(function*() {
     if (loaded !== undefined) yield* Deferred.await(loaded)
     if (target.ended) return
-    // A page that replaced `scheduler` makes this throw, which is answered at once and counts as run
-    const task = yield* Effect.forkChild(
-      evaluate(`scheduler.postTask(() => "ran", { priority: "user-blocking" })`, true),
-      { startImmediately: true }
-    )
+    const task = yield* Effect.forkChild(evaluate(postedTask, true), { startImmediately: true })
     const stopped = yield* Effect.raceFirst(
       Fiber.join(task).pipe(Effect.as(false)),
       evaluate("0").pipe(Effect.andThen(evaluate("0")), Effect.as(true))
     )
     if (stopped) yield* state.control.run(foundCached)
-    yield* Fiber.join(task)
+    const reply = yield* Fiber.join(task)
+    const details = reply.exceptionDetails
+    if (details !== undefined || reply.result.value !== "ran") {
+      yield* Effect.logWarning(
+        `The worker ${target.targetId} isn't listed: ${
+          details?.exception?.description ?? details?.text ?? "the task posted in it didn't answer"
+        }`
+      )
+      return yield* state.control.run(foundCached)
+    }
     yield* state.control.settled(parent.session)
     yield* state.control.run(adopt.pipe(Effect.andThen(Effect.suspend(() => state.buffer.flush))))
   }).pipe(
-    // The session ended, or an evaluation failed
+    // A session that ended needs no warning
+    Effect.tapError((error) =>
+      target.ended || (error._tag === "ProtocolError" && error.reason._tag === "SessionEnded")
+        ? Effect.void
+        : Effect.logWarning(`The worker ${target.targetId} isn't listed`, error)
+    ),
     Effect.catchCause(() => state.control.run(foundCached))
   )
   const giveUp = Effect.gen(function*() {
@@ -711,7 +733,10 @@ const runWorkerGate = <E>(
     }))
   )
 
-/** Sets up the workers cached with a restored iframe, and those they started, on the sessions they have. */
+/**
+ * Sets up the cached workers under a restored iframe, or under a worker found to be the current document's
+ * (`placeWorker`), and those they started, on the sessions they have.
+ */
 const adoptWorkers = (state: State, parent: TargetEntry) => {
   for (const worker of state.targets.values()) {
     if (worker.kind !== "worker" || worker.attachedBy !== parent || worker.cached !== true || worker.ended) continue

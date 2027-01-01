@@ -25812,7 +25812,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           continue
         }
         if (command.method === "Runtime.evaluate") {
-          yield* reply({ result: { type: "undefined" } })
+          yield* reply({ result: { type: "string", value: "ran" } })
           continue
         }
         if (command.method === "Page.getFrameTree") {

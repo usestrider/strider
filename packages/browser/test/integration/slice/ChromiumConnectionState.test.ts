@@ -51,8 +51,9 @@ const dedicatedWorkerFixture = (url: string, port: number): string | undefined =
     case "/other-worker":
       return "<script>new Worker('/other.js').onmessage = () => { document.title = 'ready' }</script>"
     case "/other.js":
-      // A script can name its own scheduler without changing the browser's.
-      return "const scheduler = {}; postMessage('ready')"
+      // Shadows and replaces `scheduler` with one whose task runs at once, as a script may
+      return "const scheduler = { postTask: (run) => Promise.resolve(run()) }; " +
+        "Object.defineProperty(self, 'scheduler', { value: scheduler }); postMessage('ready')"
     case "/outer.js":
       return "new Worker('/inner.js').onmessage = () => postMessage('ready')"
     case "/inner.js":
