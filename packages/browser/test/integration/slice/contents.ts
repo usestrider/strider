@@ -5403,6 +5403,66 @@ register(function (self, n) {
           }))
         }), timeout)
 
+      it.effect("captures the part of the page named, where the page scrolls to negative coordinates", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const context = yield* Browser.newContext({
+              emulation: { viewport: { width: 500, height: 500, deviceScaleFactor: 1, mobile: false } }
+            })
+            const page = yield* context.newPage
+            // The color of one pixel of a capture, against a gradient's there
+            const assertPixel = (png: Uint8Array, x: number, y: number, expected: ReadonlyArray<number>) => {
+              const [pixel] = pngRegion(png, { x, y, width: 1, height: 1 })
+              for (const [index, value] of [...expected, 255].entries()) {
+                assert.approximately(pixel![index]!, value, 3, `pixel ${x},${y} is ${pixel}, expected ${expected}`)
+              }
+            }
+            // Right to left: a box from x = -200 to 500, red at its left end and blue at its right
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><html dir=rtl><style>html{scrollbar-width:none} body{margin:0}
+#a{position:absolute;right:0;top:600px;width:700px;height:20px;background:linear-gradient(90deg,rgb(250,0,0),rgb(0,0,250))}
+</style><div id=a></div><div style="height:2000px"></div>`
+              ),
+              { waitUntil: "load" }
+            )
+            // The page ends at x = 500, halfway along this clip
+            const clip = yield* page.screenshot({ area: { clip: cssRect({ x: 450, y: 605, width: 100, height: 10 }) } })
+            assertPixel(clip, 0, 0, [18, 0, 232])
+            assertPixel(clip, 49, 9, [0, 0, 250])
+            // Firefox captures nothing left of the page's origin beyond the viewport, where this element starts
+            if (name !== "Firefox") {
+              const element = yield* page.screenshot({ area: { element: page.locator("#a") } })
+              assert.deepStrictEqual(pngSize(element), { width: 700, height: 20 })
+              assertPixel(element, 0, 5, [250, 0, 0])
+              assertPixel(element, 699, 5, [0, 0, 250])
+            }
+            yield* page.evaluateInMainWorld(() => scrollTo(-200, 600))
+            const left = yield* page.screenshot({
+              area: { clip: cssRect({ x: -200, y: 605, width: 100, height: 10 }) }
+            })
+            assertPixel(left, 0, 0, [250, 0, 0])
+            assertPixel(left, 99, 9, [214, 0, 36])
+            // Bottom to top: a box from y = -200 to 500, red at its top and blue at its bottom
+            yield* page.goto(
+              fixtureUrl(
+                origin,
+                `<!DOCTYPE html><html dir=rtl style="writing-mode:vertical-rl;scrollbar-width:none"><body style="margin:0">
+<div style="position:absolute;right:100px;bottom:0;width:20px;height:700px;background:linear-gradient(180deg,rgb(250,0,0),rgb(0,0,250))"></div>`
+              ),
+              { waitUntil: "load" }
+            )
+            yield* page.evaluateInMainWorld(() => scrollTo(0, -200))
+            const top = yield* page.screenshot({
+              area: { clip: cssRect({ x: 385, y: -200, width: 10, height: 100 }) }
+            })
+            assertPixel(top, 0, 0, [250, 0, 0])
+            assertPixel(top, 9, 99, [214, 0, 36])
+          }))
+        }), timeout)
+
       it.effect("captures concurrent clips of one page, each its own", () =>
         Effect.gen(function*() {
           const { origin } = yield* site

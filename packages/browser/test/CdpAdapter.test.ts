@@ -3416,6 +3416,9 @@ const declaredScript = (command: Sent) =>
   !String(command.params?.worldName).startsWith("__strider_utility__")
 
 const metrics = {
+  // The deprecated fields, in device pixels, which Strider reads the scrollable area's edge from
+  layoutViewport: { pageX: 10, pageY: 20, clientWidth: 800, clientHeight: 600 },
+  visualViewport: { offsetX: 0, offsetY: 0, pageX: 10, pageY: 20, clientWidth: 800, clientHeight: 600, scale: 1 },
   cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 },
   cssVisualViewport: {
     offsetX: 0,
@@ -5721,6 +5724,86 @@ describe("Chromium screenshot viewport containment", () => {
         const capture = yield* Queue.take(h.captures)
         assert.deepStrictEqual(capture.params?.clip, clip)
         assert.strictEqual(capture.params?.captureBeyondViewport, beyond)
+        yield* replyCapture(h.browser, capture)
+        yield* Fiber.join(pending)
+      }).pipe(onTestClock))
+  }
+
+  // Replies in which the scrollable area starts left of, or above, the page's origin
+  const scrolled = (options: {
+    readonly layout: readonly [number, number]
+    readonly visual: readonly [number, number]
+    readonly offset?: readonly [number, number]
+    readonly size?: readonly [number, number]
+    readonly deviceWidth?: number
+  }) => {
+    const [width, height] = options.size ?? [800, 600]
+    const [offsetX, offsetY] = options.offset ?? [0, 0]
+    const [pageX, pageY] = options.visual
+    return {
+      ...metrics,
+      layoutViewport: { ...metrics.layoutViewport, pageX: options.layout[0], pageY: options.layout[1] },
+      visualViewport: { ...metrics.visualViewport, clientWidth: options.deviceWidth ?? width },
+      cssVisualViewport: { offsetX, offsetY, pageX, pageY, clientWidth: width, clientHeight: height, scale: 1 }
+    }
+  }
+  const rightToLeft = scrolled({ layout: [200, 0], visual: [0, 0] })
+  const clip = { x: 450, y: 605, width: 100, height: 10 }
+
+  for (
+    const [name, reply, options, sent] of [
+      [
+        "a right-to-left page at a device pixel ratio of 1.5",
+        scrolled({ layout: [119, 0], visual: [-120.66667, 0], size: [500, 500], deviceWidth: 750 }),
+        { clip },
+        { ...clip, x: 650, scale: 1 }
+      ],
+      [
+        "a left-to-right page at a fractional scroll and a device pixel ratio of 1.5",
+        scrolled({ layout: [50, 0], visual: [33.33333, 0], size: [500, 500], deviceWidth: 750 }),
+        { clip },
+        { ...clip, scale: 1 }
+      ],
+      [
+        "a pinch-zoomed page with a visual offset",
+        scrolled({ layout: [100, 40], visual: [-80, 70], offset: [20, 30], size: [400, 300] }),
+        { clip },
+        { ...clip, x: 650, scale: 1 }
+      ],
+      [
+        "a CSS-scale viewport capture",
+        rightToLeft,
+        { scale: "css" as const },
+        { x: 200, y: 0, width: 800, height: 600, scale: 0.5 }
+      ],
+      ["a full page", rightToLeft, { fullPage: true }, { x: 0, y: 0, width: 900, height: 1800, scale: 1 }],
+      [
+        "a subpixel clip left of the page's origin",
+        rightToLeft,
+        { clip: { x: -100.25, y: 20, width: 0.2, height: 10 } },
+        { x: 99.75, y: 20, width: 0.5, height: 10, scale: 1 }
+      ]
+    ] as const
+  ) {
+    it.effect(`measures the clip from the scrollable area's edge on ${name}`, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders(true)
+        const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+        assert(ready._tag === "PageReady")
+        const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+          format: "png",
+          quality: Option.none(),
+          fullPage: "fullPage" in options,
+          scale: "scale" in options ? options.scale : "device",
+          omitBackground: false,
+          clipScale: 1,
+          clip: "clip" in options ? Option.some(options.clip) : Option.none()
+        }))
+        const layout = yield* Queue.take(h.preparation)
+        yield* h.browser.receive({ id: layout.id, sessionId: layout.sessionId, result: reply })
+        if (!("fullPage" in options)) yield* replyScreenshotGeometry(h)
+        const capture = yield* Queue.take(h.captures)
+        assert.deepStrictEqual(capture.params?.clip, sent)
         yield* replyCapture(h.browser, capture)
         yield* Fiber.join(pending)
       }).pipe(onTestClock))
