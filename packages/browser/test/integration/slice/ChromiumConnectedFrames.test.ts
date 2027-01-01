@@ -6,7 +6,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, Dialog, Expect, type Frame, Locator, type Page } from "@usestrider/browser"
+import { Browser, ConsoleMessage, Deadline, Dialog, Expect, type Frame, Locator, type Page } from "@usestrider/browser"
 import { Chromium } from "@usestrider/browser/chromium"
 import { Protocol } from "@usestrider/browser/protocol"
 import * as Context from "effect/Context"
@@ -132,6 +132,38 @@ describe("Chromium connected frames", () => {
           { inspect: shape(inspected), control: shape(controlled) },
           { inspect: expected, control: expected },
           "the client that connected"
+        )
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    timeout
+  )
+
+  it.live(
+    "a client that connects sees what a frame removed before it connected logged",
+    () =>
+      Effect.gen(function*() {
+        const { origin } = yield* site
+        const { endpoint } = yield* startable.start
+        const first = yield* connect(endpoint)
+        const loaded = yield* first.newPage()
+        yield* loaded.goto(fixtureUrl(
+          origin,
+          `<script>onload = () => { const gone = document.body.appendChild(document.createElement("iframe"));` +
+            `gone.contentWindow.console.log("gone"); gone.remove() }</script>`
+        ))
+
+        const second = yield* connect(endpoint)
+        const tabs = yield* Effect.filter(
+          yield* second.pages,
+          (page) => Effect.map(page.url, (url) => url.startsWith(origin))
+        )
+        const tab = tabs[0]!
+        const entries = yield* Effect.scoped(Effect.flatMap(
+          tab.inspect,
+          (page) => Effect.map(ConsoleMessage.history(page), (history) => history.entries)
+        ))
+        assert.deepStrictEqual(
+          entries.map((message) => ({ text: message.text, frame: message.frame })),
+          [{ text: "gone", frame: Option.none() }]
         )
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     timeout

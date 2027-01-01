@@ -27743,6 +27743,106 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  /** The same call as Chromium sends it once its context is gone. */
+  const gone = (text: string, timestamp: number) =>
+    [consoled(text, timestamp)[0], { ...consoled(text, timestamp)[1], executionContextId: 0 }] as const
+
+  for (const ended of [true, false]) {
+    it.live(`reports once a call sent again with no context, its context's end ${ended ? "heard" : "unheard"}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.attaching.replays["again-child Runtime.enable"] = [gone("early", 5)]
+          h.attaching.replays["third-child Runtime.enable"] = [gone("early", 5)]
+          yield* reportedThenLeft(h, false, consoled("early", 5), ...(ended ? [destroyed7] : []))
+          yield* goBack(h)
+          yield* leave(h, "again-child")
+          yield* goBack(h, "third-child")
+          assert.deepStrictEqual(h.messages(), ["early"])
+        })
+      ))
+  }
+
+  it.live("neither loses nor repeats calls of one time from two contexts, one of them gone", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const other = [consoled("other", 5)[0], { ...consoled("other", 5)[1], executionContextId: 9 }] as const
+        const alive = ["Runtime.executionContextCreated", context(9, "child")] as const
+        for (const session of ["again-child", "third-child"]) {
+          h.attaching.replays[`${session} Runtime.enable`] = [alive, gone("early", 5), other, gone("new", 6)]
+        }
+        yield* reportedThenLeft(h, false, consoled("early", 5), alive, other)
+        yield* goBack(h)
+        yield* leave(h, "again-child")
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual(h.messages(), ["early", "other", "new"])
+      })
+    ))
+
+  it.live("reports a call sent with no context as the page's, with no realm or frame", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* hear(h, "child", gone("unheard", 5))
+        const [fact] = h.facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [fact] : [])
+        assert.deepStrictEqual(
+          [fact!.message.text, fact!.realm, fact!.message.frame, fact!.message.origin._tag, fact!.args],
+          ["unheard", Option.none(), Option.none(), "Page", undefined]
+        )
+      })
+    ))
+
+  it.live("never reports the WebSocket capture call sent with no context", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* hear(h, "child", gone("__striderWebSocketCapture:token [object Object]", 5), gone("shown", 6))
+        assert.deepStrictEqual(h.messages(), ["shown"])
+      })
+    ))
+
+  it.live("never reports a call from a world left out, sent again with no context", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const foreign = [
+          "Runtime.executionContextCreated",
+          {
+            context: { ...context(7, "child").context, name: "theirs", auxData: { frameId: "child", isDefault: false } }
+          }
+        ] as const
+        h.attaching.replays["again-child Runtime.enable"] = [gone("theirs", 5)]
+        yield* reportedThenLeft(h, false)
+        yield* goBack(h, "first-child")
+        yield* hear(h, "first-child", foreign, consoled("theirs", 5))
+        yield* leave(h, "first-child")
+        yield* goBack(h)
+        assert.deepStrictEqual(h.messages(), [])
+      })
+    ))
+
+  for (const holding of ["for a frame not yet listed", "for a pending realm"]) {
+    it.live(`keeps a call sent with no context in its place among calls held ${holding}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          const frame = holding === "for a pending realm" ? "T1" : "same"
+          h.trees.current = tree(node("same"))
+          yield* h.leaveAndReturn
+          yield* h.emit("Runtime.executionContextCreated", context(1, frame))
+          yield* h.emit("Runtime.consoleAPICalled", logged(1, "before"))
+          yield* h.emit("Runtime.consoleAPICalled", logged(0, "gone"))
+          yield* h.emit("Runtime.consoleAPICalled", logged(1, "after"))
+          yield* h.restore
+          yield* h.settle
+          assert.deepStrictEqual(h.messages(), ["before", "gone", "after"])
+          const committed = h.facts.findIndex((fact) =>
+            fact._tag === "NavigationEnded" && fact.outcome._tag === "Restored"
+          )
+          assert.isBelow(committed, h.facts.findIndex((fact) => fact._tag === "ConsoleMessage"))
+        })
+      ))
+  }
+
   it.live("reports what a restored child logged in pageshow, after its realm", () =>
     run((h) =>
       Effect.gen(function*() {

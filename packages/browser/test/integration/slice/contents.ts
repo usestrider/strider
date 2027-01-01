@@ -8103,6 +8103,83 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
+        /** A script that logs `text` in the frame `frameExpression` gives, and removes that frame. */
+        const logsAndRemoves = (frameExpression: string, text: string) =>
+          `{ const gone = ${frameExpression}; gone.contentWindow.console.log(${text}); gone.remove() }`
+        const added = `document.body.appendChild(document.createElement("iframe"))`
+
+        /** Leaves the page and comes back, and reads the history once `last` has arrived. */
+        const restoreAndRead = Effect.fnUntraced(function*(
+          page: Page.Page,
+          origin: string,
+          nth: number,
+          last: ReadonlyArray<string>
+        ) {
+          yield* page.goto(fixtureUrl(origin, `away ${nth}`), { waitUntil: "load" })
+          const arrived = yield* Effect.forEach(last, (text) =>
+            ConsoleMessage.next(page, { text }).pipe(Deadline.within("5 seconds")))
+          assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+          yield* Effect.all(arrived)
+          return (yield* ConsoleMessage.history(page)).entries.map((message) =>
+            message.text
+          ).sort()
+        })
+
+        it.effect("reports once what frames removed before Strider heard them logged around a restore", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const shows = fixtureUrl(
+              crossSite,
+              `<p>shows</p><script>let n = 0; onpageshow = event => { if (!event.persisted) return; n++;` +
+                logsAndRemoves(added, `"shown " + n`) +
+                `console.log("after " + n) }</script>`
+            )
+            const hides = fixtureUrl(
+              origin,
+              `<p>hides</p><script>let n = 0; onpagehide = () => { n++;` +
+                logsAndRemoves(added, `"hidden " + n`) +
+                `console.log("left " + n) }</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${shows}"></iframe><iframe src="${hides}"></iframe>`), {
+                waitUntil: "load"
+              })
+              const first = ["after 1", "hidden 1", "left 1", "shown 1"]
+              assert.deepStrictEqual(yield* restoreAndRead(page, origin, 1, ["after 1", "left 1"]), first)
+              assert.deepStrictEqual(
+                yield* restoreAndRead(page, origin, 2, ["after 2", "left 2"]),
+                [...first, "after 2", "hidden 2", "left 2", "shown 2"].sort()
+              )
+            }))
+          }), timeout)
+
+        it.effect("reports once what a frame a cross-site frame removed in pagehide logged, with a route", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const child = fixtureUrl(
+              crossSite,
+              `<iframe id="f1" srcdoc="<p>1</p>"></iframe><iframe id="f2" srcdoc="<p>2</p>"></iframe>` +
+                `<script>let n = 0; onpagehide = () => { n++;` +
+                logsAndRemoves(`document.getElementById("f" + n)`, `"hidden " + n`) +
+                `console.log("left " + n) }</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              // A route keeps a session on the cached frame
+              yield* page.route("https://unused.test/**", () =>
+                Route.fulfill(HttpServerResponse.text("unused")))
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${child}"></iframe>`), { waitUntil: "load" })
+              const first = ["hidden 1", "left 1"]
+              assert.deepStrictEqual(yield* restoreAndRead(page, origin, 1, ["left 1"]), first)
+              assert.deepStrictEqual(
+                yield* restoreAndRead(page, origin, 2, ["left 2"]),
+                [...first, "hidden 2", "left 2"]
+                  .sort()
+              )
+            }))
+          }), timeout)
+
         it.effect("reports history changes across restored frames in the order pageshow made them", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -8222,15 +8299,22 @@ document.getElementById("form").addEventListener("submit", (event) => {
             })
             const next = fixtureUrl(origin, `<p>next</p>`)
             yield* frame.goto(next)
-            const after = yield* page.frames.waitFor((tree) => tree.children[1]?.url === next)
+            const after = yield* page.frames.waitFor((tree) =>
+              tree.children[1]?.url === next
+            )
             // An iframe is named by its element's name, or its id where it has none; Chromium follows its
             // window.name at each navigation, stock WebKit doesn't, and Firefox reports no names
             const source = frameNameSource[name]
-            const reported = (value: string) => source === "none" ? Option.none() : Option.some(value)
+            const reported = (value: string) =>
+              source === "none" ? Option.none() : Option.some(value)
             assert.deepStrictEqual({
               page: after.name,
-              before: before.children.map((frame) => frame.name),
-              after: after.children.map((frame) => frame.name)
+              before: before.children.map((frame) =>
+                frame.name
+              ),
+              after: after.children.map((frame) =>
+                frame.name
+              )
             }, {
               page: Option.none(),
               before: [reported("uno"), Option.none(), reported("tres")],
