@@ -386,6 +386,8 @@ export const commit = (
     readonly origin: string
     /** The frame's name, as `Page.Frame` reports it: the page's main frame has none, an unnamed frame `""`. */
     readonly name?: string | undefined
+    /** The session that says the frame shows it. */
+    readonly reportedBy?: TargetEntry | undefined
   },
   createdBy: (navigation: NavigationEntry | undefined) => Adapter.DocumentCreatedBy,
   navigation: NavigationEntry | undefined,
@@ -414,6 +416,7 @@ export const commit = (
     url: snapshot.url,
     origin: snapshot.origin,
     name: snapshot.name,
+    reportedBy: snapshot.reportedBy,
     unreachableUrl: snapshot.unreachableUrl,
     generation: 0,
     readiness: undefined,

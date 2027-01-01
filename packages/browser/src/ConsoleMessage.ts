@@ -376,6 +376,8 @@ export type Source = typeof Source.Type
  * iframe then moved to its parent's process or was removed before the restore finished: it names the iframe's frame
  * where that is still there, and otherwise `none`. Strider hears such a message where the page had a route, a binding,
  * an init script, or an override in force (a viewport aside), or one of its cached iframes had a request in flight.
+ * What a same-site iframe logs as its page is restored can have no arguments too, where the iframe then moves to
+ * another site, or is inside another iframe and loads another document. It names the iframe's frame.
  *
  * `timestamp` is when the browser logged the message, by the browser's wall clock, to the millisecond: the time a
  * message logged again was logged again, on every browser. It is the clock of the machine the browser runs on, so it
