@@ -79,7 +79,7 @@ export const webSocketHandshake = (name: "Firefox", backend: Layer.Layer<Browser
         Effect.gen(function*() {
           const served = yield* serve
           const page = yield* SharedContext.newPage
-          yield* page.goto(served.http)
+          yield* page.goto(served.http, { waitUntil: "load" })
           const seen: Array<string> = []
           const fetched: Array<number> = []
           yield* page.route(`${served.ws}/ws`, (intercepted) =>
@@ -139,7 +139,7 @@ export const webSocketHandshake = (name: "Firefox", backend: Layer.Layer<Browser
             })
           )
           const page = yield* SharedContext.newPage
-          yield* page.goto(served.http)
+          yield* page.goto(served.http, { waitUntil: "load" })
           yield* page.route(
             "**/ws",
             yield* Route.fromHar(har, { notFound: "fallthrough" }).pipe(Effect.provide(NodeFileSystem.layer))
@@ -157,7 +157,7 @@ export const webSocketHandshake = (name: "Firefox", backend: Layer.Layer<Browser
             httpCredentials: { origin: served.http, username: "user", password: Redacted.make("password") }
           })
           const page = yield* context.newPage
-          yield* page.goto(served.http)
+          yield* page.goto(served.http, { waitUntil: "load" })
           assert.isTrue(yield* page.evaluateInMainWorld(opens, `${served.ws}/private`))
         }).pipe(Effect.scoped))
     })
