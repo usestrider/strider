@@ -47,6 +47,9 @@ import {
   frameById,
   type FrameEntry,
   frameOf,
+  handOverEnded,
+  type HeardContext,
+  type PageEntry,
   placement,
   placementOf,
   realmEnd,
@@ -229,7 +232,16 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
   if (target === undefined) return
   const context = params.context
   if (target.contexts !== undefined) {
-    target.contexts.set(context.uniqueId ?? String(context.id), deferred(params, event, contextCreated))
+    const about = (context.auxData ?? {}) as { frameId?: string; isDefault?: boolean }
+    const heard: HeardContext = {
+      id: context.id as number,
+      frame: about.frameId,
+      leftOut: about.isDefault !== true && WorldNames.logical(state.worlds, context.name) === undefined
+    }
+    target.contexts.set(
+      context.uniqueId ?? String(context.id),
+      deferred(params, event, contextCreated, { context: heard })
+    )
     if (target.cached === true) return
   }
   const auxData = (context.auxData ?? {}) as { frameId?: string; isDefault?: boolean; type?: string }
@@ -417,6 +429,48 @@ function contextDestroyed(params: Runtime.ExecutionContextDestroyedParams, event
   if (realm !== undefined) removeRealm(state, realm, realmEnd(state, realm))
 }
 
+/** A console call reported without its realm, and so without its arguments. */
+const goneCall = (
+  params: Runtime.ConsoleAPICalledParams,
+  page: L1Target.NavigableId,
+  frame: L1Target.NavigableId | undefined,
+  text: string,
+  at: ReturnType<typeof Adapter.now>
+): Adapter.Fact => {
+  const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
+  return {
+    _tag: "ConsoleMessage",
+    realm: Option.none(),
+    args: undefined,
+    message: new ConsoleMessage.ConsoleMessage({
+      level: Kit.consoleLevel(params.type),
+      text,
+      location: Kit.topLocation(stackTrace),
+      stackTrace,
+      origin: { _tag: "Page", page },
+      frame: Option.fromUndefinedOr(frame),
+      source: { _tag: "Page", method: Kit.consoleMethod(params.type) },
+      timestamp: EpochTime.fromMillis(params.timestamp),
+      at
+    })
+  }
+}
+
+const formatted = (params: Runtime.ConsoleAPICalledParams): string =>
+  ConsoleFormat.format(params.args.map(Kit.argumentOf("v8")))
+
+/** Chromium's text for a call whose context is destroyed, which it sends as one string. */
+const textOfGone = (params: Runtime.ConsoleAPICalledParams): string => {
+  const first = params.args[0]?.value
+  return params.args.length === 1 && typeof first === "string" ? first : formatted(params)
+}
+
+/** Whether a console call is Strider's own, the WebSocket capture's. */
+const isCapture = (params: Runtime.ConsoleAPICalledParams): boolean => {
+  const first = params.args[0]?.value
+  return params.type === "debug" && typeof first === "string" && first.startsWith(captureMarker)
+}
+
 /**
  * Reports a console call whose context is destroyed, which Chromium sends with context 0 and its arguments as one
  * string. Nothing says which frame wrote it, so it is the page's, with no realm, frame, or arguments.
@@ -425,29 +479,10 @@ const calledInGoneContext = (params: Runtime.ConsoleAPICalledParams, event: Even
   const { state, target } = event
   const page = target?.page
   if (target === undefined || page === undefined) return
-  const first = params.args[0]?.value
   const at = Adapter.now()
   const report = () => {
     if (callReportedBefore(target, params.timestamp, 0, event.received)) return
-    const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
-    const fact: Adapter.Fact = {
-      _tag: "ConsoleMessage",
-      realm: Option.none(),
-      args: undefined,
-      message: new ConsoleMessage.ConsoleMessage({
-        level: Kit.consoleLevel(params.type),
-        text: params.args.length === 1 && typeof first === "string"
-          ? first
-          : ConsoleFormat.format(params.args.map(Kit.argumentOf("v8"))),
-        location: Kit.topLocation(stackTrace),
-        stackTrace,
-        origin: { _tag: "Page", page: page.id },
-        frame: Option.none(),
-        source: { _tag: "Page", method: Kit.consoleMethod(params.type) },
-        timestamp: EpochTime.fromMillis(params.timestamp),
-        at
-      })
-    }
+    const fact = goneCall(params, page.id, undefined, textOfGone(params), at)
     // Outside a page's session, a realm not yet reported holds its calls, which this one was sent among
     const holding = target.kind === "page" ? undefined : pendingRealm()
     if (holding === undefined) state.buffer.emit(fact)
@@ -459,8 +494,148 @@ const calledInGoneContext = (params: Runtime.ConsoleAPICalledParams, event: Even
   say(target, event.received, undefined, waits, report)
 }
 
+/**
+ * The frame of a message whose session ended before its iframe was listed: the iframe's, if it is listed by now and the
+ * message is of the iframe's own document.
+ */
+const frameLeft = (state: State, target: TargetEntry, own: boolean): L1Target.NavigableId | undefined =>
+  own ? state.frames.get(target.targetId)?.id : undefined
+
+/** {@link Deferrable.outlived} for a console call. */
+const calledBeforeEnd = (params: Runtime.ConsoleAPICalledParams, event: Event) => {
+  const at = Adapter.now()
+  return (contexts: ReadonlyMap<number, HeardContext>) => {
+    const { state, target } = event
+    const page = target?.page
+    if (target === undefined || page === undefined || isCapture(params)) return
+    const contextId = params.executionContextId as number
+    const context = contexts.get(contextId)
+    const leftOut = context?.leftOut === true
+    // A context the session never reported names nothing, as in a live session
+    if (contextId !== 0 && context === undefined && !leftOut) return
+    // One of another connection's world counts as reported, so that it isn't once it comes with context 0
+    if (callReportedBefore(target, params.timestamp, contextId, event.received) || leftOut) return
+    state.buffer.emit(goneCall(
+      params,
+      page.id,
+      frameLeft(state, target, context?.frame === target.targetId),
+      contextId === 0 ? textOfGone(params) : formatted(params),
+      at
+    ))
+  }
+}
+
 const heardAfresh = (_params: unknown, { target }: Event) => {
   if (target !== undefined) replaying(target)
+}
+
+/** Whether an entry is one to report. */
+const isReportable = (entry: Log.LogEntry): boolean =>
+  // A worker's own console calls come again on its page's session as `worker` entries
+  entry.source !== "worker" &&
+  // With a timestamp of 0, Chromium's note of how many entries its full store no longer shows
+  entry.timestamp !== 0
+
+const entryId = (entry: Log.LogEntry): string =>
+  contentId([entry.source, entry.level, entry.text, entry.url, entry.lineNumber])
+
+const entryFact = (
+  entry: Log.LogEntry,
+  realm: RealmEntry | undefined,
+  page: L1Target.NavigableId | undefined,
+  frame: L1Target.NavigableId | undefined,
+  at: ReturnType<typeof Adapter.now>
+): Extract<Adapter.Fact, { readonly _tag: "ConsoleMessage" }> => {
+  const stackTrace = Kit.stackFrames(entry.stackTrace?.callFrames, 0)
+  // CDP's lines are 0-based; a location is 1-based. An entry with no stack names only a line
+  const location = stackTrace.length > 0
+    ? Kit.topLocation(stackTrace)
+    : Option.map(Urls.reportedOption(entry.url ?? ""), (url) => ({
+      url,
+      line: (entry.lineNumber ?? 0) + 1,
+      column: 1,
+      scriptId: Option.none()
+    }))
+  return {
+    _tag: "ConsoleMessage",
+    realm: Option.fromUndefinedOr(realm?.id),
+    message: new ConsoleMessage.ConsoleMessage({
+      level: entry.level === "verbose" ? "debug" : Kit.consoleLevel(entry.level),
+      text: entry.text,
+      location,
+      stackTrace,
+      origin: realm !== undefined ? { _tag: "Worker", realm: realm.id } : { _tag: "Page", page: page! },
+      frame: Option.fromUndefinedOr(frame),
+      source: { _tag: "Browser", category: categoryOf(entry) },
+      timestamp: EpochTime.fromMillis(entry.timestamp),
+      at
+    })
+  }
+}
+
+/** {@link Deferrable.outlived} for a `Log` entry, which names no context, and so is taken as the iframe's. */
+const addedBeforeEnd = ({ entry }: Log.EntryAddedParams, event: Event) => {
+  const at = Adapter.now()
+  return () => {
+    const { state, target } = event
+    const page = target?.page
+    if (target === undefined || page === undefined || !isReportable(entry)) return
+    if (reportedBefore(target, "entry", entry.timestamp, entryId(entry), event.received)) return
+    state.buffer.emit(entryFact(entry, undefined, page.id, frameLeft(state, target, true), at))
+  }
+}
+
+const exceptionFact = (
+  { exceptionDetails: details }: Runtime.ExceptionThrownParams,
+  realm: RealmEntry | undefined,
+  page: PageEntry | undefined,
+  at: ReturnType<typeof Adapter.now>
+): Extract<Adapter.Fact, { readonly _tag: "UncaughtException" }> => {
+  const exception = details.exception
+  // `Uncaught TypeError: …`, or with no exception object, as for a script from another origin without CORS or a
+  // timer an evaluation set, `Uncaught a string`
+  const text = details.text.replace(/^Uncaught (\(in promise\) )?/, "")
+  const stackTrace = Kit.stackFrames(details.stackTrace?.callFrames, 0)
+  const thrown = exceptionParts(exception, text, details.stackTrace?.callFrames)
+  // A script that doesn't parse has no frames, and the details name its script and where it failed, 0-based
+  const location = stackTrace.length > 0
+    ? Kit.topLocation(stackTrace)
+    : Option.map(Urls.reportedOption(details.url ?? ""), (url) => ({
+      url,
+      line: details.lineNumber + 1,
+      column: details.columnNumber + 1,
+      scriptId: details.scriptId === undefined ? Option.none() : Option.some(details.scriptId as string)
+    }))
+  return {
+    _tag: "UncaughtException",
+    realm: Option.fromUndefinedOr(realm?.id),
+    exception: new UncaughtException.UncaughtException({
+      kind: details.text.startsWith("Uncaught (in promise)") ? "unhandledRejection" : "thrown",
+      name: thrown.name,
+      message: thrown.message,
+      stack: thrown.stack,
+      stackTrace,
+      location,
+      origin: realm?.frame !== undefined
+        ? { _tag: "Page", page: realm.frame.page.id }
+        : realm !== undefined
+        ? { _tag: "Worker", realm: realm.id }
+        : { _tag: "Page", page: page?.id ?? ("" as L1Target.NavigableId) },
+      at
+    })
+  }
+}
+
+/** {@link Deferrable.outlived} for an exception, which names no frame once its realm is gone. */
+const thrownBeforeEnd = (params: Runtime.ExceptionThrownParams, event: Event) => {
+  const at = Adapter.now()
+  return () => {
+    const { state, target } = event
+    if (target?.page === undefined) return
+    const id = params.exceptionDetails.exceptionId
+    if (reportedBefore(target, "exception", params.timestamp, id, event.received)) return
+    state.buffer.emit(exceptionFact(params, undefined, target.page, at))
+  }
 }
 
 export const register = (handlers: Kit.Handlers<Event>) =>
@@ -473,8 +648,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // What is kept was said before this, and its realms go below
       if (target !== undefined) dropUnlisted(target, true)
       // What Chromium keeps for the incoming document follows, which a cached iframe's session holds in order
-      if (target?.cached === true) (target.heard ??= []).push(deferred(params, event, heardAfresh))
-      else heardAfresh(params, event)
+      if (target?.cached === true) {
+        const outlived = () => replaying(target)
+        ;(target.heard ??= []).push(deferred(params, event, heardAfresh, { outlived, afresh: true }))
+      } else heardAfresh(params, event)
       for (const uniqueId of Array.from(target?.contexts?.keys() ?? [])) {
         const destroyed = { executionContextUniqueId: uniqueId } as Runtime.ExecutionContextDestroyedParams
         heldEnd(state, target!, uniqueId, deferred(destroyed, event, contextDestroyed))
@@ -483,7 +660,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target !== undefined) target.leftOut = undefined
       // With a traversal in flight, what follows on the page's session is the incoming document's
       const page = target?.kind === "page" ? target.page : undefined
-      if (page !== undefined && traversing(state, page)) page.incoming ??= { kept: [], unlisted: [] }
+      if (page !== undefined && traversing(state, page)) {
+        // After what was kept is dropped above, which would report these before the page is restored
+        handOverEnded(page, page.incoming ??= { kept: [], unlisted: [] })
+      }
       for (const realm of Array.from(state.realms.values())) {
         if (realm.target === target) {
           removeRealm(state, realm, realmEnd(state, realm))
@@ -494,13 +674,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const { state, target } = event
       if (target === undefined) return
       if (target.cached === true) {
-        ;(target.heard ??= []).push(deferred(params, event, called))
+        ;(target.heard ??= []).push(deferred(params, event, called, { outlived: calledBeforeEnd(params, event) }))
         return
       }
       // Strider's own call, which reaches here once no host bridge is there to take it: as a replay after its route
       // is released
-      const first = params.args[0]?.value
-      if (params.type === "debug" && typeof first === "string" && first.startsWith(captureMarker)) {
+      if (isCapture(params)) {
         const objectId = params.args[1]?.objectId
         if (objectId !== undefined) {
           state.buffer.later(Runtime.releaseObject({ objectId }).pipe(Protocol.on(target.session), Effect.ignore))
@@ -562,7 +741,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           args,
           message: new ConsoleMessage.ConsoleMessage({
             level: Kit.consoleLevel(params.type),
-            text: ConsoleFormat.format(params.args.map(Kit.argumentOf("v8"))),
+            text: formatted(params),
             location: Kit.topLocation(stackTrace),
             stackTrace,
             origin: realm.frame !== undefined
@@ -584,7 +763,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const { state, target } = event
       if (target === undefined) return
       if (target.cached === true) {
-        ;(target.heard ??= []).push(deferred(params, event, added))
+        ;(target.heard ??= []).push(deferred(params, event, added, { outlived: addedBeforeEnd(params, event) }))
         return
       }
       const entry = params.entry
@@ -596,47 +775,17 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           }
         }
       }
-      // A worker's own console calls come again on its page's session as `worker` entries
-      if (entry.source === "worker") return
-      // With a timestamp of 0, Chromium's note of how many entries its full store no longer shows
-      if (entry.timestamp === 0) return
+      if (!isReportable(entry)) return
       // Only a worker's target has a realm of its own
       const realm = target.realm
       const page = target.page
       if (realm === undefined && page === undefined) return
-      const content = contentId([entry.source, entry.level, entry.text, entry.url, entry.lineNumber])
       const at = Adapter.now()
       const report = () => {
-        if (reportedBefore(target, "entry", entry.timestamp, content, event.received)) return
-        const stackTrace = Kit.stackFrames(entry.stackTrace?.callFrames, 0)
-        // CDP's lines are 0-based; a location is 1-based. An entry with no stack names only a line
-        const location = stackTrace.length > 0
-          ? Kit.topLocation(stackTrace)
-          : Option.map(Urls.reportedOption(entry.url ?? ""), (url) => ({
-            url,
-            line: (entry.lineNumber ?? 0) + 1,
-            column: 1,
-            scriptId: Option.none()
-          }))
-        const fact: Adapter.Fact = {
-          _tag: "ConsoleMessage",
-          realm: Option.fromUndefinedOr(realm?.id),
-          message: new ConsoleMessage.ConsoleMessage({
-            level: entry.level === "verbose" ? "debug" : Kit.consoleLevel(entry.level),
-            text: entry.text,
-            location,
-            stackTrace,
-            origin: realm !== undefined
-              ? { _tag: "Worker", realm: realm.id }
-              : { _tag: "Page", page: page!.id },
-            // An entry names no frame: it is its session's, an out-of-process frame's or else the page's main frame's
-            frame: realm !== undefined ? Option.none() : Option.some(target.frame?.id ?? page!.id),
-            source: { _tag: "Browser", category: categoryOf(entry) },
-            timestamp: EpochTime.fromMillis(entry.timestamp),
-            at
-          })
-        }
-        deliver(state, target, realm, fact)
+        if (reportedBefore(target, "entry", entry.timestamp, entryId(entry), event.received)) return
+        // An entry names no frame: it is its session's, an out-of-process frame's or else the page's main frame's
+        const frame = realm !== undefined ? undefined : target.frame?.id ?? page!.id
+        deliver(state, target, realm, entryFact(entry, realm, page?.id, frame, at))
       }
       say(target, event.received, undefined, () => false, report)
     })
@@ -644,7 +793,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const { state, target } = event
       if (target === undefined) return
       if (target.cached === true) {
-        ;(target.heard ??= []).push(deferred(params, event, thrownIn))
+        ;(target.heard ??= []).push(deferred(params, event, thrownIn, { outlived: thrownBeforeEnd(params, event) }))
         return
       }
       const details = params.exceptionDetails
@@ -664,42 +813,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const realm = held
         // Of a frame never listed
         if (realm === undefined && ofUnlisted) return
-        const exception = details.exception
         if (reportedBefore(target, "exception", params.timestamp, details.exceptionId, event.received)) return
-        // `Uncaught TypeError: …`, or with no exception object, as for a script from another origin without CORS or a
-        // timer an evaluation set, `Uncaught a string`
-        const text = details.text.replace(/^Uncaught (\(in promise\) )?/, "")
-        const stackTrace = Kit.stackFrames(details.stackTrace?.callFrames, 0)
-        const thrown = exceptionParts(exception, text, details.stackTrace?.callFrames)
-        // A script that doesn't parse has no frames, and the details name its script and where it failed, 0-based
-        const location = stackTrace.length > 0
-          ? Kit.topLocation(stackTrace)
-          : Option.map(Urls.reportedOption(details.url ?? ""), (url) => ({
-            url,
-            line: details.lineNumber + 1,
-            column: details.columnNumber + 1,
-            scriptId: details.scriptId === undefined ? Option.none() : Option.some(details.scriptId as string)
-          }))
-        const fact: Adapter.Fact = {
-          _tag: "UncaughtException",
-          realm: Option.fromUndefinedOr(realm?.id),
-          exception: new UncaughtException.UncaughtException({
-            kind: details.text.startsWith("Uncaught (in promise)") ? "unhandledRejection" : "thrown",
-            name: thrown.name,
-            message: thrown.message,
-            stack: thrown.stack,
-            stackTrace,
-            location,
-            origin: realm?.frame !== undefined
-              ? { _tag: "Page", page: realm.frame.page.id }
-              : realm !== undefined
-              ? { _tag: "Worker", realm: realm.id }
-              : { _tag: "Page", page: target.page?.id ?? ("" as L1Target.NavigableId) },
-            at
-          })
-        }
+        const fact = exceptionFact(params, realm, target.page, at)
         // Read from the event alone: a read in the page would wait while it shows a dialog or runs a busy loop
-        const objectId = exception?.objectId
+        const objectId = details.exception?.objectId
         if (objectId !== undefined) {
           state.buffer.later(Runtime.releaseObject({ objectId }).pipe(Protocol.on(target.session), Effect.ignore))
         }
