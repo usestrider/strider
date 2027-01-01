@@ -5865,7 +5865,8 @@ describe("Chromium screenshot viewport containment", () => {
       yield* replyScreenshotGeometry(h)
       const capture = yield* Queue.take(h.captures)
       // 2199450 device pixels
-      assert.approximately((capture.params?.clip as { y: number }).y, clip.y + 1999499.94, 0.1)
+      const sent = capture.params?.clip as { readonly y: number }
+      assert.approximately(sent.y, clip.y + 1999499.94, 0.1)
       yield* replyCapture(h.browser, capture)
       yield* Fiber.join(pending)
     }).pipe(onTestClock))
