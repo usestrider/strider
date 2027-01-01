@@ -717,6 +717,27 @@ describe("a closing page's cleanup", () => {
       yield* Deferred.succeed(reply, undefined)
     }).pipe(Effect.scoped))
 
+  it.effect("reports a document removal failure after the caller stopped waiting", () =>
+    Effect.gen(function*() {
+      const ownership = yield* withClock(Ownership.make())
+      const page = yield* pageOf(true)
+      const reply = yield* Deferred.make<void, Error>()
+      const logs: Array<string> = []
+      const logger = Logger.make(({ cause, message }) => {
+        logs.push(`${String(message)} ${String(cause)}`)
+      })
+      const removing = yield* ownership.inPage(page, Deferred.await(reply), "removal").pipe(
+        Protocol.withCommandTimeout("1 second"),
+        Effect.provideService(Logger.CurrentLoggers, new Set([logger])),
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* TestClock.adjust("1 second")
+      assert.isTrue(yield* Fiber.join(removing))
+      yield* Deferred.fail(reply, new Error("document removal rejected"))
+      yield* settle
+      assert.include(logs.join("\n"), "document removal rejected")
+    }).pipe(Effect.scoped))
+
   it.effect("waits one command timeout for a removal on a page that stays open, then not at all", () =>
     Effect.gen(function*() {
       const ownership = yield* withClock(Ownership.make())
