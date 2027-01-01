@@ -22,15 +22,7 @@ import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
 import { captureMarker } from "../webSocketShim.ts"
 import { releaseOn } from "./release.ts"
-import {
-  closingReason,
-  contextKey,
-  type Event,
-  placement,
-  type RealmEntry,
-  type State,
-  type TargetEntry
-} from "./state.ts"
+import { contextKey, type Event, placement, type RealmEntry, type State, type TargetEntry } from "./state.ts"
 
 const origin = (realm: RealmEntry): WebSocketRoute.Initiator =>
   realm.frame === undefined
@@ -73,15 +65,16 @@ let pending:
   | undefined
 
 /**
- * Drops parked captures and binding calls for a realm that ended before delivery, releasing any parked capture
- * remote objects. No-op on targets without an active host bridge (`pending` WeakMap lookup only).
+ * Ends a retired realm in each bridge that heard from it, and drops the parked captures and binding calls of one that
+ * ended before delivery, releasing any parked capture remote objects. No-op on targets without an active host bridge (`pending` WeakMap lookup only).
  */
-export const discard = (state: State, realm: RealmEntry): void => {
+export const discard = (state: State, realm: RealmEntry, reason: L1Target.CloseReason): void => {
   const holders = pending?.get(realm.target)
   if (holders === undefined) return
   for (const holder of holders.values()) {
     if (holder.closed) continue
     holder.failed.delete(realm.id)
+    if (holder.known.delete(realm.uniqueId)) holder.bridge.ended(realm.id, reason)
     let write = 0
     for (let i = 0; i < holder.captures.length; i++) {
       const event = holder.captures[i]!
@@ -280,15 +273,10 @@ export const prepare = Effect.fnUntraced(
                   for (const realm of known.values()) bridge.failed(realm)
                 },
                 onSuccess: ({ targetInfos }) => {
-                  const listed = targetInfos.some((info) => info.targetId === target.targetId)
-                  // A realm that has gone, as a cached frame's with its session, has ended rather than failed
-                  const live = new Set(
-                    Array.from(state.realms.values()).flatMap((realm) => realm.ended ? [] : [realm.id])
-                  )
-                  for (const realm of known.values()) {
-                    if (listed && live.has(realm)) bridge.failed(realm)
-                    else bridge.ended(realm)
-                  }
+                  const callback = targetInfos.some((info) => info.targetId === target.targetId)
+                    ? bridge.failed
+                    : bridge.ended
+                  for (const realm of known.values()) callback(realm)
                 }
               })
             )
@@ -310,36 +298,6 @@ export const prepare = Effect.fnUntraced(
         Stream.runForEach(() =>
           Effect.sync(() => {
             if (!holder.closed) flush(state, target)
-          })
-        ),
-        Effect.forkIn(lifetime)
-      )
-      const destroyed = yield* target.session.subscribe(Runtime.executionContextDestroyed).pipe(
-        Scope.provide(lifetime)
-      )
-      yield* destroyed.pipe(
-        Stream.runForEach((event) =>
-          Effect.sync(() => {
-            if (holder.closed) return
-            const id = known.get(event.executionContextUniqueId ?? "")
-            if (id !== undefined) {
-              known.delete(event.executionContextUniqueId ?? "")
-              bridge.ended(id, target.page === undefined ? state.browserEnd : closingReason(state, target.page))
-            }
-          })
-        ),
-        Effect.forkIn(lifetime)
-      )
-      const cleared = yield* target.session.subscribe(Runtime.executionContextsCleared).pipe(
-        Scope.provide(lifetime)
-      )
-      yield* cleared.pipe(
-        Stream.runForEach(() =>
-          Effect.sync(() => {
-            if (holder.closed) return
-            const reason = target.page === undefined ? state.browserEnd : closingReason(state, target.page)
-            for (const realm of known.values()) bridge.ended(realm, reason)
-            known.clear()
           })
         ),
         Effect.forkIn(lifetime)
