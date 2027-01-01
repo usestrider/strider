@@ -369,9 +369,9 @@ describe("WebSocket shim admission and conversion", () => {
       return this.base
     }
   }
-  // A window or worker before any socket, its shim given one route that matches every URL. Records the URL of each
-  // socket routed, and of each one left to the browser's constructor, which refuses it.
-  const resolving = (globals: object = {}) => {
+  // A window or worker before any socket, its shim given one route that matches every URL, unless `routes` is false.
+  // Records the URL of each socket routed, and of each one left to the browser's constructor, which refuses it.
+  const resolving = (globals: object = {}, routes = true) => {
     const routed: Array<string> = []
     const native: Array<string> = []
     const context = vm.createContext({
@@ -399,7 +399,7 @@ describe("WebSocket shim admission and conversion", () => {
       ...globals
     }) as vm.Context & { document?: object | undefined }
     const holder = vm.runInContext(`(${install.toString()})()`, context)
-    holder.add("bridge", "token", UrlPattern.matcherOf("", "**"), "console", 0)
+    if (routes) holder.add("bridge", "token", UrlPattern.matcherOf("", "**"), "console", 0)
     const connect = (url: string): void => vm.runInContext(`new WebSocket(${JSON.stringify(url)})`, context)
     return { context, routed, native, connect }
   }
@@ -433,8 +433,8 @@ describe("WebSocket shim admission and conversion", () => {
     assert.deepStrictEqual(routed, ["ws://example.com/location/socket"])
   })
 
-  it("gives the browser the same invalid URL it checked, converting the input only once", () => {
-    const { context, native } = resolving()
+  it("checks and refuses an input it converts only once", () => {
+    const { context, native, routed } = resolving()
     assert.throws(
       () =>
         vm.runInContext(
@@ -444,32 +444,38 @@ describe("WebSocket shim admission and conversion", () => {
         `,
           context
         ),
-      "refused by the browser"
+      "Invalid WebSocket URL"
     )
-    assert.deepStrictEqual(native, ["http://["])
+    assert.deepStrictEqual(native, [])
+    assert.deepStrictEqual(routed, [])
     assert.strictEqual(vm.runInContext("calls", context), 1)
   })
 
   it("does not send a matching socket to the network when the page replaces URL", () => {
-    for (const before of [true, false]) {
-      const { connect, context, native } = resolving(before ? { URL: {} } : {})
-      if (!before) context.URL = {}
-      // A page may have made parsing impossible. Even then the route must not silently let the socket through.
-      try {
-        connect("ws://example.com/socket")
-      } catch {
-        // The shim or the stand-in constructor refused the socket.
-      }
-      assert.deepStrictEqual(native, [])
-    }
+    // Replaced before the shim installs, which leaves it nothing to resolve a URL with.
+    const late = resolving({ URL: {} })
+    assert.throws(() => late.connect("ws://example.com/socket"), "Invalid WebSocket URL")
+    assert.deepStrictEqual(late.native, [])
+    // Replaced after, when the shim already holds the browser's.
+    const early = resolving()
+    early.context.URL = {}
+    early.connect("ws://example.com/socket")
+    assert.deepStrictEqual(early.routed, ["ws://example.com/socket"])
+    assert.deepStrictEqual(early.native, [])
   })
 
-  it("gives a URL no socket can have to the browser's constructor, which refuses it", () => {
+  const unusable = ["http://[", "ftp://example.com/", "ws://example.com/#fragment"]
+
+  it("refuses a URL no socket can have while it has a route", () => {
     const { connect, native, routed } = resolving()
-    for (const url of ["http://[", "ftp://example.com/", "ws://example.com/#fragment"]) {
-      assert.throws(() => connect(url), "refused by the browser")
-    }
-    assert.deepStrictEqual(native, ["http://[", "ftp://example.com/", "ws://example.com/#fragment"])
+    for (const url of unusable) assert.throws(() => connect(url), "Invalid WebSocket URL")
+    assert.deepStrictEqual(native, [])
     assert.deepStrictEqual(routed, [])
+  })
+
+  it("gives a URL no socket can have to the browser's constructor when it has no route", () => {
+    const { connect, native } = resolving({}, false)
+    for (const url of unusable) assert.throws(() => connect(url), "refused by the browser")
+    assert.deepStrictEqual(native, unusable)
   })
 })
