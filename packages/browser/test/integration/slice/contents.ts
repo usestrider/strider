@@ -2115,6 +2115,54 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("passes the keys that Object.prototype has, at any depth of an argument", () =>
+        Effect.gen(function*() {
+          const page = yield* SharedContext.newPage
+          const evaluate = yield* evaluator(page)
+          // The page's own names, and `toSource`, which Firefox refuses though not every browser has it
+          const names = yield* page.evaluateInMainWorld(() =>
+            Object.getOwnPropertyNames(Object.prototype)
+          )
+          const keys = [...new Set([...names, "toSource"])]
+          const object = Object.fromEntries(keys.map((key, index) => [key, index]))
+          const entries = (value: object) =>
+            Object.keys(value).map((key) =>
+              `${key}=${(value as any)[key]}`
+            )
+          const expected = keys.map((key, index) =>
+            `${key}=${index}`
+          )
+          assert.deepStrictEqual(yield* evaluate(entries, object), expected)
+          assert.deepStrictEqual(yield* page.evaluateInMainWorld(entries, object), expected)
+          const handle = yield* page.evaluateHandleInMainWorld(() => ({ held: true }))
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(
+              (value: any, target: any) => [
+                Object.keys(value.list[0]).join(),
+                Object.keys(value.map.get("constructor")).join(),
+                Object.keys([...value.set][0]).join(),
+                value.holder.valueOf === target,
+                Object.is(value.zero, -0),
+                Number.isNaN(value.nan),
+                value.date instanceof Date && value.date.getTime() === 0,
+                "absent" in value && value.absent === undefined
+              ],
+              {
+                list: [JSON.parse(`{"__proto__":1}`)],
+                map: new Map([["constructor", { toString: 2 }]]),
+                set: new Set([{ hasOwnProperty: 3 }]),
+                holder: { valueOf: handle },
+                zero: -0,
+                nan: NaN,
+                date: new Date(0),
+                absent: undefined
+              },
+              handle
+            ),
+            ["__proto__", "toString", "hasOwnProperty", true, true, true, true, true]
+          )
+        }).pipe(Effect.scoped), timeout)
+
       it.effect("preserves tagged arguments recursively in the evaluated callback", () =>
         Effect.gen(function*() {
           yield* Effect.scoped(Effect.gen(function*() {
@@ -2655,6 +2703,25 @@ export const contents = (
               const arrow = new Function("return () => { throw new Error(\"top\") }")() as () => never
               const callsPage = new Function("return () => pageThrows()")() as () => never
               const evaluate = yield* evaluator(page)
+              // Firefox refuses such a key as it builds an argument, so one is sent another way, which no stack shows
+              const argument = { constructor: 1 }
+              const later = new Function(
+                "return async () => { await null; throw new Error(\"later\") }"
+              )() as () => never
+              assert.deepStrictEqual(
+                {
+                  arrow: stackOf(yield* Effect.exit(evaluate(arrow as (_: unknown) => never, argument))),
+                  page: stackOf(
+                    yield* Effect.exit(page.evaluateInMainWorld(callsPage as (_: unknown) => never, argument))
+                  ),
+                  later: stackOf(yield* Effect.exit(evaluate(later as (_: unknown) => never, argument)))
+                },
+                {
+                  arrow: stackOf(yield* Effect.exit(evaluate(arrow))),
+                  page: stackOf(yield* Effect.exit(page.evaluateInMainWorld(callsPage))),
+                  later: stackOf(yield* Effect.exit(evaluate(later)))
+                }
+              )
               assert.deepStrictEqual(
                 {
                   arrow: stackOf(yield* Effect.exit(evaluate(arrow))),
@@ -3307,9 +3374,7 @@ register(function (self, n) {
             )
             const several = reasonOf(
               yield* Effect.exit(
-                page.locator("p").evaluateHandle((element) =>
-                  element
-                )
+                page.locator("p").evaluateHandle((element) => element)
               )
             ) as unknown as Locator.LocatorError
             assert.strictEqual(several.reason._tag, "StrictViolation")
@@ -3361,21 +3426,16 @@ register(function (self, n) {
               return
             }
             assert.strictEqual(
-              yield* page.locator("#x").evaluate((element, suffix: string) =>
-                element.textContent + suffix, "!"),
+              yield* page.locator("#x").evaluate((element, suffix: string) => element.textContent + suffix, "!"),
               "hello!"
             )
             assert.strictEqual(
-              yield* page.locator("#x").evaluate((element) =>
-                Number((element as HTMLElement).dataset["n"]) * 2
-              ),
+              yield* page.locator("#x").evaluate((element) => Number((element as HTMLElement).dataset["n"]) * 2),
               6
             )
             const missing = reasonOf(
               yield* Effect.exit(
-                page.locator("#nothing").evaluate((element) =>
-                  element.id
-                )
+                page.locator("#nothing").evaluate((element) => element.id)
               )
             )
             assert.strictEqual((missing as unknown as Locator.LocatorError).reason._tag, "NoMatch")

@@ -393,6 +393,17 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             ),
             /^rejected Not serializable at result\.when \(/
           )
+          yield* page.exposeBinding(
+            "prototypeKeys",
+            { arguments: Schema.Tuple([]), result: Schema.Unknown },
+            () => Effect.succeed(JSON.parse(`{"constructor":1,"__proto__":2}`))
+          )
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() =>
+              (window as any).prototypeKeys().then((result: object) => Object.keys(result).join()) as Promise<string>
+            ),
+            "constructor,__proto__"
+          )
         }).pipe(Effect.scoped))
 
       it.effect("carries a sparse array argument as undefined entries", () =>

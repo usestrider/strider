@@ -2832,6 +2832,43 @@ describe("BidiAdapter state", () => {
       }))
   }
 
+  it.effect("sends an argument with no key Firefox refuses as it is, in one call", () =>
+    Effect.gen(function*() {
+      const { commands, realm, state } = yield* withPage({
+        "script.callFunction": { type: "success", realm: "R1", result: { type: "number", value: 1 } }
+      })
+      yield* Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "(value) => value.a",
+        arguments: [{
+          _tag: "Value",
+          value: {
+            type: "object",
+            value: [
+              ["a", { type: "number", value: 1 }],
+              ["b", { type: "map", value: [["constructor", { type: "number", value: "-0" }]] }]
+            ]
+          }
+        }],
+        awaitPromise: false,
+        result: "value",
+        userActivation: false
+      })
+      const calls = commands.filter((command) => command.method === "script.callFunction").map((command) => {
+        const params = command.params as { readonly functionDeclaration: string; readonly arguments: unknown }
+        return { functionDeclaration: params.functionDeclaration, arguments: params.arguments }
+      })
+      assert.deepStrictEqual(calls, [{
+        functionDeclaration: "(value) => value.a",
+        arguments: [{
+          type: "object",
+          value: [
+            ["a", { type: "number", value: 1 }],
+            ["b", { type: "map", value: [["constructor", { type: "number", value: "-0" }]] }]
+          ]
+        }]
+      }])
+    }))
+
   const noSuchFrameCall = {
     "script.callFunction": () =>
       new Protocol.ProtocolError({
