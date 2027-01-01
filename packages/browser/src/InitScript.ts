@@ -12,9 +12,10 @@
  *   run before; once `addInitScript` returns, the order holds.
  * - **When.** A script runs as its document starts, before `document.documentElement` exists, in every frame of the
  *   page, cross-site ones included. The exception is a new page's blank document on Chromium and Firefox, where the
- *   element is already there. On an attached Chromium, a tab that opens by itself can run its first document's own
- *   scripts before a context's init script, which `timing: "bestEffort"` accepts. Added to a loaded page, a script
- *   runs from the next document; removed, it stops at the next, along with the scripts that come after it.
+ *   element is already there. On an attached Chromium, a `noopener` popup, as a `target="_blank"` link opens by
+ *   default, and a tab that opens by itself can run their first document's own scripts before a context's init
+ *   script, which `timing: "bestEffort"` accepts. Added to a loaded page, a script runs from the next document;
+ *   removed, it stops at the next, along with the scripts that come after it.
  * - **A script that throws** is reported as the page's `UncaughtException`. The scripts added after it still
  *   run, unless they name it in `after`.
  *
@@ -134,7 +135,7 @@ export interface Options {
   /**
    * Whether the script must run before the page's own scripts. A backend that can't guarantee it fails with
    * `DeclarationError` with `TimingUnsupported`, unless you choose `"bestEffort"`. Attached Chromium refuses
-   * required timing for context-wide scripts because new popups are not paused at creation. Page-scoped scripts
+   * required timing for context-wide scripts because a `noopener` popup or a new tab isn't paused at creation. Page-scoped scripts
    * still run before author scripts in later documents. Launched Chromium and Firefox support required timing
    * for context-wide scripts. `"bestEffort"` permits a new target's first author scripts to run before this script.
    *

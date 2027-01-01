@@ -3,8 +3,9 @@
  *
  * - **Attaching.** The browser session auto-attaches pages, service workers and shared workers; each page's
  *   session auto-attaches its out-of-process frames and its workers. A launched browser pauses every new page
- *   before its scripts run; an attached one pauses only frames and workers of pages it attached to, so a user's
- *   tab is never paused (probe 22).
+ *   before its scripts run; an attached one asks to pause only frames and workers of pages it attached to (probe
+ *   22). Chromium still holds every popup that can access its opener, in any tab, while a client auto-attaches, and
+ *   reports it not waiting, so Strider resumes each one attached after the reply to the browser's auto-attach.
  * - **The gate** runs while a target is paused. For a paused page it writes domain enablement, the frame tree
  *   snapshot, the lifecycle and Runtime replays (which follow the snapshot so they fold on top of it),
  *   auto-attachment and the declarations before resuming the target, then collects their replies; waiting for
@@ -257,8 +258,12 @@ const attached = (
       const asked = !state.attachedAtConnect && info.openerId === undefined
         ? state.setupWait.asked(context.id)
         : Option.none()
+      // Chromium holds a popup that can access its opener while the browser session auto-attaches, and says it isn't
+      // waiting when that auto-attach didn't ask it to. One attached before the reply to it already existed
+      const waiting = params.waitingForDebugger ||
+        (info.canAccessOpener === true && state.autoAttachReplied !== undefined && received > state.autoAttachReplied)
       // One a `newPage` may have asked for waits as long as that call, and no longer
-      const running = !params.waitingForDebugger && Option.isNone(asked)
+      const running = !waiting && Option.isNone(asked)
       const page: PageEntry = {
         id,
         targetId: info.targetId,
@@ -295,15 +300,15 @@ const attached = (
         ...(running ? { running } : {})
       })
       // Held for Strider, a page answers its setup; one already running may be blocked
-      const until = params.waitingForDebugger
+      const until = waiting
         ? (state.attachedAtConnect ? state.setupWait.atLaunch() : asked)
         : Option.orElse(asked, () => state.setupWait.running())
       state.control.sync(
         session,
         SetupWait.syncUntil(until)(
-          context.gate(state, target, page, params.waitingForDebugger, state.attachedAtConnect)
+          context.gate(state, target, page, waiting, state.attachedAtConnect)
         ),
-        params.waitingForDebugger ? initialProgressOrCrash : dialogsOrCrash
+        waiting ? initialProgressOrCrash : dialogsOrCrash
       )
       return
     }

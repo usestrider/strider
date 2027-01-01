@@ -673,7 +673,7 @@ export interface Options {
   readonly workers?: boolean | undefined
   /**
    * Whether future documents must be armed before author scripts. A context's routes require bestEffort on WebKit
-   * and attached Chromium, which can't arm a new popup in time; a page's routes take either.
+   * and attached Chromium, which can't arm every new popup in time; a page's routes take either.
    *
    * @default "beforeAuthorScript"
    */

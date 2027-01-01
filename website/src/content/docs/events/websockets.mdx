@@ -260,7 +260,7 @@ Only constructions after installation are captured. Chromium and stock WebKit ca
 started later when `workers: true` is explicit; Firefox refuses that option. Shared/service workers, saved
 constructors, existing sockets, WebSocketStream, and custom socket clients remain outside this shim.
 
-Stock WebKit and attached Chromium cannot guarantee first-script popup installation. They reject the default
+Stock WebKit and attached Chromium cannot guarantee installation before every popup's first script. They reject the default
 required timing for a context's routes before installing anything; choose `timing: "bestEffort"` explicitly to
 accept that limit. A page's routes reach no popup, so they keep the default timing there too:
 

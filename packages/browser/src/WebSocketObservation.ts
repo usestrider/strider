@@ -208,7 +208,7 @@ export interface Options {
   readonly workers?: boolean | undefined
   /**
    * Whether future documents must be watched before author scripts. A context's registration requires bestEffort
-   * on WebKit and attached Chromium, which can't reach a new popup in time; a page's takes either.
+   * on WebKit and attached Chromium, which can't reach every new popup in time; a page's takes either.
    *
    * @default "beforeAuthorScript"
    */
