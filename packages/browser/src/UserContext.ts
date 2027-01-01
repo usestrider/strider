@@ -374,6 +374,10 @@ export interface UserContext extends ObservedUserContext {
    *
    * **Gotchas**
    *
+   * On an attached Chromium, a `noopener` popup, as a `target="_blank"` link opens by default, and a tab that opens
+   * by itself aren't paused as they open, so their first requests can pass the route. A popup that can access its
+   * opener waits for it.
+   *
    * On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the
    * page's script starts as that dialog returns, such as a `fetch` right after `alert`. Requests that start later
    * are routed.
@@ -451,7 +455,7 @@ export interface UserContext extends ObservedUserContext {
    * Requires explicit script consent. The shim also reaches loaded documents, but cannot capture existing sockets
    * or constructors saved before installation. A page's own routes (`Page.routeWebSocket`) come first; among the
    * context's, the newest matching registration wins. WebKit and attached Chromium require explicit bestEffort timing,
-   * since they can't arm a new popup before its first script; Firefox refuses workers. Only dedicated workers started later are covered.
+   * since they can't arm every new popup before its first script; Firefox refuses workers. Only dedicated workers started later are covered.
    *
    * A pattern that doesn't start with `*` or a scheme resolves against the context's `baseURL`, with the base's
    * `http:` made `ws:` and its `https:` made `wss:`: with a base of `http://localhost:3000/`, `"/socket"` routes

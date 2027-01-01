@@ -3,8 +3,11 @@
  *
  * A popup has its opener's access: waiting on a `Page` gives a `Page`, and on an observed page an observed one. It
  * belongs to the scope that owns its opener, and closes when that scope does. It is reported as soon as it appears,
- * before it loads, so a handler or route registered on it at once is in place for its first document. `next`,
- * `history`, and the context's `pages` give the same `Page` for it.
+ * before it loads, so a dialog handler registered on it at once is in place for its first document. A route
+ * registered on it then can miss that document's request, so put one meant for it on the context, before the action
+ * that opens the popup. On an attached Chromium, a `noopener` popup, as a `target="_blank"` link opens by default,
+ * isn't held, so its first document and request can come before either. `next`, `history`, and the context's
+ * `pages` give the same `Page` for it.
  *
  * With a `url` filter, the popup is instead given once its first navigation has started. Pass one before calling
  * `goto` on a popup that loads a page of its own: on Firefox, a `goto` sent before that load starts can fail. The

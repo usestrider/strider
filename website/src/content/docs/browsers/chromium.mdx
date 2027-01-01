@@ -159,7 +159,9 @@ const SharedChrome = Layer.unwrap(Effect.gen(function*() {
 - Several clients can attach at once.
 - The browser's own tabs keep Chromium's behaviour: no [dialog policy](/docs/pages/contexts#settings-for-a-contexts-life),
   downloads canceled, no focus emulation.
-- Popups aren't paused when they open, so a route or handler registered on a popup may miss its first document.
+- A popup that can access its opener is paused as it opens. A `noopener` popup, as a `target="_blank"` link opens by
+  default, and a tab that opens by itself aren't, so their first document and requests can come before a route or
+  handler. A route registered on any popup can miss its first request: put it on the context.
 - A dialog an earlier client left open goes unreported, and `inspect` on that page fails with a hint saying so.
 
 ## Limits
