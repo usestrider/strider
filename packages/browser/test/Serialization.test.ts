@@ -63,6 +63,28 @@ describe("Serialization", () => {
     assert.strictEqual(refusedAt([{ list: [new Set([() => 1])] }]), "args[0][0].list[0].<set 0>")
   })
 
+  it("refuses a deeply nested argument before running out of stack", () => {
+    let value: unknown = 0
+    for (let i = 0; i < 5000; i++) value = { child: value }
+    const error = refusal(() => Serialization.toRemote(value, "args[0]"))
+    assert.match(error.path, /^args\[0\](\.child)+$/)
+  })
+
+  it("carries an argument nested 296 levels, and refuses the first object, array, map or set below that", () => {
+    const within = (levels: number, leaf: unknown) => {
+      let value = leaf
+      for (let i = 0; i < levels; i++) value = { a: value }
+      return value
+    }
+    for (const leaf of [0, new Date(0), /a/]) Serialization.toRemote(within(296, leaf), "args[0]")
+    for (const leaf of [{}, [], new Map(), new Set()]) {
+      Serialization.toRemote(within(295, leaf), "args[0]")
+      const error = refusal(() => Serialization.toRemote(within(296, leaf), "args[0]"))
+      assert.strictEqual(error.path, `args[0]${".a".repeat(296)}`)
+      assert.match(error.hint, /pass less of it/)
+    }
+  })
+
   it("refuses an invalid date in an argument or a result, at its path", () => {
     const invalid = new Date(NaN)
     const cases: ReadonlyArray<readonly [unknown, string]> = [
