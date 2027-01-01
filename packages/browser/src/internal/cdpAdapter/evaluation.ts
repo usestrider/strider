@@ -1454,7 +1454,13 @@ const runEvaluate = Effect.fnUntraced(function*(
             const encoded = Kit.withReferences(value)
             // An expression can't refer to a handle, so an argument that holds one is made by a call
             if (encoded.handles.length > 0) {
-              return { make: [{ value: encoded.value }, ...encoded.handles.map((nested) => handle(nested)!)] }
+              // A literal, as below, so the encoding's own depth isn't the message's
+              return {
+                make: [
+                  { unserializableValue: `(${JSON.stringify(encoded.value)})` },
+                  ...encoded.handles.map((nested) => handle(nested)!)
+                ]
+              }
             }
             // Chromium evaluates this as an expression, as it does a `value`'s JSON, before it calls the function
             return { unserializableValue: `(${Argument.decoder})(${JSON.stringify(encoded.value)})` }

@@ -510,7 +510,7 @@ const paused = (
 
 export const register = (handlers: Kit.Handlers<Event>) =>
   handlers
-    .on(Fetch.requestPaused, (params, { state, target }) => {
+    .on(Fetch.requestPaused, (params, { received, state, target }) => {
       if (target === undefined) {
         const owner = Moving.movedTo(state, params)
         if (owner !== undefined) {
@@ -525,7 +525,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         Moving.sync(state)
         return
       }
-      Moving.ownPause(state, target, params)
+      Moving.ownPause(state, target, params, received)
       Carried.paused(state, target, target.session, params)
       const held = heldFor(state, target, params)
       if (held === undefined) return paused(state, target, params)

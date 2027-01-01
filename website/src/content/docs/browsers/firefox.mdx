@@ -295,7 +295,7 @@ rather than `warning`. The capability `console.method` is `partial` here.
 reported. A cross-site iframe's messages are also missed when the page reloads or the iframe is removed. When an iframe
 navigates or is removed, none of its exceptions are reported. When the page reloads, only exceptions from same-site
 iframes are reported. When the page navigates, no exceptions are reported unless
-[`page.back`](/docs/api/browser/Page#Page.back) restores it. Then only the page's own exceptions are reported. See
+[`page.back`](/docs/api/browser/Page#Page.back) restores it, and then all of them are. See
 [what `pagehide` logs](/docs/events/console#what-pagehide-logs).
 
 **Typing is key by key.** [Keyboard layouts](/docs/pages/actions#keys) send no AltGr or dead keys, and the page

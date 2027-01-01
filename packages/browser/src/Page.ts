@@ -1409,7 +1409,8 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
    * their own enumerable string keys. A function, symbol, or invalid `Date` anywhere in an argument fails with
-   * `NotSerializable` at its path, such as `args[0].cb`.
+   * `NotSerializable` at its path, such as `args[0].cb`. So does an argument whose arrays, objects, maps, and sets
+   * nest more than 296 levels, on every browser.
    * A handle, whether it is an argument or nested anywhere inside one (in an array, an object, a `Map`, or a `Set`),
    * refers to its existing value, in its own realm only; one from another realm fails with `NotSerializable`, naming
    * its path. These argument rules are separate from `JSHandle.Serialized`, which describes the returned value and
@@ -1788,7 +1789,8 @@ export interface Page extends ReadonlyPage {
    * Arguments cross by value: undefined, null, strings, numbers (including NaN, -0, and infinities), booleans,
    * bigints, Date, RegExp, Map, and Set retain their types recursively inside arrays and objects. Objects copy
    * their own enumerable string keys. A function, symbol, or invalid `Date` anywhere in an argument fails with
-   * `NotSerializable` at its path, such as `args[0].cb`.
+   * `NotSerializable` at its path, such as `args[0].cb`. So does an argument whose arrays, objects, maps, and sets
+   * nest more than 296 levels, on every browser.
    * A handle, whether it is an argument or nested anywhere inside one (in an array, an object, a `Map`, or a `Set`),
    * refers to its existing value, in its own realm only; one from another realm fails with `NotSerializable`, naming
    * its path. These argument rules are separate from `JSHandle.Serialized`, which describes the returned value and
