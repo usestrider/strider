@@ -5765,6 +5765,13 @@ describe("Chromium screenshot viewport containment", () => {
         { ...clip, scale: 1 }
       ],
       [
+        // Under Chromium's fractional scroll offsets, which the raw layout viewport floors
+        "a left-to-right page at a fractional scroll",
+        scrolled({ layout: [33, 40], visual: [33.7, 40.7], size: [500, 500] }),
+        { clip },
+        { ...clip, scale: 1 }
+      ],
+      [
         "a pinch-zoomed page with a visual offset",
         scrolled({ layout: [100, 40], visual: [-80, 70], offset: [20, 30], size: [400, 300] }),
         { clip },
@@ -5806,6 +5813,39 @@ describe("Chromium screenshot viewport containment", () => {
         assert.deepStrictEqual(capture.params?.clip, sent)
         yield* replyCapture(h.browser, capture)
         yield* Fiber.join(pending)
+      }).pipe(onTestClock))
+  }
+
+  // A Chromium that no longer sends the deprecated fields
+  const { layoutViewport: _layout, visualViewport: _visual, ...undeprecated } = metrics
+  for (const clipped of [false, true]) {
+    it.effect(`${clipped ? "fails a clip" : "captures the viewport"} without the deprecated layout metrics`, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders(true)
+        const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+        assert(ready._tag === "PageReady")
+        const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+          format: "png",
+          quality: Option.none(),
+          fullPage: false,
+          scale: "device",
+          omitBackground: false,
+          clipScale: 1,
+          clip: clipped ? Option.some({ x: 10, y: 20, width: 40, height: 30 }) : Option.none()
+        }))
+        const layout = yield* Queue.take(h.preparation)
+        yield* h.browser.receive({ id: layout.id, sessionId: layout.sessionId, result: undeprecated })
+        if (!clipped) {
+          const capture = yield* Queue.take(h.captures)
+          assert.isUndefined(capture.params?.clip)
+          yield* replyCapture(h.browser, capture)
+          assert.deepStrictEqual(Array.from(yield* Fiber.join(pending)), [0])
+          return
+        }
+        const error = yield* Effect.flip(Fiber.join(pending))
+        assert.include(error.message, "Page.getLayoutMetrics")
+        assert.include(error.message, "the deprecated layoutViewport and visualViewport")
+        assert.strictEqual(yield* Queue.size(h.captures), 0)
       }).pipe(onTestClock))
   }
 
