@@ -214,6 +214,8 @@ const restoring = Effect.fnUntraced(function*(options?: {
   readonly otherTree?: Effect.Effect<{ result: unknown; received: number }>
   /** What the page logged before it was left, as `[type, text, timestamp]`. */
   readonly logged?: ReadonlyArray<Logged>
+  /** What an iframe, F1, logged before the page was left; the restore announces its realm late. */
+  readonly loggedInFrame?: ReadonlyArray<Logged>
 }) {
   const observed = yield* Deferred.make<void>()
   const asked = yield* Deferred.make<void>()
@@ -252,7 +254,10 @@ const restoring = Effect.fnUntraced(function*(options?: {
         ? (command.params as { root?: string }).root === "C2" && options?.otherTree !== undefined
           ? options.otherTree
           : Effect.andThen(Deferred.succeed(asked, undefined), Deferred.await(tree))
-        : Effect.succeed({ result: { realms: [realmOf(command.params.context!)] }, received: 100 }),
+        : Effect.succeed({
+          result: { realms: options?.loggedInFrame === undefined ? [realmOf(command.params.context!)] : [] },
+          received: 100
+        }),
     drainObserved: Deferred.await(observed)
   } as unknown as ProtocolClient.Session
   const world = yield* withPage({}, {}, root)
@@ -279,6 +284,11 @@ const restoring = Effect.fnUntraced(function*(options?: {
   for (const each of options?.logged ?? []) {
     yield* event("log.entryAdded", logEntry(realm.bidi, page.bidi, each), 0)
   }
+  if (options?.loggedInFrame !== undefined) {
+    yield* event("browsingContext.contextCreated", info("F1", page.bidi), 0)
+    yield* event("script.realmCreated", { ...realmOf("F1"), realm: "F1-first" }, 0)
+    for (const each of options.loggedInFrame) yield* event("log.entryAdded", logEntry("F1-first", "F1", each), 0)
+  }
   const fiber = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
   yield* Effect.yieldNow
   yield* event("browsingContext.navigationStarted", {
@@ -296,7 +306,7 @@ const restoring = Effect.fnUntraced(function*(options?: {
     }, 2)
   }
   yield* event("script.realmCreated", { ...realmOf(page.bidi), realm: "R2" }, 3)
-  yield* event("script.realmCreated", realmOf("F1"), 4)
+  if (options?.loggedInFrame === undefined) yield* event("script.realmCreated", realmOf("F1"), 4)
   // The traversal drains these events before reading location.href and the tree. Joining it waits for both.
   yield* Deferred.succeed(observed, undefined)
   return {
@@ -3423,6 +3433,27 @@ describe("BidiAdapter state", () => {
       yield* restore.restored
 
       assert.deepStrictEqual(reportedLogs(facts), ["load", "hide", "thrown load", "show", "thrown show"])
+    }))
+
+  it.effect("reports once what a restored iframe's realm, announced after the frame is listed, is sent again", () =>
+    Effect.gen(function*() {
+      const loggedInFrame = [["console", "in load", 1], ["javascript", "in load", 2]] as const
+      const restore = yield* restoring({ loggedInFrame })
+      const { event, facts, page } = restore
+      yield* restore.asked
+      yield* restore.answer([restore.info("F1", page.bidi)])
+      yield* restore.restored
+      yield* event("script.realmCreated", {
+        realm: "F1-restored",
+        context: "F1",
+        type: "window",
+        origin: "http://past.example"
+      }, 101)
+      for (const each of [...loggedInFrame, ["console", "in show", 3]] as const) {
+        yield* event("log.entryAdded", logEntry("F1-restored", "F1", each), 102)
+      }
+
+      assert.deepStrictEqual(reportedLogs(facts), ["in load", "thrown in load", "in show"])
     }))
 
   it.effect("drops what a restore goes on sending again after it commits", () =>
