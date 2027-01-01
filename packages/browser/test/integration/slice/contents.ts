@@ -8174,6 +8174,46 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
+        it.effect("evaluates in a restored cross-site iframe that moves to its parent's renderer during restore", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const next = fixtureUrl(origin, "<p>next</p><script>onpageshow = () => console.log(\"moved\")</script>")
+            const outer = fixtureUrl(
+              crossSite,
+              `<p>outer</p><script>onpageshow = event => {
+                if (event.persisted) location.replace(${JSON.stringify(next)})
+              }</script>`
+            )
+            // Keep the page busy so the outer frame starts moving before Chromium reports the page's restore.
+            const framed = fixtureUrl(
+              origin,
+              `<iframe src="${outer}"></iframe><script>onpageshow = event => {
+                if (!event.persisted) return
+                const end = performance.now() + 700
+                while (performance.now() < end);
+              }</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.route("https://unused.test/**", () =>
+                Route.fulfill(HttpServerResponse.text("unused")))
+              yield* page.goto(framed, { waitUntil: "load" })
+              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              const shown = yield* ConsoleMessage.next(page, { text: "moved" }).pipe(Deadline.within("3 seconds"))
+              assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+              yield* shown
+              const tree = yield* page.frames
+              assert.strictEqual(tree.children[0]?.url, next)
+              const frame = yield* page.frameById(tree.children[0]!.id)
+              assert.strictEqual(
+                yield* frame.evaluate(() =>
+                  document.body.innerText
+                ).pipe(Deadline.within("2 seconds")),
+                "next"
+              )
+            }))
+          }), timeout)
+
         it.effect("reports what a frame a restored cross-site frame removed had logged in pageshow", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
@@ -8669,7 +8709,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
+                yield* frame.evaluate(() =>
+                  Reflect.get(window, "innerGlobal") ?? null
+                ),
                 null
               )
               assert.strictEqual(
