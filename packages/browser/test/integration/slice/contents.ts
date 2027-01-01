@@ -6321,6 +6321,21 @@ register(function (self, n) {
                   Array.from({ length: height }, () => [20, 70, 180, 255])
                 )
 
+                if (deviceScaleFactor === 2 && name === "Firefox") {
+                  // Half a device pixel of this clip's height is on the page, which the image keeps as one row
+                  const edge = yield* page.screenshot({
+                    area: { clip: cssRect({ x: 10, y: 299.75, width: 10, height: 40 }) }
+                  })
+                  assert.deepStrictEqual(pngSize(edge), { width: 20, height: 80 })
+                  const column = pngRegion(edge, { x: 0, y: 0, width: 1, height: 80 })
+                  assert.strictEqual(
+                    column.filter((pixel) =>
+                      pixel[3] === 255
+                    ).length,
+                    1
+                  )
+                }
+
                 if (deviceScaleFactor === 2) {
                   // This subpixel width already produces one device pixel without enlargement.
                   const visible = yield* page.screenshot({
@@ -7052,9 +7067,7 @@ register(function (self, n) {
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() => hook.mockRestore())
-            )
+            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
