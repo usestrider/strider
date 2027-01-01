@@ -108,12 +108,16 @@ const primitiveText = (value: Adapter.RemoteValue): string | undefined => {
 }
 
 /**
- * An exception's name and message, from the text the browser gives (`Uncaught TypeError: boom`). A thrown value
- * that isn't an object, such as a string, reads as an `Error` whose message is the value.
+ * An exception's name and message: an Error's as its adapter gives them, with an empty name as `Error`. Otherwise
+ * they are from the text the browser gives (`Uncaught TypeError: boom`), and a thrown value that isn't an object,
+ * such as a string, reads as an `Error` whose message is the value.
  */
 export const exception = (result: Extract<Adapter.RemoteResult, { readonly _tag: "Exception" }>) => {
   const primitive = primitiveText(result.exception)
   if (primitive !== undefined) return { name: "Error", message: primitive, stack: Option.none<string>() }
+  if (result.error !== undefined) {
+    return { name: result.error.name || "Error", message: result.error.message, stack: result.stack }
+  }
   // Chromium's text ends with the stack, which `stack` has
   const text = result.text.replace(/^Uncaught (\(in promise\) )?/, "").replace(/\n\s+at [\s\S]*$/, "")
   const colon = text.indexOf(": ")
@@ -184,7 +188,8 @@ const admit = (handle: HandleImpl<unknown>, path: string, realm: Target.RealmId)
 export const toLocalWithHandles = (
   args: ReadonlyArray<unknown>,
   realm: Target.RealmId,
-  offset = 0
+  offset = 0,
+  name?: string
 ): Effect.Effect<{ readonly values: ReadonlyArray<Adapter.LocalValue>; readonly hasHandles: boolean }, Failure> =>
   Effect.suspend(() => {
     let hasHandles = false
@@ -197,7 +202,7 @@ export const toLocalWithHandles = (
     }
     try {
       const values = args.map((arg, index): Adapter.LocalValue => {
-        const path = `args[${index + offset}]`
+        const path = name ?? `args[${index + offset}]`
         if (arg instanceof HandleImpl) {
           hasHandles = true
           return admit(arg, path, realm)
@@ -213,14 +218,16 @@ export const toLocalWithHandles = (
 
 /**
  * The arguments as local values. A handle crosses as itself into its own realm, whether it is an argument or nested
- * anywhere inside one; anything else crosses by value, and the first that can't fails with the path to it.
+ * anywhere inside one; anything else crosses by value, and the first that can't fails with the path to it. `name`
+ * is what a path calls a lone argument that the caller passed as part of something else.
  */
 export const toLocal = (
   args: ReadonlyArray<unknown>,
   realm: Target.RealmId,
-  offset = 0
+  offset = 0,
+  name?: string
 ): Effect.Effect<ReadonlyArray<Adapter.LocalValue>, Failure> =>
-  Effect.map(toLocalWithHandles(args, realm, offset), ({ values }) => values)
+  Effect.map(toLocalWithHandles(args, realm, offset, name), ({ values }) => values)
 
 /** A result by value, as a JavaScript value. */
 export const fromRemote = (value: Adapter.RemoteValue): Effect.Effect<unknown, Failure> =>

@@ -1713,7 +1713,8 @@ export const restoreWorkers = (
  * ended session of an iframe heard, only the last start of the iframe's own load of another document is folded, as that
  * of the move that ended the session, any earlier load being over. It folds only where that document hasn't committed
  * on that session, nor the iframe any document on another since. The rest was about documents that went with the
- * session. The effect returned ends once the frames are listed, those attached inside them included.
+ * session. A frame whose commit comes first is added by it, and what was held about the frame until then is dropped
+ * (`navigation.ts`). The effect returned ends once the frames are listed, those attached inside them included.
  */
 export const restoreFrames = (
   state: State,

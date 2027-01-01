@@ -24,6 +24,7 @@ import * as ConsolePreview from "../consolePreview.ts"
 import * as EpochTime from "../epochTime.ts"
 import * as Argument from "../evaluationArgument.ts"
 import * as Operation from "../operation.ts"
+import * as ThrownError from "../thrownError.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
 import { confirmFrameRemoval, endUnlisted } from "./contexts.ts"
@@ -48,6 +49,9 @@ import {
   type State
 } from "./state.ts"
 import { addWindowRealm, displaceRealm, endDisplaced, regainWindow, removeRealm } from "./tree.ts"
+
+/** What an exception's result gets by reading the thrown value, not from the reply. */
+type Thrown = Pick<Extract<Adapter.RemoteResult, { readonly _tag: "Exception" }>, "error" | "stack">
 
 // ── Remote values ─────────────────────────────────────────────────────────────────────────────────────────
 
@@ -239,54 +243,38 @@ const refusedByFirefox = (value: Adapter.RemoteValue): boolean => {
 }
 
 /**
- * An argument as the page makes it (`Argument.make`): each value, as `localValue` built it, described as the decoder's
- * `{ type, value }`, whose own keys are none of `prototypeKeys`. A handle or a node can't be described, so it goes
- * beside, as it is, added to `references`, and its index takes its place.
+ * A value, as `localValue` built it, as the argument decoder's `{ type, value }`, which its BiDi form is but for a
+ * handle or a node: that can't be written as a literal, so it goes beside, added to `references`, and its index takes
+ * its place.
  */
-const encodedValue = (local: Script.LocalValue, references: Array<Script.LocalValue>): Script.LocalValue => {
-  const text = (value: string): Script.LocalValue => ({ type: "string", value })
-  const described = (type: string, value?: Script.LocalValue): Script.LocalValue => ({
-    type: "object",
-    value: [["type", text(type)], ...(value === undefined ? [] : [["value", value] as const])]
-  })
+const encodedValue = (local: Script.LocalValue, references: Array<Script.LocalValue>): unknown => {
   const encoded = (item: Script.LocalValue) => encodedValue(item, references)
-  const entry = (key: string | Script.LocalValue, item: Script.LocalValue): Script.LocalValue => ({
-    type: "array",
-    value: [typeof key === "string" ? text(key) : encoded(key), encoded(item)]
-  })
-  if ("type" in local) {
-    switch (local.type) {
-      case "undefined":
-      case "null":
-        return described(local.type)
-      // The page makes each from its own BiDi form, -0 and NaN included
-      case "string":
-      case "boolean":
-      case "number":
-      case "bigint":
-        return described(local.type, local)
-      case "date":
-        return described(local.type, text(local.value))
-      case "regexp":
-        return described(local.type, {
-          type: "object",
-          value: Object.entries(local.value).flatMap(([key, item]) =>
-            item === undefined ? [] : [[key, text(item)] as const]
-          )
-        })
-      case "array":
-      case "set":
-        return described(local.type, { type: "array", value: local.value.map(encoded) })
-      case "object":
-      case "map":
-        return described(local.type, { type: "array", value: local.value.map(([key, item]) => entry(key, item)) })
-    }
+  if (!("type" in local)) {
+    references.push(local)
+    return { type: "handle", index: references.length - 1 }
   }
-  references.push(local)
-  return {
-    type: "object",
-    value: [["type", text("handle")], ["index", { type: "number", value: references.length - 1 }]]
+  switch (local.type) {
+    case "array":
+    case "set":
+      return { type: local.type, value: local.value.map(encoded) }
+    case "object":
+    case "map":
+      return {
+        type: local.type,
+        value: local.value.map(([key, item]) => [typeof key === "string" ? key : encoded(key), encoded(item)])
+      }
+    default:
+      return local
   }
+}
+
+/**
+ * An argument Firefox can't build from its BiDi form, which the page makes first: the function that makes it, and the
+ * handles and nodes the function takes.
+ */
+interface Making {
+  readonly make: string
+  readonly references: ReadonlyArray<Script.LocalValue>
 }
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -745,11 +733,20 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     const entry = state.handles.get(handle)
     return entry === undefined ? undefined : { handle: entry.handle }
   }
+  const nestedReference = (handle: Adapter.HandleId): Script.LocalValue => reference(handle) ?? { type: "undefined" }
   const args = yield* Effect.forEach(call.arguments, (local) =>
-    Kit.argument<Script.LocalValue>(local, {
+    Kit.argument<Script.LocalValue | Making>(local, {
       ids: state.ids,
       realm: id,
-      value: (value) => localValue(value, (handle) => reference(handle) ?? { type: "undefined" }),
+      value: (value) => {
+        const local = localValue(value, nestedReference)
+        if (!refusedByFirefox(value)) return local
+        // The value is a literal in the function's source, so Firefox sets no key of it, and its depth isn't the
+        // command's. It is encoded before anything is sent, so a handle released since is still sent, not lost
+        const references: Array<Script.LocalValue> = []
+        const literal = JSON.stringify(encodedValue(local, references))
+        return { make: `function(...refs) { return (${Argument.decoder})(${literal}, refs) }`, references }
+      },
       handle: reference,
       // A shared id names a node in every realm of its document
       node: (node) => ({ sharedId: node.binding as Script.SharedId }),
@@ -868,12 +865,13 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
           )
       })
     )
+  const unread: Thrown = { stack: Option.none() }
   // `depth` is the one the reply was serialized with
   const resultOf = (
     reply: Script.EvaluateResult,
     owned: boolean,
     depth: number,
-    stack: Option.Option<string>
+    read: Thrown
   ): Adapter.RemoteResult => {
     if (reply.type === "exception") {
       const details = reply.exceptionDetails
@@ -885,7 +883,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         _tag: "Exception",
         text: details.text,
         exception: toRemote(state, details.exception, realm, false, depth),
-        stack
+        ...read
       }
     }
     if (owned && !keep && "handle" in reply.result && reply.result.handle !== undefined) {
@@ -893,24 +891,26 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     }
     return { _tag: "Value", value: toRemote(state, reply.result, realm, keep, depth) }
   }
-  // The reply's frames are where the value was thrown or a promise was rejected, not where an Error was made, so an
-  // Error's stack is its own `stack` property, read only on a throw. A value that isn't an Error has none. A read the
-  // browser refused, or the page threw from, leaves the stack out, not the error; one that got no reply, as when the
+  // The reply has no name or message, and its frames are where the value was thrown or a promise was rejected, not
+  // where an Error was made. So an object's are read from it, only on a throw, where it is an Error; any other value
+  // has no stack. A read the browser refused leaves them to the text, not the error; one that got no reply, as when the
   // operation's deadline passed, fails the evaluation
-  const stackOf = Effect.fnUntraced(function*(reply: Script.EvaluateResult) {
-    if (reply.type !== "exception") return Option.none<string>()
+  const thrownOf = Effect.fnUntraced(function*(reply: Script.EvaluateResult) {
+    if (reply.type !== "exception") return unread
     const { exception, stackTrace, text } = reply.exceptionDetails
-    if (exception.type !== "error" || exception.handle === undefined) return Option.none<string>()
+    if (!("handle" in exception) || exception.handle === undefined) return unread
+    const handle = exception.handle
     const read = yield* sendInRealm(
       state,
       realm,
       Script.callFunction({
-        functionDeclaration: "function() { return this.stack }",
+        functionDeclaration: ThrownError.read,
+        arguments: [{ type: "boolean", value: exception.type === "error" }],
         awaitPromise: false,
         target: { realm: realm.bidi },
-        this: { handle: exception.handle },
+        this: { handle },
         resultOwnership: "none",
-        serializationOptions: { maxObjectDepth: 0, maxDomDepth: 0 }
+        serializationOptions: { maxObjectDepth: 1, maxDomDepth: 0 }
       })
     ).pipe(
       Effect.mapError(Kit.realmFailure(realm, closingOf(state, realm))),
@@ -918,12 +918,17 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         (error) => !(error.reason._tag === "Protocol" && error.reason.error.reason._tag === "NoReply"),
         () => Effect.succeed(undefined)
       ),
-      Effect.onError(() => Effect.sync(() => disown([exception.handle!], reply.realm)))
+      Effect.onError(() => Effect.sync(() => disown([handle], reply.realm)))
     )
-    const frames = read?.type === "success" && read.result.type === "string"
-      ? ownFrames(read.result.value, call.functionDeclaration, stackTrace.callFrames)
-      : []
-    return frames.length === 0 ? Option.none<string>() : Option.some(Kit.v8Stack(text, frames))
+    if (read?.type !== "success" || read.result.type !== "array") return unread
+    const [name = "", message = "", stack = ""] = (read.result.value ?? []).map((each) =>
+      each.type === "string" ? each.value : ""
+    )
+    const frames = ownFrames(stack, call.functionDeclaration, stackTrace.callFrames)
+    return {
+      error: { name, message },
+      stack: frames.length === 0 ? Option.none() : Option.some(Kit.v8Stack(text, frames))
+    } satisfies Thrown
   })
   const invoke = Effect.fnUntraced(function*(passed: ReadonlyArray<Script.LocalValue>) {
     const depth = keep ? 0 : valueDepth
@@ -935,7 +940,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
         }
         return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
       }
-      return resultOf(reply, keep, depth, keep ? yield* stackOf(reply) : Option.none())
+      return resultOf(reply, keep, depth, keep ? yield* thrownOf(reply) : unread)
     }
     // Firefox has awaited a native promise. What it returned may still be a thenable, which only an object or a
     // function can be: that is read through a handle, and settled by a second call.
@@ -950,7 +955,7 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
     if (
       first === undefined || first.type === "symbol" || !("handle" in first) || first.handle === undefined
     ) {
-      return resultOf(reply, true, 0, yield* stackOf(reply))
+      return resultOf(reply, true, 0, yield* thrownOf(reply))
     }
     const handle = first.handle
     // The second call's reply is owned for the Error it may hold; a value's handle goes with the first's, in one command
@@ -971,37 +976,29 @@ export const evaluate = Effect.fnUntraced(function*(state: State, id: L1Target.R
           handles.push(settled.result.handle)
           // `toRemote` knows a built-in browser object by its having no handle, as a value that isn't owned has none
           const result = { ...settled.result, handle: undefined } as Script.RemoteValue
-          return resultOf({ ...settled, result }, keep, depth, Option.none())
+          return resultOf({ ...settled, result }, keep, depth, unread)
         }
-        return resultOf(settled, keep, depth, Option.none())
+        return resultOf(settled, keep, depth, unread)
       }
-      return resultOf(settled, true, depth, yield* stackOf(settled))
+      return resultOf(settled, true, depth, yield* thrownOf(settled))
     }).pipe(Effect.ensuring(Effect.sync(() => disown(handles, reply.realm))))
   })
-  // An argument Firefox would refuse is made by the page first, from a form whose keys are array elements, and passed
-  // as the object made. The function itself is called as it is, so an error's stack is the same either way
+  // An argument Firefox would refuse is made by the page first and passed as the object made. The function itself is
+  // called as it is, so an error's stack is the same either way
   const made: Array<Script.Handle> = []
   return yield* Effect.gen(function*() {
-    const passed = [...args]
-    for (const [index, local] of call.arguments.entries()) {
-      if (local._tag !== "Value" || !refusedByFirefox(local.value)) continue
-      // Encoded from what was built before anything was sent: a handle released since is still sent, not lost
-      const references: Array<Script.LocalValue> = []
-      const encoded = encodedValue(args[index]!, references)
-      const reply = yield* send(
-        Argument.make,
-        [encoded, ...references],
-        true,
-        0,
-        undefined,
-        true,
-        true
-      )
-      if (reply.type === "exception") return resultOf(reply, true, 0, Option.none())
-      if ("handle" in reply.result && reply.result.handle !== undefined) {
-        made.push(reply.result.handle)
-        passed[index] = { handle: reply.result.handle }
+    const passed: Array<Script.LocalValue> = []
+    for (const argument of args) {
+      if (!("make" in argument)) {
+        passed.push(argument)
+        continue
       }
+      const reply = yield* send(argument.make, argument.references, true, 0, undefined, true, true)
+      if (reply.type === "exception") return resultOf(reply, true, 0, unread)
+      // Every value that is made is an object, so it has a handle
+      const { handle } = reply.result as { readonly handle: Script.Handle }
+      made.push(handle)
+      passed.push({ handle })
     }
     return yield* invoke(passed)
   }).pipe(Effect.ensuring(Effect.sync(() => {

@@ -21,6 +21,7 @@ import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as Groups from "../objectGroups.ts"
 import * as Operation from "../operation.ts"
+import * as ThrownError from "../thrownError.ts"
 import * as Utility from "../webkitUtility.ts"
 import { waitFrameDiscovery } from "./frameDiscovery.ts"
 import {
@@ -482,29 +483,32 @@ export const evaluate = Effect.fnUntraced(function*(
       if (reply.wasThrown === true) {
         const thrown = reply.result
         const text = thrown.description ?? Kit.textOf(thrown, "webkit")
-        // The reply has no frames: an Error's stack is its own `stack` property, read only on a throw. A read the
-        // browser refused, or whose realm went, leaves the stack out, not the error; one that got no reply, as when
-        // the operation's deadline passed, fails the evaluation
-        const jscStack = thrown.subtype === "error" && thrown.objectId !== undefined
+        // The reply has no name, message or frames: an object's are read from it, only on a throw, where it is an Error.
+        // A read the browser refused, or whose realm went, leaves them to the text; one that got no reply, as when the
+        // operation's deadline passed, fails the evaluation
+        const error = (thrown.type === "object" || thrown.type === "function") && thrown.objectId !== undefined
           ? yield* Runtime.callFunctionOn({
             objectId: thrown.objectId,
-            functionDeclaration: "function() { return typeof this.stack === \"string\" ? this.stack : undefined }",
+            functionDeclaration: ThrownError.read,
+            arguments: [{ value: thrown.subtype === "error" }],
             returnByValue: true
           }).pipe(
             on,
-            // A read the page threw from, as from a `stack` getter, gave the thrown value, not the stack
-            Effect.map((read) =>
-              read.wasThrown !== true && typeof read.result.value === "string" ? read.result.value : undefined
-            ),
+            Effect.map((read) => {
+              if (read.wasThrown === true || !Array.isArray(read.result.value)) return undefined
+              const [name, message, stack] = read.result.value as [string, string, string]
+              return { name, message, stack }
+            }),
             Effect.catchIf(
               (error) => !(error.reason._tag === "Protocol" && error.reason.error.reason._tag === "NoReply"),
               () => Effect.succeed(undefined)
             )
           )
           : undefined
-        const frames = jscStack === undefined ? [] : ownFrames(jscStack)
+        const frames = error === undefined ? [] : ownFrames(error.stack)
         return {
           _tag: "Exception",
+          ...(error === undefined ? {} : { error: { name: error.name, message: error.message } }),
           text,
           exception: thrown.objectId === undefined
             ? primitive(thrown)

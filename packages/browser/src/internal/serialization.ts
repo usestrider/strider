@@ -10,9 +10,11 @@
  * an Error, or a built-in browser object) fail at their path. An object, array, `Map` or `Set` that a result holds in
  * several places arrives as one object in each of them, and one that contains itself fails as a cycle; a `Date` or
  * `RegExp` is made anew at each place. In an argument, a function or symbol anywhere is an
- * error at its path, as is anything else that can't cross (a function or symbol on its own, a DOM node, a cycle, a
- * value nested deeper than the browser serializes). An invalid `Date` can't cross in an argument, or in a result
- * that is encoded here, a binding's answer or a segment's return value. An argument's caller can have an object
+ * error at its path, as is anything else that can't cross (a function or symbol on its own, a DOM node, a cycle,
+ * arrays, objects, `Map`s and `Set`s nested more than 296 levels, which is the most every browser takes; a `Date` or
+ * `RegExp` inside the 296th still crosses). An invalid `Date` can't cross in an argument, or in a result
+ * that is encoded here, a binding's answer or a segment's return value. A binding's answer has the argument's limit
+ * of 296 levels, and a segment's return value a result's of 64. An argument's caller can have an object
  * cross by reference instead, as a handle does, wherever it is nested.
  */
 import type * as Adapter from "./adapter.ts"
@@ -35,6 +37,12 @@ const number = (value: number): Adapter.RemoteValue => {
   if (value === -Infinity) return { type: "number", value: "-Infinity" }
   return { type: "number", value }
 }
+
+/**
+ * The most arrays, objects, `Map`s and `Set`s an argument may nest. Chromium reads a protocol message 300 levels deep,
+ * an argument starts 4 levels in, and it ends the connection on a deeper one.
+ */
+const argumentDepth = 296
 
 /** Whether a result leaves out an item: a function or symbol. An argument has no such items, so refuses them. */
 const skipped = (value: unknown, replace: unknown) =>
@@ -97,6 +105,9 @@ const encode = (
   }
   if (object instanceof RegExp) return { type: "regexp", value: { pattern: object.source, flags: object.flags } }
   if (seen.has(object)) throw new Unserializable(path, refersToItself)
+  if (seen.size >= argumentDepth) {
+    throw new Unserializable(path, "The value is nested deeper than every browser takes; pass less of it")
+  }
   seen.add(object)
   try {
     if (Array.isArray(object)) {
