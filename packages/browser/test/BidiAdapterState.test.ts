@@ -3491,7 +3491,7 @@ describe("BidiAdapter state", () => {
         assert.strictEqual(result.failure.reason._tag, "Gone")
       } else {
         const params = second.params as { readonly arguments: ReadonlyArray<unknown> }
-        assert.deepStrictEqual(params.arguments[1], { handle: "held" })
+        assert.deepStrictEqual(params.arguments, [{ handle: "held" }])
       }
     }))
 
