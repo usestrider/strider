@@ -8146,7 +8146,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               yield* visit(page, shown)
-              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              yield* leaveFromPage(page, fixtureUrl(origin, "away"))
               yield* restore(page, "show")
               yield* page.forward({ waitUntil: "load" })
               yield* restore(page, "show")
@@ -8160,16 +8160,21 @@ document.getElementById("form").addEventListener("submit", (event) => {
         it.effect("reports nothing again restoring the older of two entries at one URL", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
+            // Asked to, the document takes the URL `as` names, which makes two entries at one URL next to each other.
+            // Only one page back is safe to expect restored: Firefox keeps at most eight pages in the whole browser,
+            // and may drop one further back than the page just left
             const shown = fixtureUrl(
               origin,
-              `<body><script>console.log("load"); setTimeout(() => { throw new Error("thrown") }, 0)</script>`
+              `<body><script>const as = new URLSearchParams(location.search).get("as"); if (as) history.replaceState(null, "", as)</script>` +
+                `<script>console.log("load"); setTimeout(() => { throw new Error("thrown") }, 0)</script>`
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               yield* visit(page, shown)
-              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
-              yield* visit(page, shown)
-              yield* page.back({ waitUntil: "load" })
+              const thrown = yield* UncaughtException.next(page)
+              yield* leaveFromPage(page, `${shown}&as=${encodeURIComponent(shown)}`)
+              yield* thrown
+              assert.strictEqual(yield* page.url, shown)
               yield* restore(page)
 
               assert.deepStrictEqual(yield* reported(page), {
