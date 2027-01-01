@@ -32,6 +32,7 @@ import * as Urls from "../urls.ts"
 import { captureMarker } from "../webSocketShim.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
+import * as PendingWorkers from "./pendingWorkers.ts"
 import * as Responses from "./responses.ts"
 import {
   callReportedBefore,
@@ -258,6 +259,7 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
         context: Option.fromUndefinedOr((target.page?.context ?? state.workerContexts.get(target))?.id)
       }
     })
+    if (target.kind === "worker") PendingWorkers.listed(state, target)
     state.buffer.onDelivered(() => {
       if (realm.ended) return
       realm.delivered = true

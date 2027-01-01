@@ -158,7 +158,9 @@ const observeMembers = (owner: ObservedOwner) => {
     }),
     workers: Watchable.make({
       ref: entry.state,
-      project: (state: Model.PageState) => Option.some(state.workers.map(runtime.worker)),
+      project: (state: Model.PageState) =>
+        state.workersPending ? Option.none() : Option.some(state.workers.map(runtime.worker)),
+      unanswered: unansweredPage(entry),
       ended: () => Option.none(),
       target: { _tag: "Page", id: entry.id },
       operation: "Page.workers.waitFor"

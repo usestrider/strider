@@ -70,6 +70,7 @@ import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
+import * as Stream from "effect/Stream"
 import * as Deadline from "../Deadline.ts"
 import * as Declaration from "../Declaration.ts"
 import type * as Diagnostics from "../Diagnostics.ts"
@@ -82,6 +83,7 @@ import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
 import type * as Restoration from "./restoration.ts"
 import * as Runtime from "./runtime.ts"
+import * as SetupWait from "./setupWait.ts"
 import * as Spans from "./spans.ts"
 
 /** A timeline's state, as a document needs it to start. */
@@ -1403,9 +1405,30 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
             reached
           )
         )
+        const record = yield* Operation.record
+        const workersListed = record.bound(
+          SetupWait.awaitingAttachedBy(
+            record,
+            Effect.suspend(() =>
+              Effect.forEach(
+                owner.pages(),
+                (page) =>
+                  page.state.changes.pipe(
+                    Stream.takeWhile((state) => state.workersPending === true),
+                    Stream.runDrain
+                  ),
+                { concurrency: "unbounded", discard: true }
+              )
+            )
+          ),
+          () => Option.some("a page's dedicated workers were still to be listed")
+        )
         yield* Runtime.announcedPages(owner.runtime, owner.scope).pipe(
           Effect.andThen(send),
           Effect.andThen(send),
+          // Then the workers that pages attached while already running have yet to list, which run already too. The
+          // sends above don't wait for them, so one blocked page holds up no other
+          Effect.andThen(workers ? Effect.andThen(workersListed, send) : Effect.void),
           Effect.mapError((hint) => Deadline.isTimeout(hint) ? hint : fail(backendFailure("evaluate", hint))),
           Effect.onError(() => Scope.close(scope, Exit.void))
         )
