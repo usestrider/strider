@@ -603,6 +603,27 @@ describe("Route.fetch", () => {
       }))
   })
 
+  for (
+    const [tag, decide] of [
+      ["ContinueResponse", (headers: Record<string, string>) => Route.continueWith({ headers })],
+      ["Fulfill", (headers: Record<string, string>) => Route.fulfill(HttpServerResponse.text("ok", { headers }))]
+    ] as const
+  ) {
+    it.effect(`keeps a header named __proto__ in a ${tag} decision`, () => {
+      const fixture = routed()
+      return Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        yield* page.route(original, () => decide(Object.fromEntries([["__proto__", "value"]])))
+        const [decision] = yield* fixture.pause(page, original)
+        assert(decision?._tag === tag)
+        const headers = decision._tag === "Fulfill" ? decision.headers : Option.getOrThrow(decision.headers)
+        assert.deepStrictEqual(Object.entries(headers).filter(([name]) => name === "__proto__"), [
+          ["__proto__", "value"]
+        ])
+      }).pipe(Effect.provide(fixture.connection))
+    })
+  }
+
   it.effect("keeps the bytes and headers of a client that returns a still-encoded response", () => {
     const fixture = routed()
     const bytes = Uint8Array.from(gzipSync("encoded by the server"))

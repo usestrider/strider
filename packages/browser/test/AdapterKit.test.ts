@@ -814,6 +814,13 @@ describe("carried header changes", () => {
   })
 })
 
+describe("headersOf", () => {
+  it("keeps a header named __proto__", () => {
+    const headers = Kit.headersOf(Object.fromEntries([["__proto__", "value"], ["x-other", 1]]))
+    assert.deepStrictEqual(Object.entries(headers), [["__proto__", "value"], ["x-other", "1"]])
+  })
+})
+
 describe("v8Frames and v8Stack", () => {
   it("writes a stack as V8 does for named and unnamed frames from 0-based and 1-based wires", () => {
     const zeroBased = Kit.v8Frames([
