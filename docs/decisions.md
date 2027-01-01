@@ -1155,9 +1155,17 @@ Rejected: measuring now, which a capture did before, and which made visual tests
 the viewport where it reaches there, without scrolling. The same clip therefore names the same part of the page
 wherever the page is scrolled, and a caller can capture something below the fold without moving a page that lazy
 loading or a sticky header would change. `beyondViewport: false` cuts the clip to the part the viewport shows, and
-fails with `InvalidInput` when it shows none. Firefox limits this: it cuts a clip that isn't wholly inside the viewport
-at the root element's box, so one that reaches past the document's edge gives a smaller image there, and it refuses one
-wholly past it.
+fails with `InvalidInput` when it shows none.
+
+A clip that reaches past the document gives an image of the size asked for on every browser. Firefox captures only
+within the root element's box, so there Strider captures the part on the page as PNG, draws it onto a transparent canvas
+of the full size in its own sandbox, and has Firefox encode that in the format asked for: the browser's own pixels and
+encoder, with no codec in the package. The rest is transparent, black in a JPEG, and so is what lies left of a
+right-to-left page's origin, which Firefox can't capture. Where `privacy.resistFingerprinting` scrambles what a canvas
+reads, such a capture fails with `InvalidInput` rather than return a scrambled image. Rejected: refusing a clip that
+crosses the edge, which the other browsers capture; leaving Firefox's smaller image; painting the rest in the page's
+background color, a guess wherever the background is an image or a gradient; and composing the image in Node, which
+needs a codec.
 
 Rejected: Playwright's clip, which without `fullPage` is measured from the viewport's corner, cut to the viewport, and
 refused when wholly outside it. The same numbers then capture another part of the page after a scroll, and an area out

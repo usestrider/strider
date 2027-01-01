@@ -298,7 +298,11 @@ export interface ScreenshotChecks {
  * the edge. Each side that already yields a pixel keeps its position and size. A clip that fits the viewport can
  * include visible scrollbars. For clips that extend beyond the viewport, the scrollable document sets the bounds
  * for expansion. A clip whose sides both yield pixels can be captured entirely outside the page.
- * Firefox expands a positive intersection shorter than one CSS pixel and moves it inward at CSS scale.
+ * Firefox expands a side of that intersection shorter than one image pixel and moves it inward, and starts a capture
+ * at a whole CSS pixel.
+ *
+ * A clip or an element that reaches past the document gives an image of the size asked for. Chromium paints the
+ * page's background there, and Firefox and WebKit leave it transparent, which is black in a JPEG.
  *
  * **Gotchas**
  *
@@ -351,10 +355,12 @@ export type ScreenshotOptions = ScreenshotFormat & {
    * around it, stable, as `checks` says. A clip without a positive width and height fails the capture with
    * `InvalidInput`, and so does an element's box with `checks` that don't wait for it to be visible. Firefox can't
    * capture an image wider or taller than 65535 pixels: a larger area fails the capture with `InvalidInput` naming
-   * `area`, with Firefox's message. Chromium fails a clip that needs expansion with `InvalidInput` naming `area` if
+   * `area`, with Firefox's message. Firefox completes an image past the document's edge on a canvas, so there it also
+   * fails with `InvalidInput` naming `area` while the `privacy.resistFingerprinting` preference is on, or when the
+   * canvas can't make the image. Chromium fails a clip that needs expansion with `InvalidInput` naming `area` if
    * the clip is wholly outside the capture area or the area is too small to fit a pixel on a side that needs
-   * expansion. Firefox reports a clip wholly outside its document capture area as `BackendFailure` with kind
-   * `Rejected`.
+   * expansion. Firefox gives a clip wholly outside the document as a transparent image, and fails one with
+   * `InvalidInput` naming `area` if a side would round to no image pixel.
    *
    * @default "viewport"
    */
