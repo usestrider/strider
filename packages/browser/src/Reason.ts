@@ -195,13 +195,15 @@ export class BackendFailure extends Schema.Error<BackendFailure>("@usestrider/br
  * **Details**
  *
  * `exception` is the thrown error's name, message and stack. The name is the Error's own even when it isn't an
- * identifier, such as `My Error`, and `Error` when it is empty; `new TypeError()` reads as `TypeError` with an empty
- * message. A thrown value that isn't an object, such as `throw "missing"` or `Promise.reject(7)`, reads as an `Error`
- * whose message is the value, with no stack.
+ * identifier, such as `My Error`, and `new TypeError()` reads as `TypeError` with an empty message. Firefox and stock
+ * WebKit convert a name or message that isn't a string to one, and read an empty name as `Error`. A thrown value that
+ * isn't an object, such as `throw "missing"` or `Promise.reject(7)`, reads as an `Error` whose message is the value,
+ * with no stack.
  *
- * On Chromium the name and message come from the browser's description of the error, so a name holding `: ` is cut
- * there, and a subclass that sets no name reads as its class, such as `MyError`, where Firefox and stock WebKit read
- * `Error`.
+ * Chromium's name and message come from the browser's description of the error. A name holding `: ` is cut there; a
+ * name that is empty, isn't a string, or is the `Error` a subclass inherits reads as the class's name, such as
+ * `MyError`; and a message that isn't a string reads as empty. Lines of a message that look like stack frames can be
+ * read as the stack there when no frames of the error's own follow them.
  *
  * An Error's `stack` is written as Chromium writes `error.stack` on every browser: `Error: boom`, then one line a
  * frame, innermost first, such as `    at inner (<anonymous>:4:28)`, where `<anonymous>` is evaluated code that names

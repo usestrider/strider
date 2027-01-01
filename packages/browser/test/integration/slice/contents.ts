@@ -2699,7 +2699,7 @@ export const contents = (
               },
               heldStackAsync: async () => {
                 async function fail() {
-                  null
+                  await Promise.resolve()
                   throw new Error("inner")
                 }
                 try {
@@ -2734,7 +2734,7 @@ export const contents = (
             // The messages that hold another error's stack, as the page made them
             const held = yield* evaluate(() => {
               const { heldStack, heldStackAsync } = globalThis as unknown as Record<string, string>
-              return [heldStack!, heldStackAsync!] as const
+              return { direct: String(heldStack), async: String(heldStackAsync) }
             })
             // Each browser words it in its own way
             const aggregateMessage = yield* evaluate(() =>
@@ -2756,8 +2756,8 @@ export const contents = (
               // Stock WebKit answers with the getter's error as a string, and the thrown Error is gone
               throwingName: ["Error", name === "WebKit" ? "Error: no name" : "boom"],
               string: ["Error", "TypeError"],
-              heldStack: ["Error", held[0]],
-              heldStackAsync: ["Error", held[1]],
+              heldStack: ["Error", held.direct],
+              heldStackAsync: ["Error", held.async],
               ...(name === "Chromium" ? {} : {
                 numericMessage: ["Error", "404"],
                 numericName: ["404", "boom"],
