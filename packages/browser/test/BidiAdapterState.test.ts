@@ -2376,6 +2376,24 @@ describe("BidiAdapter state", () => {
         )
       }))
 
+    it.effect("lists the worker a hidden preload's snapshot names", () =>
+      Effect.gen(function*() {
+        const { event, facts, realms, tree } = yield* preloads()
+        yield* event("browsingContext.contextCreated", info("P1"), 1)
+        yield* tree(["C1"], 2)
+        yield* event("browsingContext.contextCreated", info("P2"), 3)
+        yield* tree(["C1", "P1"], 4)
+        yield* tree([info("P1")], 5)
+        const worker = { type: "dedicated-worker", realm: "W1", origin: "null", owners: ["R1"] }
+        yield* realms({ P1: [windowRealm("R1"), worker] }, 6)
+        assert.deepStrictEqual(
+          facts.flatMap((fact) =>
+            fact._tag === "RealmAdded" && fact.kind._tag === "Worker" ? [Option.isSome(fact.kind.page)] : []
+          ),
+          [true]
+        )
+      }))
+
     it.effect("hides a preload the tree doesn't list, and adds it once a later tree lists it as a tab", () =>
       Effect.gen(function*() {
         const { event, pages, realms, state, tree } = yield* preloads()
