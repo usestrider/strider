@@ -447,6 +447,8 @@ export const connect = (
       worldHeld: () => false,
       evaluate: () => unsupported("engine"),
       releaseHandles: () => Effect.void,
+      // Every page of this browser is listed as it is made
+      announced: () => Effect.void,
       settled: () => Effect.void,
       textInsertion: "native",
       dispatchInput: () => Effect.mapError(unsupported("input.native"), Adapter.unsent),

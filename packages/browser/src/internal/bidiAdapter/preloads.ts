@@ -834,6 +834,16 @@ export const settle = (state: State, tree: BrowsingContext.GetTreeResult, receiv
   }
 }
 
+/** Whether a top-level context is held back: Firefox announced it, or a rebuild from the tree found it. */
+export const isHeld = (state: State, context: string): boolean => all.get(state)?.held.has(context) ?? false
+
+/**
+ * Whether a held context records nothing and no snapshot of it is in flight, as after adding it failed: nothing adds
+ * it until another tree lists it.
+ */
+export const isHidden = (state: State, context: string): boolean =>
+  all.get(state)?.held.get(context)?.phase === "hidden"
+
 /** Whether any context is held, so a tree is worth asking for. */
 export const holding = (state: State): boolean => (all.get(state)?.held.size ?? 0) > 0
 

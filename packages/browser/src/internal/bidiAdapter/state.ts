@@ -758,6 +758,12 @@ export interface State extends Kit.Ending {
    * a resync's snapshot covers some, and an overload discards queued events.
    */
   readonly realmDestructions: Set<(realm: Script.Realm) => void>
+  /** What follows each `browsingContext.contextDestroyed` the fold takes, of a context the model never had too. */
+  readonly contextDestructions: Set<(context: string) => void>
+  /** Set once the session has ended, for whichever reason: nothing more comes from Firefox. */
+  sessionEnded: boolean
+  /** The tabs a tree listed that were given up on, never announced, so no later change waits for them. */
+  readonly unannounced: Set<string>
   /** What follows each realm a held context claims, once its creation is recorded (`preloads.ts`). */
   readonly realmClaims: Set<(realm: Script.Realm) => void>
   /** What gives a restored realm the channel of each host bridge that reconnects. */
@@ -903,6 +909,9 @@ export const make = (options: {
     workerPages: new Map(),
     realmEnds: new Set(),
     realmDestructions: new Set(),
+    contextDestructions: new Set(),
+    unannounced: new Set(),
+    sessionEnded: false,
     realmClaims: new Set(),
     hostBridges: new Set(),
     navigations: new Map(),

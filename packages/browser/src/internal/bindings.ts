@@ -773,6 +773,9 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       Effect.provideContext(environment),
       Effect.forkIn(scope)
     )
+    const declarationTarget: Adapter.DeclarationScope = page === undefined
+      ? { _tag: "UserContext", context: context.id }
+      : { _tag: "Page", page: page.id }
     const pagesNow = page === undefined
       ? Effect.map(context.state.get, (state) => state.pages)
       : Effect.succeed([page])
@@ -811,6 +814,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       yield* Scope.close(declarationScope, Exit.void).pipe(
         Effect.catchCause((cause) => Handlers.report(`Binding "${name}" unregistration failed`, cause))
       )
+      yield* Runtime.announcedPages(runtime, declarationTarget)
       // Each page on its own, so that one that doesn't answer leaves the others to lose the function
       const removeFrom = (owner: Model.PageEntry) =>
         inDocumentsOf(owner, () => removal, "removal").pipe(
@@ -872,7 +876,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
     yield* intake
     yield* Effect.gen(function*() {
       yield* adapter.declare(
-        page === undefined ? { _tag: "UserContext", context: context.id } : { _tag: "Page", page: page.id },
+        declarationTarget,
         {
           _tag: "InitScript",
           source: script,
@@ -885,6 +889,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         }
       ).pipe(Scope.provide(declarationScope))
       entry.script = scriptFor
+      yield* Runtime.announcedPages(runtime, declarationTarget)
       // Documents already open get the binding now; the declaration covers the ones that follow.
       // Read as each script is sent: one released after is removed by what follows. One released meanwhile isn't
       // installed, and is removed again from a document that opened before its declaration was in

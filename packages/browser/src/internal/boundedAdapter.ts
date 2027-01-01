@@ -89,6 +89,7 @@ const methods: { readonly [K in Method]: K extends Release ? typeof release : Ki
   restored: read("the restored page's frames"),
   realm: read("the document's realm"),
   settled: read("the round trip"),
+  announced: read("the new tabs"),
   closeBrowser: write("closing the browser"),
   // A call into the page is a write only as its caller knows: the caller marks one that may change the page
   evaluate: read("the call into the page"),

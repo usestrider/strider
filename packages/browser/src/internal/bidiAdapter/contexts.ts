@@ -5,6 +5,7 @@
  */
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
@@ -19,7 +20,9 @@ import * as L1Target from "../../Target.ts"
 import type * as UserContext from "../../UserContext.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as BrowserClock from "../browserClock.ts"
 import * as FirefoxLauncher from "../firefoxLauncher.ts"
+import * as ProtocolClient from "../protocolClient.ts"
 import * as Proxy from "../proxy.ts"
 import * as Urls from "../urls.ts"
 import * as WorldNames from "../worldNames.ts"
@@ -54,27 +57,119 @@ import * as Windows from "./windows.ts"
  * Settles the held contexts that may be preloads by a tree, once the fold has folded or recorded every event received
  * before it (`preloads.ts`).
  */
-const settlePreloads = (state: State) => {
+const settlePreloads = (state: State): Effect.Effect<BrowsingContext.GetTreeResult | undefined> => {
   const token = Preloads.trackSettle(state)
   return Effect.suspend(() => {
     const session = state.root()
     if (typeof session.sendSequenced !== "function") {
       Preloads.finishSettle(state, token)
-      return Effect.void
+      return Effect.succeed(undefined)
     }
     return session.sendSequenced(BrowsingContext.getTree({ maxDepth: 0 })).pipe(
       Effect.flatMap(({ received, result }) =>
         state.buffer.run(() => {
           Preloads.finishSettle(state, token)
           Preloads.settle(state, result, received)
-        })
+        }).pipe(Effect.as(result))
       ),
-      Effect.catch(() => state.buffer.run(() => Preloads.settleFailed(state, token)))
+      Effect.catch(() => state.buffer.run(() => Preloads.settleFailed(state, token)).pipe(Effect.as(undefined)))
     )
   }).pipe(
     Effect.onInterrupt(() => Effect.sync(() => Preloads.finishSettle(state, token)))
   )
 }
+
+/**
+ * How long, in milliseconds, a tab a tree lists is waited for before it is taken as one Firefox never announces: it
+ * looks for a new tab's first document for 100 ms, and this adds a margin.
+ */
+const announcementWait = 200
+
+/**
+ * Waits for the tabs of a user context that Firefox has but hasn't announced. It can run a context's preload scripts
+ * in a new tab's first document, and answer a change to them, before it sends the tab's `contextCreated`, though a
+ * tree already lists the tab. Blank tabs of Strider's own, one whose creation hasn't answered included, aren't waited
+ * for, and a tree lists no hidden preload.
+ *
+ * Firefox never announces a tab whose first document takes it over 100 ms to find. So a tab with no `contextCreated`
+ * is given up on after a short wait and one more tree, with a warning, and isn't waited for again. A tab that was
+ * announced and is held back, behind a blank tab's creation or as a possible preload, is waited for until the command
+ * timeout or the operation's deadline, whichever is sooner. A wait those end is left with a warning, and the next
+ * change waits for the tab again. One Firefox refused to describe, as a tree listed it, is
+ * left with a warning, as only another tree tries again: the next change's does.
+ */
+export const announced = (state: State, id: UserContext.Id): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    const context = state.contexts.get(id)
+    if (context === undefined) return Effect.void
+    // Followed from before the tree is asked for, so that no end of a tab it lists is missed
+    const destroyed = new Set<string>()
+    const follow = (ended: string) => void destroyed.add(ended)
+    state.contextDestructions.add(follow)
+    return Effect.gen(function*() {
+      const tree = yield* settlePreloads(state)
+      if (tree === undefined) return
+      const listed = tree.contexts.filter((info) => info.userContext === context.bidi).map((info) => info.context)
+      // Given up on by this wait alone
+      const skipped = new Set<string>()
+      const absent = () =>
+        listed.filter((tab) =>
+          !state.navigables.has(tab) && !destroyed.has(tab) && !state.unannounced.has(tab) && !skipped.has(tab) &&
+          !Windows.hidden(state, tab)
+        )
+      // Listed by a tree and hidden, adding it failed: nothing tries again during this wait
+      const missing = () => absent().filter((tab) => !Preloads.isHidden(state, tab))
+      // Neither in the model nor held back: no `contextCreated` of it has come
+      const unannounced = () => missing().filter((tab) => !Preloads.isHeld(state, tab) && !Windows.tracks(state, tab))
+      const over = () =>
+        context.removing || state.contexts.get(id) !== context || state.browserEnd !== undefined || state.sessionEnded
+      const done = () => missing().length === 0 || over() ? true : undefined
+      const warn = (tabs: ReadonlyArray<string>) =>
+        Effect.logWarning(
+          `Stopped waiting for ${tabs.length === 1 ? "a tab" : `${tabs.length} tabs`} Firefox lists and hasn't ` +
+            "reported in full, so what the context's change adds or removes may not reach it",
+          tabs
+        )
+      // Remembered, so that no later change waits for it, only for a tab that had the whole check: a deadline that
+      // cuts a wait short says nothing about the tab
+      const giveUp = (tabs: ReadonlyArray<string>, remember = false) =>
+        Effect.suspend(() => {
+          if (tabs.length === 0 || done() === true) return Effect.void
+          for (const tab of tabs) (remember ? state.unannounced : skipped).add(tab)
+          return warn(tabs)
+        })
+      const clock = yield* BrowserClock.CurrentClock
+      const deadline = yield* ProtocolClient.CommandDeadline
+      const left = () => Option.isSome(deadline) ? BrowserClock.millisLeft(clock, deadline.value) : Infinity
+      const timeout = Duration.toMillis(yield* Protocol.CommandTimeout)
+      const bound = Math.min(timeout, left())
+      const until = clock.now() + bound * 1e6
+      const waitFor = (millis: number) =>
+        state.buffer.waitFor(done).pipe(
+          BrowserClock.timeoutOn(clock, Math.min(millis, Math.max(0, (until - clock.now()) / 1e6)))
+        )
+      yield* Effect.gen(function*() {
+        if (Option.isSome(yield* waitFor(announcementWait))) return
+        if (bound > announcementWait && unannounced().length > 0) {
+          // What Firefox sent before this tree's reply is folded, should its parent process have stalled
+          const again = yield* settlePreloads(state)
+          if (again !== undefined) {
+            const still = new Set<string>(again.contexts.map((info) => info.context))
+            for (const tab of unannounced()) if (!still.has(tab)) destroyed.add(tab)
+          }
+          yield* giveUp(unannounced(), again !== undefined)
+          if (done() === true) return
+        }
+        if (Option.isNone(yield* waitFor(Infinity))) yield* giveUp(missing())
+      }).pipe(
+        // The operation's own wait for its deadline may end this one first
+        Effect.onInterrupt(() => left() <= 0 ? giveUp(missing()) : Effect.void)
+      )
+      // Not remembered, so the next change's tree tries to add it again
+      const failed = absent().filter((tab) => Preloads.isHidden(state, tab))
+      if (failed.length > 0 && !over()) yield* warn(failed)
+    }).pipe(Effect.ensuring(Effect.sync(() => void state.contextDestructions.delete(follow))))
+  })
 
 export const register = (handlers: Kit.Handlers<Event>) => {
   RestoredEvents.register((state, method, params, received) => handlers.apply(method, params, { state, received }))
@@ -99,6 +194,11 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (method === "script.realmDestroyed") {
         const { realm } = params as Script.RealmDestroyedParameters
         for (const destroyed of state.realmDestructions) destroyed(realm)
+      }
+      if (method === "browsingContext.contextDestroyed") {
+        const { context } = params as BrowsingContext.Info
+        state.unannounced.delete(context)
+        for (const destroyed of state.contextDestructions) destroyed(context)
       }
       return !(method === "browsingContext.contextCreated" &&
             Windows.hidden(state, (params as BrowsingContext.Info).context)) &&
