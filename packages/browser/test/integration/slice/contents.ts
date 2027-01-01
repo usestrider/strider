@@ -5439,7 +5439,9 @@ register(function (self, n) {
               assertPixel(element, 0, 5, [250, 0, 0])
               assertPixel(element, 699, 5, [0, 0, 250])
             }
-            yield* page.evaluateInMainWorld(() => scrollTo(-200, 600))
+            yield* page.evaluateInMainWorld(() =>
+              scrollTo(-200, 600)
+            )
             const left = yield* page.screenshot({
               area: { clip: cssRect({ x: -200, y: 605, width: 100, height: 10 }) }
             })
@@ -5454,7 +5456,9 @@ register(function (self, n) {
               ),
               { waitUntil: "load" }
             )
-            yield* page.evaluateInMainWorld(() => scrollTo(0, -200))
+            yield* page.evaluateInMainWorld(() =>
+              scrollTo(0, -200)
+            )
             const top = yield* page.screenshot({
               area: { clip: cssRect({ x: 385, y: -200, width: 10, height: 100 }) }
             })

@@ -12,6 +12,7 @@ import * as Fiber from "effect/Fiber"
 import * as FiberSet from "effect/FiberSet"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
+import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
@@ -116,12 +117,45 @@ export const guard = <A, E, R>(
     )
   })
 
+// `Page.getLayoutMetrics` with two deprecated fields of its reply, which generation leaves out. They are in device
+// pixels, where `cssLayoutViewport` is the same viewport rounded to whole CSS pixels.
+const getLayoutMetrics = Protocol.command(
+  Page.getLayoutMetrics.method,
+  undefined,
+  Schema.Struct({
+    cssLayoutViewport: Page.LayoutViewport,
+    cssVisualViewport: Page.VisualViewport,
+    cssContentSize: DOM.Rect,
+    layoutViewport: Schema.Struct({ pageX: Schema.Finite, pageY: Schema.Finite }),
+    visualViewport: Schema.Struct({ clientWidth: Schema.Finite })
+  }),
+  Page.getLayoutMetrics.traits
+)
+
 // Renderer commands wait behind tracked navigation processing; frameNavigated alone can precede
 // browser-side frame activation checked by screenshot and screencast acquisition. This single read
 // adds renderer/style/layout work within the existing deadline and can fail or exhaust it before
 // capture dispatch. It is interruptible, not an activation lease across another navigation.
-const layoutMetrics = (session: ProtocolClient.Session) =>
-  Kit.protocol(Page.getLayoutMetrics().pipe(Protocol.on(session)))
+const layoutMetrics = (session: ProtocolClient.Session) => Kit.protocol(getLayoutMetrics().pipe(Protocol.on(session)))
+
+/**
+ * How far the page's origin, where `scrollX` and `scrollY` are 0, is from the left and top edges of the area the page
+ * can scroll over, in CSS pixels. A capture's clip and `cssContentSize` are measured from those edges, every other
+ * rectangle here from the origin. The two differ where a page scrolls to negative coordinates, as a right-to-left page
+ * wider than its viewport does.
+ */
+const originFromEdge = (
+  { cssVisualViewport: css, layoutViewport, visualViewport }: Effect.Success<ReturnType<typeof layoutMetrics>>
+): { readonly x: number; readonly y: number } => {
+  // CSS pixels per pixel of the deprecated fields
+  const scale = css.clientWidth / visualViewport.clientWidth
+  // The deprecated layout viewport is measured from the edges, and the visual viewport less its offset from the origin
+  const axis = (fromEdge: number, fromOrigin: number) => Math.round(fromEdge - fromOrigin / scale) * scale
+  return {
+    x: axis(layoutViewport.pageX, css.pageX - css.offsetX),
+    y: axis(layoutViewport.pageY, css.pageY - css.offsetY)
+  }
+}
 
 const contains = (area: DOM.Rect, clip: DOM.Rect): boolean =>
   clip.x >= area.x && clip.y >= area.y &&
@@ -257,6 +291,9 @@ export const screenshot = Effect.fnUntraced(
             )
             const viewport = metrics.cssVisualViewport
             const css = options.scale === "css"
+            // Rectangles here are measured from the page's origin, as the caller's clip is, until the clip is sent
+            const origin = css || clip !== undefined || options.fullPage ? originFromEdge(metrics) : { x: 0, y: 0 }
+            const content = { ...metrics.cssContentSize, x: -origin.x, y: -origin.y }
             let viewportBounds: DOM.Rect | undefined
             if (css || clip !== undefined) {
               const document = state.navigables.get(id)?.document
@@ -303,7 +340,7 @@ export const screenshot = Effect.fnUntraced(
                     ? visual
                     : contains(viewportBounds, clip)
                     ? viewportBounds
-                    : metrics.cssContentSize
+                    : content
                   const pixelsPerCssPixel = options.clipScale * (css ? 1 : ratio)
                   clip = captureClip(clip, area, pixelsPerCssPixel)
                   if (clip === undefined) {
@@ -321,7 +358,7 @@ export const screenshot = Effect.fnUntraced(
               }
             }
             if (options.fullPage && clip === undefined) {
-              clip = { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height }
+              clip = content
             }
             // Capturing beyond the viewport would hide scrollbars and reflow the page.
             const fitsViewport = clip !== undefined && contains(viewportBounds ?? visualBounds(viewport), clip)
@@ -333,6 +370,7 @@ export const screenshot = Effect.fnUntraced(
             }
             yield* page.target.session.drainObserved
             if (guard !== undefined) yield* guard.check
+            if (clip !== undefined) clip = { ...clip, x: clip.x + origin.x, y: clip.y + origin.y }
             return fitsViewport
           }))
           // Registered before the command is written, so a replacement between the two isn't missed
