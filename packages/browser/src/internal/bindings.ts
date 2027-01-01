@@ -23,6 +23,7 @@ import * as Deadline from "../Deadline.ts"
 import * as Reason from "../Reason.ts"
 import type * as Target from "../Target.ts"
 import type * as Adapter from "./adapter.ts"
+import * as BoundedAdapter from "./boundedAdapter.ts"
 import * as BrowserClock from "./browserClock.ts"
 import * as DeclarationCleanup from "./declarationCleanup.ts"
 import * as Handlers from "./handlers.ts"
@@ -48,7 +49,9 @@ export const install = (
   serializerOf: any
 ) => {
   const global = globalThis as any
-  const key = global.Symbol.for("strider.binding." + token)
+  // Symbol, from a literal's own symbol key, as a page or a binding can replace the global
+  const symbols = ({} as any).constructor.getOwnPropertySymbols(([] as any).constructor.prototype)[0].constructor
+  const key = symbols.for("strider.binding." + token)
   if (global[key] !== undefined) return
   const P = global.Promise
   // Where a binding took Error's name, the one a thrown error inherits from. A binding's function has no prototype
@@ -65,7 +68,7 @@ export const install = (
   const stringify = global.JSON.stringify.bind(global.JSON)
   const debug = global.console.debug.bind(global.console)
   // The constructors kept as the document started come first (engine.ts, keepConstructors)
-  const kept = global[global.Symbol.for("@usestrider/browser/constructors")]
+  const kept = global[symbols.for("@usestrider/browser/constructors")]
   let serialize: any
   try {
     serialize = serializerOf((constructor: string) => {
@@ -113,15 +116,37 @@ export const install = (
   let waitingCount = 0
   let next = 0
   let live = true
-  // Where the channel can be replaced, the host tells a call sent again by its document and number. Taken as this
-  // installs, which in a new document is before its scripts can replace what makes it
+  // The host knows a call by its document and number, and a restored document by this name, which lasts through the
+  // restore. A binding installed earlier gave the document its name, and may since have taken what one is made from
   let documentName = identity
-  if (transport === "channel" && documentName === "") {
+  if (documentName === "") {
+    for (const other of ({} as any).constructor.getOwnPropertySymbols(global)) {
+      try {
+        // Only this registry's: what another connection installed may give no name, or none this one can use
+        if (other.description.startsWith("strider.binding." + token.slice(0, token.lastIndexOf(".") + 1))) {
+          const given = global[other].document
+          if (typeof given === "string") documentName = given
+        }
+      } catch {}
+      if (documentName !== "") break
+    }
+  }
+  // Else it is made as this installs, which in a new document is before its scripts can replace what makes it
+  if (documentName === "") {
     try {
       const words = global.crypto.getRandomValues(new global.Uint32Array(4))
       for (let i = 0; i < 4; i++) documentName += words[i].toString(36) + "."
-    } catch {}
-    documentName += global.performance?.timeOrigin + "." + global.performance?.now() + "." + global.Math.random()
+    } catch {
+      try {
+        documentName += global.performance.timeOrigin + "."
+      } catch {}
+      try {
+        documentName += global.performance.now() + "."
+      } catch {}
+      try {
+        documentName += global.Math.random()
+      } catch {}
+    }
   }
   const channel = () => transport === "console" ? debug : global[bridge]
   const send = (waiting: { text: string | undefined; channel: unknown }) => {
@@ -165,7 +190,9 @@ export const install = (
   global.Object.defineProperty(global, name, { value: call, configurable: true, writable: true })
   global.Object.defineProperty(global, key, {
     configurable: true,
-    value: {
+    // Frozen, as a restore reads `document` to tell whose answers to send: it stays the name the calls were sent under
+    value: ({} as any).constructor.freeze({
+      document: documentName,
       // Sends again every call that couldn't be sent, or went over a channel since replaced, as Firefox's is in a
       // restored document. The host ignores one it has already received.
       resume: () => {
@@ -178,11 +205,13 @@ export const install = (
       },
       settle: (id: number, ok: boolean, value: unknown) => {
         const waiting = pending[id]
-        if (waiting === undefined) return
+        // Whether the call has its answer, which the host takes as delivered
+        if (waiting === undefined) return id <= next
         delete pending[id]
         waitingCount--
         if (ok) waiting.resolve(value)
         else waiting.reject(new E(value))
+        return true
       },
       remove: () => {
         live = false
@@ -194,7 +223,7 @@ export const install = (
         }
         waitingCount = 0
       }
-    }
+    })
   })
 }
 
@@ -203,7 +232,11 @@ const source = (name: string, bridge: string, token: string, transport: string, 
     [name, bridge, token, transport, identity].map((value) => JSON.stringify(value)).join(",")
   },${Serializer.source});`
 
-const keyOf = (token: string) => `globalThis[Symbol.for(${JSON.stringify("strider.binding." + token)})]`
+/** The binding in a document, read through no global that a page, or a binding, can replace. */
+const keyOf = (token: string) =>
+  `(function () { return this })()[({}).constructor.getOwnPropertySymbols([].constructor.prototype)[0].constructor.for(${
+    JSON.stringify("strider.binding." + token)
+  })]`
 
 /** A name exposed, with its script once declared. */
 interface Exposed {
@@ -211,6 +244,10 @@ interface Exposed {
   readonly number: number
   /** The script that installs it in a document the host evaluates it in, named by `identity`. */
   script?: ((identity: string) => string) | undefined
+  /** Whether a call from one of the page's documents still waits for its answer. */
+  holds?: ((page: Target.NavigableId) => boolean) | undefined
+  /** Sends what a restored document of the page, known by its name, has waiting for it to its new `realm`. */
+  restored?: ((page: Target.NavigableId, document: string, realm: Target.RealmId) => Effect.Effect<void>) | undefined
 }
 
 /** What is exposed in a context now, by the context or by one of its pages. */
@@ -278,15 +315,80 @@ const documentsIn = (state: Model.PageState): ReadonlyArray<Target.DocumentId> =
 ]
 
 /**
+ * The names a document gives the registry's bindings numbered in `numbers`, one `number name` to a line. It reads no
+ * global by name, as `sweep` doesn't.
+ */
+export const namesOf = (prefix: string, numbers: ReadonlyArray<number>) =>
+  `() => {
+const global = (function () { return this })()
+let found = ""
+for (const key of ({}).constructor.getOwnPropertySymbols(global)) {
+try {
+const name = key.description
+if (!name?.startsWith(${JSON.stringify(prefix)})) continue
+const number = +name.slice(${prefix.length})
+if (${JSON.stringify(numbers)}.includes(number)) found += number + " " + global[key].document + "\\n"
+} catch {}
+}
+return found
+}`
+
+/**
+ * Sends a restored document the answers kept for it, and those still to come. Before the document is told to send
+ * its calls again, so that none it has an answer for is sent.
+ */
+const answerRestored = (
+  runtime: Runtime.Runtime,
+  registry: Registry,
+  page: Model.PageEntry,
+  document: Target.DocumentId
+) =>
+  Effect.suspend(() => {
+    const waiting = [...registry.context.values(), ...registry.pages.get(page.id)?.values() ?? []].filter((each) =>
+      each.holds?.(page.id) === true
+    )
+    if (waiting.length === 0) return Effect.void
+    const adapter = runtime.model.adapter
+    const call = Effect.gen(function*() {
+      const realm = yield* adapter.realm(document, { _tag: "Main" })
+      const result = yield* adapter.evaluate(realm, {
+        functionDeclaration: namesOf(`strider.binding.${registry.id}.`, waiting.map((each) => each.number)),
+        arguments: [],
+        awaitPromise: false,
+        result: "value",
+        userActivation: false
+      })
+      if (result._tag !== "Value" || result.value.type !== "string") return
+      const names = new Map(
+        result.value.value.split("\n").map((line) => {
+          const [number, name] = line.split(" ")
+          return [Number(number), name]
+        })
+      )
+      yield* Effect.forEach(waiting, (each) => {
+        const name = names.get(each.number)
+        return name === undefined ? Effect.void : each.restored!(page.id, name, realm)
+      }, { concurrency: "unbounded", discard: true })
+    }).pipe(
+      Effect.catch((error) =>
+        error._tag === "AdapterError" && error.reason._tag === "Gone" ? Effect.void : Effect.fail(error)
+      )
+    )
+    return runtime.model.inPage(page, call)
+  }).pipe(
+    Effect.catchCause((cause) => Handlers.report("Answering a restored document's binding calls failed", cause))
+  )
+
+/**
  * Gives a restored page's documents the bindings exposed now: those removed while it was cached go, those added come,
- * and those it kept are told to send again what they have waiting.
+ * and those it kept are given the answers they missed and told to send again what they still have waiting.
  */
 const catchUp = (runtime: Runtime.Runtime, registry: Registry) => (page: Model.PageEntry) =>
   Effect.flatMap(
     page.state.get,
     (state) =>
-      Effect.forEach(documentsIn(state), (document) =>
-        evaluateIn(runtime, page, document, () => {
+      Effect.forEach(documentsIn(state), (document) => {
+        const sweeping = evaluateIn(runtime, page, document, () => {
           // Read as the script is sent, so that a change made since the restore began is in it
           const live = [...registry.context.values(), ...registry.pages.get(page.id)?.values() ?? []]
           return `() => {\n${
@@ -302,7 +404,9 @@ const catchUp = (runtime: Runtime.Runtime, registry: Registry) => (page: Model.P
           Effect.catchCause((cause) =>
             Handlers.report("Bringing a restored document's bindings up to date failed", cause)
           )
-        ), { concurrency: "unbounded", discard: true })
+        )
+        return Effect.andThen(answerRestored(runtime, registry, page, document), sweeping)
+      }, { concurrency: "unbounded", discard: true })
   )
 
 const messageOf = (error: unknown): string =>
@@ -394,39 +498,157 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       held.add(once)
       return once
     }
-    const settle = (realm: Target.RealmId, id: number, ok: boolean, value: unknown) => {
-      let remote: Adapter.RemoteValue
-      try {
-        remote = Serialization.toRemote(value, "result")
-      } catch (error) {
-        if (!(error instanceof Serialization.Unserializable)) throw error
-        ok = false
-        remote = { type: "string", value: new Reason.NotSerializable({ path: error.path, hint: error.hint }).message }
-      }
-      return adapter.evaluate(realm, {
-        functionDeclaration: `(id, ok, value) => { ${keyOf(token)}?.settle(id, ok, value) }`,
+    interface Answer {
+      readonly ok: boolean
+      readonly value: Adapter.RemoteValue
+    }
+    /** A call not yet answered in its document. */
+    interface Waiting {
+      /** The realm the document is in: the one the call came from, until a restore gives the document another. */
+      realm: Target.RealmId
+      /** Set while the answer is kept for a document that wasn't there to take it. */
+      answer?: Answer | undefined
+    }
+    /** A document's calls not yet answered in it, by number. */
+    interface Documented {
+      readonly page: Target.NavigableId
+      readonly calls: Map<number, Waiting>
+    }
+    // By page and the name the document gives itself, which lasts through a restore from the back/forward cache, as
+    // neither its realm nor its id does. A call a restored document sends again is ignored, and an answer it wasn't
+    // there to take is kept. A record goes once every call is answered, as its page closes, and as the binding goes.
+    // A document that wasn't there for an answer keeps one, up to `departedLimit` of them, as no browser says when it
+    // drops a cached document.
+    const departedLimit = 64
+    const documents = new Map<string, Documented>()
+    const departed = new Set<string>()
+    const watched = new Set<Target.NavigableId>()
+    const forget = (key: string) => {
+      documents.delete(key)
+      departed.delete(key)
+    }
+    const depart = (key: string) => {
+      departed.add(key)
+      if (departed.size > departedLimit) forget(departed.values().next().value!)
+    }
+    /** One call of a document, being answered. */
+    interface Answering {
+      readonly key: string
+      readonly id: number
+      readonly record: Documented
+      readonly call: Waiting
+    }
+    const failed = `Binding "${name}" handler failed`
+    const answerFailed = `Binding "${name}" answer failed`
+    /** What a call is rejected with where its own answer can't reach the page. */
+    const refusal: Answer = { ok: false, value: { type: "string", value: failed } }
+    /**
+     * What became of an answer sent to a document: it says the call has it, it isn't there, no reply came, so it may
+     * still arrive, or it never will.
+     */
+    type Sent =
+      | { readonly _tag: "Taken" }
+      | { readonly _tag: "Gone" }
+      | { readonly _tag: "Unanswered" | "Refused"; readonly cause: Cause.Cause<unknown> }
+    const send = (realm: Target.RealmId, id: number, answer: Answer) =>
+      adapter.evaluate(realm, {
+        functionDeclaration: `(id, ok, value) => ${keyOf(token)}?.settle(id, ok, value) === true`,
         arguments: [
           { _tag: "Value", value: { type: "number", value: id } },
-          { _tag: "Value", value: { type: "boolean", value: ok } },
-          { _tag: "Value", value: remote }
+          { _tag: "Value", value: { type: "boolean", value: answer.ok } },
+          { _tag: "Value", value: answer.value }
         ],
         awaitPromise: false,
         result: "value",
         userActivation: false
       }).pipe(
-        Effect.as(true),
-        // The calling document has gone, and there is no one to answer
+        Effect.map((result): Sent =>
+          result._tag === "Value" && result.value.type === "boolean" && result.value.value
+            ? { _tag: "Taken" }
+            : { _tag: "Refused", cause: Cause.die(result) }
+        ),
         Effect.catch((error) =>
-          error._tag === "AdapterError" && error.reason._tag === "Gone" ? Effect.succeed(false) : Effect.fail(error)
-        )
+          Effect.succeed<Sent>(
+            Deadline.isTimeout(error) || BoundedAdapter.noReply(error)
+              ? { _tag: "Unanswered", cause: Cause.fail(error) }
+              // The document isn't there: it has gone, or it is cached
+              : error.reason._tag === "Gone"
+              ? { _tag: "Gone" }
+              : { _tag: "Refused", cause: Cause.fail(error) }
+          )
+        ),
+        Effect.catchDefect((defect) => Effect.succeed<Sent>({ _tag: "Refused", cause: Cause.die(defect) }))
       )
-    }
-    const failed = `Binding "${name}" handler failed`
+    /**
+     * Sends a call's answer to its document, or keeps it for a restore while the document isn't there or no reply
+     * comes, as the document ignores an answer it already has. An answer that can never arrive is replaced by a
+     * rejection. Succeeds with whether the document has this answer.
+     */
+    const deliver = (answering: Answering, answer: Answer): Effect.Effect<boolean> =>
+      Effect.suspend(() => {
+        const { call, id, key, record } = answering
+        const realm = call.realm
+        const keep = Effect.sync(() => {
+          call.answer = answer
+          if (documents.get(key) === record) depart(key)
+          return false
+        })
+        return send(realm, id, answer).pipe(Effect.flatMap((sent) => {
+          if (sent._tag === "Taken") {
+            record.calls.delete(id)
+            if (record.calls.size === 0 && documents.get(key) === record) forget(key)
+            return Effect.succeed(true)
+          }
+          // Restored while the answer was on its way to where the document was
+          if (call.realm !== realm) return deliver(answering, answer)
+          // The rejection that replaces an answer is kept or counted without a second report
+          if (sent._tag === "Gone" || answer === refusal) return keep
+          return Handlers.report(answerFailed, sent.cause).pipe(
+            Effect.andThen(
+              sent._tag === "Unanswered" ? keep : deliver(answering, refusal).pipe(Effect.as(false))
+            )
+          )
+        }))
+      })
+    const settle = (answering: Answering, ok: boolean, value: unknown) =>
+      Effect.suspend(() => {
+        let remote: Adapter.RemoteValue
+        try {
+          remote = Serialization.toRemote(value, "result")
+        } catch (error) {
+          if (!(error instanceof Serialization.Unserializable)) throw error
+          ok = false
+          remote = {
+            type: "string",
+            value: new Reason.NotSerializable({ path: error.path, hint: error.hint }).message
+          }
+        }
+        return deliver(answering, { ok, value: remote })
+      })
+    entry.holds = (page) => [...documents.values()].some((record) => record.page === page)
+    entry.restored = (page, document, realm) =>
+      Effect.suspend(() => {
+        const key = `${page} ${document}`
+        const record = documents.get(key)
+        if (record === undefined) return Effect.void
+        departed.delete(key)
+        const kept: Array<readonly [Answering, Answer]> = []
+        for (const [id, call] of record.calls) {
+          call.realm = realm
+          // Taken here, so that only one restore sends it
+          if (call.answer !== undefined) kept.push([{ key, id, record, call }, call.answer])
+          call.answer = undefined
+        }
+        return Effect.forEach(kept, ([answering, answer]) =>
+          deliver(answering, answer).pipe(
+            Effect.catchCause((cause) => Handlers.report(answerFailed, cause))
+          ), { concurrency: "unbounded", discard: true })
+      })
     const notSerializable = (error: Serialization.Unserializable) =>
       new Reason.NotSerializable({ path: error.path, hint: error.hint }).message
     // Every exit of a call it has an id for settles the page's promise: a rejection carries a failure's message, and
     // anything else, a defect or an interruption, the fixed one, after it is logged.
-    const answer = (realm: Target.RealmId, id: number, remote: Adapter.RemoteValue, source: Binding.Source) =>
+    const answer = (answering: Answering, remote: Adapter.RemoteValue, source: Binding.Source) =>
       Effect.gen(function*() {
         const read = { value: remote }
         // As in an evaluation's arguments, a function or symbol is refused where it is an argument itself
@@ -434,8 +656,7 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
         const refused = items.findIndex((item) => item.type === "function" || item.type === "symbol")
         if (refused !== -1) {
           return yield* settle(
-            realm,
-            id,
+            answering,
             false,
             notSerializable(
               new Serialization.Unserializable(`args[${refused}]`, `A ${items[refused]!.type} can't cross by value`)
@@ -447,12 +668,12 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
           given = Serialization.fromRemote(read.value, "args")
         } catch (error) {
           if (!(error instanceof Serialization.Unserializable)) throw error
-          return yield* settle(realm, id, false, notSerializable(error))
+          return yield* settle(answering, false, notSerializable(error))
         }
         const args = yield* Schema.decodeUnknownEffect(schemas.arguments)(given).pipe(Effect.exit)
         if (Exit.isFailure(args)) {
           const issue = Cause.findErrorOption(args.cause)
-          return yield* settle(realm, id, false, Option.isSome(issue) ? issue.value.message : "Invalid arguments")
+          return yield* settle(answering, false, Option.isSome(issue) ? issue.value.message : "Invalid arguments")
         }
         const exit = yield* Effect.suspend(() => handler(args.value, source)).pipe(
           Effect.flatMap(Schema.encodeEffect(schemas.result)),
@@ -460,21 +681,20 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
           Effect.provideContext(services),
           Effect.exit
         )
-        if (Exit.isSuccess(exit)) return yield* settle(realm, id, true, exit.value)
+        if (Exit.isSuccess(exit)) return yield* settle(answering, true, exit.value)
         const error = Cause.findErrorOption(exit.cause)
         if (Option.isSome(error)) {
-          const delivered = yield* settle(realm, id, false, messageOf(error.value))
-          // With no page to hear of it, the failure is logged
+          const delivered = yield* settle(answering, false, messageOf(error.value))
+          // With no page to hear of it now, and maybe none to come, the failure is logged
           if (!delivered) yield* Handlers.report(failed, exit.cause)
           return delivered
         }
         yield* Handlers.report(failed, exit.cause)
-        return yield* settle(realm, id, false, failed)
+        return yield* settle(answering, false, failed)
       }).pipe(
         Effect.catchCause((cause) =>
           Handlers.report(failed, cause).pipe(
-            Effect.andThen(settle(realm, id, false, failed)),
-            Effect.orElseSucceed(() => false)
+            Effect.andThen(settle(answering, false, failed))
           )
         )
       )
@@ -499,23 +719,12 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       failed: () => {},
       ended: () => {}
     }
-    // Where the channel can be replaced, the calls received and not yet answered, by the document that made them, so
-    // that one a restored document sends again is ignored. An answer drops its record, as does its page closing and
-    // the binding going. A document that has gone before its answer keeps one, up to `departedLimit` of them.
-    const departedLimit = 64
-    const documents = new Map<string, { readonly page: Target.NavigableId; readonly ids: Set<number> }>()
-    const departed = new Set<string>()
-    const watched = new Set<Target.NavigableId>()
-    const forget = (document: string) => {
-      documents.delete(document)
-      departed.delete(document)
-    }
     const forgetPage = Effect.fnUntraced(function*(id: Target.NavigableId) {
       const owner = (yield* context.state.get).pages.find((each) => each.id === id)
       // One the context doesn't list can't be waited for; its records go with the binding
       if (owner === undefined) return
       yield* Deferred.await(owner.closed)
-      for (const [document, record] of documents) if (record.page === id) forget(document)
+      for (const [key, record] of documents) if (record.page === id) forget(key)
       watched.delete(id)
     })
     /** One message's call: [document, id, arguments], or [document, id, null, why] where the page couldn't read them. */
@@ -524,38 +733,24 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       if (!Array.isArray(entry) || typeof entry[0] !== "string" || typeof entry[1] !== "number") return
       const [document, id, args, why] = entry as [string, number, Adapter.RemoteValue | null, unknown]
       const page = call.source.page
-      if (transport === "channel") {
-        let record = documents.get(document)
-        if (record?.ids.has(id)) return
-        if (record === undefined) documents.set(document, record = { page, ids: new Set() })
-        record.ids.add(id)
-        if (!watched.has(page)) {
-          watched.add(page)
-          yield* forgetPage(page).pipe(Effect.forkIn(scope))
-        }
+      // A document that could make no name is told apart by its realm, so a restore finds nothing of it
+      const key = `${page} ${document || call.realm}`
+      let record = documents.get(key)
+      if (record?.calls.has(id)) return
+      if (record === undefined) documents.set(key, record = { page, calls: new Map() })
+      const waiting: Waiting = { realm: call.realm }
+      record.calls.set(id, waiting)
+      const answering: Answering = { key, id, record, call: waiting }
+      if (!watched.has(page)) {
+        watched.add(page)
+        yield* forgetPage(page).pipe(Effect.forkIn(scope))
       }
       const each = args === null
         ? Handlers.report(`Binding "${name}" call failed`, Cause.die(why)).pipe(
-          Effect.andThen(settle(call.realm, id, false, failed)),
-          Effect.orElseSucceed(() => false)
+          Effect.andThen(settle(answering, false, failed))
         )
-        : answer(call.realm, id, args, call.source)
-      yield* each.pipe(
-        Effect.tap((delivered) =>
-          Effect.sync(() => {
-            const record = documents.get(document)
-            if (record === undefined) return
-            if (delivered) {
-              record.ids.delete(id)
-              if (record.ids.size === 0) forget(document)
-              return
-            }
-            departed.add(document)
-            if (departed.size > departedLimit) forget(departed.values().next().value!)
-          })
-        ),
-        Effect.forkIn(registration.handlers)
-      )
+        : answer(answering, args, call.source)
+      yield* each.pipe(Effect.forkIn(registration.handlers))
     })
     const intake = Stream.fromQueue(incoming).pipe(
       // In the order they came, so that a call sent again is checked before an answer sent since drops its record
@@ -606,6 +801,8 @@ export const expose = <A extends ReadonlyArray<unknown>, B, E, R>(
       if (!live) return
       live = false
       free()
+      documents.clear()
+      departed.clear()
       // First, so that no document opened from here on gets the function after the open ones are listed
       yield* Scope.close(declarationScope, Exit.void).pipe(
         Effect.catchCause((cause) => Handlers.report(`Binding "${name}" unregistration failed`, cause))

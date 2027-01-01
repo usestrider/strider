@@ -2133,13 +2133,16 @@ export interface Page extends ReadonlyPage {
    * A page restored from the back/forward cache catches up: a binding added while it was cached appears in it, and one
    * removed meanwhile is deleted. `page.back()` and `page.forward()` return once that is done, though they can return
    * before it while a dialog is open. After a restore the page starts itself, such as by `history.back()`, it happens
-   * soon after, except on Firefox, where such a restore goes unnoticed and the page doesn't catch up. The restored
-   * page's own `pageshow` runs first, so a binding added meanwhile isn't there yet.
+   * soon after, except on Firefox and WebKit, where such a restore goes unnoticed and the page doesn't catch up. The
+   * restored page's own `pageshow` runs first, so a binding added meanwhile isn't there yet.
    *
    * **Gotchas**
    *
    * A call reaches the handler even if its document goes away right after, as one made just before the page
-   * navigates or its iframe is removed does. There is then no document to answer, so its promise never settles. Some
+   * navigates or its iframe is removed does. There is then no document to answer, so its promise doesn't settle. A
+   * document kept in the back/forward cache gets the answer once its page is restored, whether the handler answered
+   * before or after, except after a restore that goes unnoticed (above). Answers are kept for up to 64 departed
+   * documents of a binding. Some
    * calls made from a `pagehide` handler are still lost, as the browser doesn't deliver them:
    *
    * - when the page closes, all of them on Firefox and WebKit, and those of its iframes on Chromium
@@ -2147,7 +2150,8 @@ export interface Page extends ReadonlyPage {
    * - when an iframe navigates, those of a cross-site iframe on Chromium, and now and then on Firefox
    * - when an iframe is removed, those of a cross-site iframe on Firefox.
    *
-   * A handler that fails after the calling document has gone has no promise to reject, so its failure is logged.
+   * A handler that fails while the calling document isn't there is logged, as the document may never come back. If its
+   * page is restored, the promise rejects then.
    *
    * **Example** (Reading a value the test holds)
    *

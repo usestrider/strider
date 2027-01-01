@@ -1532,11 +1532,13 @@ export interface AdapterConnection {
    * same-document window realm (`regainWindow`), an initial call by value survives onto the replacement realm (so a
    * late by-value answer, including a primitive, still resolves), and a lookup miss or pre-execution missing-realm
    * refusal for a live replacement realm is marked `unsent` so a handle-free call can retry without repeating side
-   * effects. A call that returns a handle (whether an object or a primitive `JSHandle`) always ends with its owning
+   * effects. A call that returns a handle (whether an object or a primitive `JSHandle`) ends with its owning
    * realm (including across same-document recovery, with any executed handle reply arriving after the realm ended
-   * rejected without `unsent` and its root handle disowned), and so does a call whose realm a navigation ended. On
-   * stock WebKit, an answer still to come is waited for only when a script closed the page, and a value that holds
-   * nodes, which go with the realm and take more commands in it to read, ends with the realm however the page closed.
+   * rejected without `unsent` and its root handle disowned), except that on CDP an answer that holds no remote object,
+   * a primitive result or exception, stands though it arrives after. A call whose realm a navigation ended ends with it
+   * too, as does a followed call (`BoundedAdapter.following`) on every backend. On stock WebKit, an answer still to
+   * come is waited for only when a script closed the page, and a value that holds nodes, which go with the realm and
+   * take more commands in it to read, ends with the realm however the page closed.
    */
   readonly evaluate: (realm: Target.RealmId, call: EvaluationCall) => Effect.Effect<RemoteResult, AdapterError>
   /**

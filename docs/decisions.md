@@ -2337,8 +2337,9 @@ by a scope closing, which skips those routes the same way.
 ## Removing a route or binding that runs handlers
 
 `remove` on a binding or a WebSocket route interrupts its running handlers, all at once, and separates two points:
-the registration being gone (unregistered, out of every document, its sockets closed, its name free), and its
-handlers having ended. A caller in the handler of any binding or WebSocket route gets the first: a handler waiting
+the registration being gone (unregistered, out of every document but one that couldn't answer while a WebSocket route
+was being installed, as with a dialog open, its sockets closed, its name free), and its handlers having ended. Such a
+document loses the route when it answers, which can be after the registration is gone. A caller in the handler of any binding or WebSocket route gets the first: a handler waiting
 for its own end, from a finalizer that can't be interrupted, never returns, and neither do two that each remove the
 other's registration. Every other caller gets the second, one in another kind of handler included, as removing those
 registrations waits for no handler. Closing the scope the registration was made in waits for the handlers unless one of
@@ -3755,7 +3756,7 @@ table already has its shortcuts.
 
 ## A binding call's arguments go with the call
 
-A call of an exposed function takes its arguments by value in the page as it is made, and sends them at once, a message a call. Reading them back from the document afterwards was rejected: a document that has gone takes them with it, which lost calls made just before a navigation, not only those from `pagehide`. Sending a burst in one message from a microtask was rejected, as the microtask doesn't run when an iframe is removed, and the listeners that would send it sooner can be removed by `document.open()`. Where the channel is replaced in a restored document, as on Firefox, the page sends an unanswered call again and the host ignores one it has received, since only the host knows what arrived. The cost is a longer script in every document, with a serializer of its own in place of the browser's, shared with the WebKit helper.
+A call of an exposed function takes its arguments by value in the page as it is made, and sends them at once, a message a call. Reading them back from the document afterwards was rejected: a document that has gone takes them with it, which lost calls made just before a navigation, not only those from `pagehide`. Sending a burst in one message from a microtask was rejected, as the microtask doesn't run when an iframe is removed, and the listeners that would send it sooner can be removed by `document.open()`. An answer its document isn't there to take is kept under a name the document gives itself, and sent as its page is restored, before the document sends anything again; a restored document has a new realm and id, so neither would find it, and offering each answer to whatever document is there was rejected, as another origin's frame could be. No browser says when it drops a cached document, so a binding keeps answers for 64 departed documents. Where the channel is replaced in a restored document, as on Firefox, the page sends an unanswered call again and the host ignores one it has received, since only the host knows what arrived. The cost is a longer script in every document, with a serializer of its own in place of the browser's, shared with the WebKit helper.
 
 ## A repeated object in a result arrives as one object
 

@@ -36,6 +36,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
+import type * as Scope from "effect/Scope"
 import * as Deadline from "../Deadline.ts"
 import type * as Dialog from "../Dialog.ts"
 import type * as Target from "../Target.ts"
@@ -43,6 +44,7 @@ import type * as UserContext from "../UserContext.ts"
 import * as Adapter from "./adapter.ts"
 import * as Operation from "./operation.ts"
 import * as ProtocolClient from "./protocolClient.ts"
+import * as SetupWait from "./setupWait.ts"
 
 type Connection = Adapter.AdapterConnection
 
@@ -286,6 +288,34 @@ const creating = <A, E, R>(
       )
     )
   })
+
+/**
+ * `call`, whose answer is taken however late it comes, even where the caller has stopped waiting for it: it runs in a
+ * fiber of `scope`, apart from the operation, its commands waiting until they are answered or what they were sent to
+ * ends, whatever `Protocol.CommandTimeout` is. A call into a realm ends with that realm, which the CDP adapter does only
+ * for a call made so (`ProtocolClient.EndsWithRealm`). The caller waits for it as for a read.
+ */
+export const following = <A, E, R>(
+  call: Effect.Effect<A, E, R>,
+  what: string,
+  scope: Scope.Scope
+): Effect.Effect<A, E | Deadline.Timeout, R> =>
+  Effect.flatMap(Operation.current, (current) =>
+    call.pipe(
+      // A deadline, not a floor: an adapter that bounds what follows a reply by the same instant has no limit either
+      Effect.provideService(ProtocolClient.CommandDeadline, SetupWait.untilEnded),
+      Effect.provideService(ProtocolClient.EndsWithRealm, true),
+      Effect.provideService(ProtocolClient.Unanswered, undefined),
+      Operation.detached,
+      Effect.interruptible,
+      Effect.forkIn(scope, { startImmediately: true }),
+      Effect.flatMap((fiber) => {
+        if (Option.isNone(current)) return Fiber.join(fiber)
+        const record = current.value
+        const kind = read(what)
+        return noting(record, kind, record.bound(Fiber.join(fiber), hint(record, kind)))
+      })
+    ))
 
 /** The writes that apply an action's input to the page, which a trace captures the action phase of first. */
 const appliesInput: ReadonlySet<Method> = new Set<Method>(["dispatchInput", "setInputFiles"])

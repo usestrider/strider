@@ -102,7 +102,9 @@ export interface Schemas<A extends ReadonlyArray<unknown>, B> {
  *
  * The value it succeeds with resolves the page's promise. A failure rejects it with an `Error` carrying the
  * failure's message; a defect or an interruption rejects it with a fixed message and is logged. Where the calling
- * document has gone, there is no promise to settle, and a failure is logged.
+ * document isn't there to take the answer, a failure is logged. A document in the back/forward cache gets the answer
+ * once its page is restored, except on Firefox and WebKit after a restore the page starts itself, which goes
+ * unnoticed.
  *
  * **Example** (A handler shared by two pages)
  *

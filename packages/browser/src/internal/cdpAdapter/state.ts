@@ -810,14 +810,20 @@ export const realmEnd = (state: State, realm: RealmEntry): L1Target.CloseReason 
 
 export interface NavigationEntry extends Kit.NavigationNode {
   readonly frame: FrameEntry
-  readonly loaderId: string
+  /** A traversal the browser starts again, having given up on a restore, goes on under the new start's loader. */
+  loaderId: string
   readonly url: string
   readonly sameDocument: boolean
   readonly started: boolean
   /** A move through history, which may restore a document from the back/forward cache. */
   readonly traversal: boolean
-  /** Competing starts observed while a cache restore can still commit. */
+  /**
+   * Competing starts observed while a cache restore can still commit. The browser starting this traversal again is
+   * not one: that goes on as this navigation.
+   */
   replacement: { readonly first: NavigationEntry["id"]; readonly latest: NavigationEntry["id"] } | undefined
+  /** Whether the frame has stopped loading since this navigation's latest start. */
+  stoppedLoading: boolean
   /** A default context announced after this start, before the browser reports the commit. */
   incomingMainContext: string | undefined
   documentHop: NetworkRequest.HopId | undefined

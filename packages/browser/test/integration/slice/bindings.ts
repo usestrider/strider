@@ -74,6 +74,22 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
       const it = SharedContext.guard(suite)
 
+      it.effect("bindings named Math, Symbol, and crypto leave a later binding available in new documents", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          yield* page.exposeBinding("Math", numbers, ([a, b]) => Effect.succeed(a * b))
+          // WebKit's script that prepares a realm for evaluating reads `Symbol` by name
+          if (name !== "WebKit") yield* page.exposeBinding("Symbol", numbers, ([a, b]) => Effect.succeed(a * b))
+          yield* page.exposeBinding("crypto", numbers, ([a, b]) => Effect.succeed(a * b))
+          const sum = yield* page.exposeBinding("sum", numbers, ([a, b]) => Effect.succeed(a + b))
+          yield* page.goto(fixtureUrl(origin, "<p>new</p>"), { waitUntil: "load" })
+          assert.strictEqual(yield* outcome(page, "sum", [2, 3]), "resolved 5")
+          // Where Symbol is a binding, the answer above was still delivered, and the page still loses the function
+          yield* sum.remove
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof (window as any).sum), "undefined")
+        }).pipe(Effect.scoped))
+
       it.effect("reads a date without calling the page's replacement toISOString", () =>
         Effect.gen(function*() {
           const page = yield* newPage
@@ -717,6 +733,62 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
 
       // WebKit refuses `page.back()`.
       if (name !== "WebKit") {
+        it.effect("a restored page that replaced Symbol gets a kept answer, and a running call its own, once", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* newPage
+            const started = yield* Deferred.make<void>()
+            const go = yield* Deferred.make<void>()
+            const answered = yield* Deferred.make<void>()
+            const late = yield* Deferred.make<void>()
+            let calls = 0
+            // The first call is answered while the page is cached, the second still runs through both restores
+            yield* page.exposeBinding(
+              "slow",
+              numbers,
+              ([a, b]) =>
+                Effect.suspend(() => ++calls === 2 ? Deferred.succeed(started, undefined) : Effect.void).pipe(
+                  Effect.andThen(Deferred.await(a === 2 ? go : late)),
+                  Effect.andThen(a === 2 ? Deferred.succeed(answered, undefined) : Effect.void),
+                  Effect.as(a + b)
+                )
+            )
+            yield* page.goto(fixtureUrl(origin, "<p>one</p>"), { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() => {
+              const original = Symbol
+              ;(window as any).waiting = (window as any).slow(2, 3).then(String, String)
+              ;(window as any).running = (window as any).slow(4, 5).then(String, String)
+              addEventListener("pageshow", () => {
+                ;(window as any).Symbol = class {
+                  own = true
+                }
+              }, { once: true })
+              ;(window as any).reset = () => {
+                window.Symbol = original
+              }
+            })
+            yield* Deferred.await(started)
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            yield* Deferred.succeed(go, undefined)
+            yield* Deferred.await(answered)
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            yield* page.evaluateInMainWorld(() => (window as any).reset())
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            yield* Deferred.succeed(late, undefined)
+            const got = yield* page.evaluateInMainWorld(() =>
+              Promise.all(
+                [(window as any).waiting, (window as any).running].map((result: Promise<string>) =>
+                  Promise.race([
+                    result,
+                    new Promise<string>((resolve) => setTimeout(resolve, 2000, "still waiting"))
+                  ])
+                )
+              )
+            )
+            assert.deepStrictEqual([got, calls], [["5", "9"], 2])
+          }).pipe(Effect.scoped))
+
         it.effect("delivers a restored page's pageshow call after setContent", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -769,6 +841,85 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             )
             yield* page.evaluateInMainWorld(() => (window as any).told("after") as Promise<void>)
             assert.deepStrictEqual(told, ["waiting", "captured", "shown", "after"])
+          }).pipe(Effect.scoped))
+
+        it.effect("a restored page and its iframes get the answers given while cached and after the restore", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* newPage
+            const keys = ["ok-cached", "no-cached", "ok-after", "no-after"]
+            // The page, its same-site iframe and its cross-site iframe
+            const documents = 3
+            const cached = yield* Deferred.make<void>()
+            const after = yield* Deferred.make<void>()
+            const started = yield* Deferred.make<void>()
+            const answered = yield* Deferred.make<void>()
+            const reported = yield* Deferred.make<void>()
+            const ran: Array<string> = []
+            let done = 0
+            const logged: Array<string> = []
+            const loggers = new Set(yield* Logger.CurrentLoggers)
+            loggers.add(Logger.make((entry) => {
+              if (!String(entry.message).includes(`Binding "answer"`)) return
+              logged.push(String(entry.cause))
+              if (logged.length === documents) Deferred.doneUnsafe(reported, Effect.void)
+            }))
+            yield* page.exposeBinding(
+              "answer",
+              { arguments: Schema.Tuple([Schema.String]), result: Schema.String },
+              ([key]) =>
+                Effect.suspend(() => {
+                  ran.push(key)
+                  return ran.length === keys.length * documents
+                    ? Deferred.succeed(started, undefined)
+                    : Effect.void
+                }).pipe(
+                  Effect.andThen(Deferred.await(key.endsWith("cached") ? cached : after)),
+                  Effect.andThen(Effect.suspend(() =>
+                    // The two given while cached, in each document
+                    key.endsWith("cached") && ++done === 2 * documents
+                      ? Deferred.succeed(answered, undefined)
+                      : Effect.void
+                  )),
+                  Effect.andThen(Effect.suspend(() =>
+                    key.startsWith("no") ? Effect.fail(`refused ${key}`) : Effect.succeed(`did ${key}`)
+                  ))
+                )
+            ).pipe(Effect.provideService(Logger.CurrentLoggers, loggers))
+            const inEach = yield* framed(page, origin, crossSite)
+            yield* inEach(() => {
+              ;(window as any).results = ["ok-cached", "no-cached", "ok-after", "no-after"].map((key) =>
+                (window as any).answer(key).then(
+                  (value: string) => `resolved ${value}`,
+                  (error: Error) => `rejected ${error.message}`
+                )
+              )
+              return "called"
+            })
+            yield* Deferred.await(started)
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            yield* Deferred.succeed(cached, undefined)
+            yield* Deferred.await(answered)
+            // Each failure has found no document to reject
+            yield* Deferred.await(reported).pipe(Effect.timeout("5 seconds"))
+            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            yield* Deferred.succeed(after, undefined)
+            const got = yield* inEach(() =>
+              Promise.all(
+                ((window as any).results as Array<Promise<string>>).map((result) =>
+                  Promise.race([
+                    result,
+                    new Promise<string>((resolve) => setTimeout(resolve, 5000, "still waiting"))
+                  ])
+                )
+              ).then((results) => results.join(", "))
+            )
+            const each = "resolved did ok-cached, rejected refused no-cached, " +
+              "resolved did ok-after, rejected refused no-after"
+            assert.deepStrictEqual(got, [each, each, each])
+            assert.deepStrictEqual([...ran].sort(), keys.flatMap((key) => [key, key, key]).sort())
+            // Only the failures no document could be told of when they happened
+            assert.deepStrictEqual(logged.filter((cause) => !cause.includes("refused no-cached")), [])
           }).pipe(Effect.scoped))
 
         it.effect("a restored page and its iframes get a binding added while the page was cached", () =>
