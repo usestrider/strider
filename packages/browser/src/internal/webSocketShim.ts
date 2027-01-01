@@ -377,7 +377,8 @@ export const install = (secret?: string) => {
       if (secret !== undefined && input === secret) return holder as any
       this.id = `${++next}`
       setState(this, { route: undefined, native: undefined, queues: { page: pool(), server: pool() } })
-      // Converted once, so the browser's constructor gets what the shim read.
+      // With a route, the browser must open the URL the routes were checked against: given the page's own input, it
+      // would convert and resolve it again, possibly to one a route matches. So convert it once, here.
       const given = `${input}`
       let url: URL | undefined
       // The newest matching route of the highest rank: a page's routes come before its context's.
@@ -397,7 +398,7 @@ export const install = (secret?: string) => {
         }
       }
       if (url === undefined || route === undefined) {
-        const native = new Native(given, protocols)
+        const native = new Native(url?.href ?? given, protocols)
         if (observers.length === 0) return native
         const offered = protocols === undefined ? [] : typeof protocols === "string" ? [protocols] : [...protocols]
         return watch(native, native.url, offered.map(String))

@@ -456,8 +456,9 @@ export interface Connection {
    * **Gotchas**
    *
    * Firefox's own `WebSocket` ignores `<base href>` and `history.replaceState`, and resolves a relative URL against
-   * the URL the document loaded from. With a script route in place, such a URL follows the base URL instead, so it
-   * can differ from the one the same page connects to without the route.
+   * the URL the document loaded from. With a script route in place, every socket the page makes, whether or not a
+   * route matches it, follows the base URL instead, so it can differ from the one the same page connects to without
+   * the route.
    *
    * **Example** (Reading it)
    *
