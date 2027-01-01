@@ -55,8 +55,54 @@ export const pageTraversal = <R>(
     timeout
   )
 
-  // Chromium leaves the goto in flight: the page's history.back() does nothing meanwhile
+  for (const clock of [false, true]) {
+    const withClock = clock ? ", under a page clock" : ""
+    const install = (page: Page.Page) =>
+      clock ? page.clock.install({ mode: "controlled", at: "2000-01-01T00:00:00Z" }) : Effect.void
+
+    it.effect(
+      `goes to about:blank from a loaded page${withClock}`,
+      () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          yield* page.goto(fixtureUrl(origin, "<p>first</p>"), { waitUntil: "load" })
+          yield* install(page)
+          yield* page.goto("about:blank")
+          assert.strictEqual(yield* page.url, "about:blank")
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.textContent), "")
+        })),
+      timeout
+    )
+  }
+
+  // Chromium leaves a goto in flight, the page's history.back() doing nothing meanwhile, and loses the realm of an
+  // about:blank it goes back to
   if (backend !== "Firefox") return
+
+  for (const clock of [false, true]) {
+    it.effect(
+      `follows the page's own history.back() to an about:blank${clock ? ", under a page clock" : ""}`,
+      () =>
+        Effect.scoped(Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          // A new tab's first about:blank is replaced, not kept in history
+          yield* page.goto(fixtureUrl(origin, "<p>first</p>"), { waitUntil: "load" })
+          yield* page.goto("about:blank")
+          yield* leaveFromPage(page, fixtureUrl(origin, "<p>second</p>"))
+          if (clock) yield* page.clock.install({ mode: "controlled", at: "2000-01-01T00:00:00Z" })
+          const ended = yield* PageNavigation.next(page, { url: "**" })
+          // No timer: one of an installed page clock's waits for the clock
+          yield* page.evaluateInMainWorld(() => history.back())
+          const navigation = yield* ended
+          assert.strictEqual(navigation._tag, "Restored")
+          assert.strictEqual(yield* page.url, "about:blank")
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => document.body.textContent), "")
+        })),
+      timeout
+    )
+  }
 
   it.effect(
     "supersedes a goto the page's own history.back() overtakes",

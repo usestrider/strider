@@ -1306,8 +1306,10 @@ const stringOf = (value: Script.RemoteValue | undefined) => value?.type === "str
  * Watches a cross-document navigation the page's own frame started for being a restore from the back/forward cache,
  * which the page does with `history.back()` and the like. Firefox reports a start and a new main realm, and no commit.
  * So does a new page, until its commit, which comes before the new realm answers. What answers with a complete
- * document and no commit was restored, unless it's the `about:blank` Firefox shows for a moment before many new pages:
- * one restored is where the navigation was announced to go.
+ * document and no commit was restored, once the document left has lost its main realm. The `about:blank` Firefox shows
+ * for a moment before many new pages answers so too, as does a new `about:blank` before its commit: one counts as
+ * restored only where the navigation was announced at it, after the page left an earlier document, and it is older than
+ * the navigation.
  */
 const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNavigation.Id) => {
   const released = Deferred.makeUnsafe<void>()
@@ -1317,6 +1319,25 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
   const valid = (realm: RealmEntry) =>
     navigable.restoring === restoration && !navigable.removed && !realm.ended &&
     navigable.pendingRealms.includes(realm) && inFlight() !== undefined
+  const mainLeft = () =>
+    !Array.from(navigable.document?.realms ?? []).some((each) => each.world._tag === "Main" && !each.ended)
+  /** When the window's document was made, asked in Strider's world: a page clock replaces the page's own time. */
+  const timeOrigin = (realm: RealmEntry) =>
+    state.send(Script.evaluate({
+      expression: "performance.timeOrigin",
+      target: {
+        context: navigable.bidi as BrowsingContext.BrowsingContext,
+        sandbox: WorldNames.wire(state.worlds, "__strider_utility__")
+      },
+      awaitPromise: false
+    })).pipe(
+      Effect.map((result) =>
+        valid(realm) && result.type === "success" && result.result.type === "number"
+          ? Number(result.result.value)
+          : undefined
+      ),
+      Effect.orElseSucceed(() => undefined)
+    )
   const ask = Effect.fnUntraced(function*(realm: RealmEntry) {
     if (!valid(realm)) return
     // Addressed to the context: Firefox 158 fails to find the realm by its id while its window is still coming
@@ -1334,16 +1355,20 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
     const [href, readyState] = result.result.value ?? []
     const url = stringOf(href)
     if (url === undefined || stringOf(readyState) !== "complete") return
+    // A new `about:blank`'s time can read a few milliseconds before the start, and a restored one's much more
+    const origin = url === "about:blank" && navigable.past.size > 0 ? yield* timeOrigin(realm) : undefined
     const restored = () => {
       const entry = inFlight()
-      if (!valid(realm) || entry === undefined) return undefined
       // A window given a new realm, as after a download, keeps its old one
-      const old = Array.from(navigable.document?.realms ?? [])
-      if (old.some((each) => each.world._tag === "Main" && !each.ended)) return undefined
-      return url !== "about:blank" || Kit.normalize(entry.url) === url ? entry : undefined
+      if (!valid(realm) || entry === undefined || !mainLeft()) return undefined
+      if (url !== "about:blank") return entry
+      const older = origin !== undefined && origin < Math.min(...entry.starts.values()) - 50
+      return older && Kit.normalize(entry.url) === url ? entry : undefined
     }
     // The reply bypasses the fold worker: a commit received before it is folded first
     yield* state.root().drainObserved
+    // The old document's realm can end after the new one has answered
+    yield* state.buffer.waitFor(() => !valid(realm) || mainLeft() ? true : undefined)
     let found = false
     yield* state.buffer.run(() => {
       found = restored() !== undefined

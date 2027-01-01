@@ -21373,14 +21373,21 @@ describe("BiDi requests of a removed navigable", () => {
  * A page whose navigations the page starts itself. Firefox restores one from its back/forward cache with a new main
  * realm and no commit; `answer` is what that realm says of its document once `release` lets it.
  */
-const navigatedByPage = Effect.fnUntraced(function*(answer: readonly [href: string, state: string]) {
+const navigatedByPage = Effect.fnUntraced(function*(
+  answer: readonly [href: string, state: string],
+  /** When the window's document was made, as Strider's world reads it; the navigations start at 1000. */
+  origin = 10
+) {
   const answered = yield* Deferred.make<void>()
   const asked: Array<string> = []
   const root = {
     key: undefined,
-    send: (command: { method: string }) => {
+    send: (command: { method: string; params: { target?: { sandbox?: string } } }) => {
       if (command.method !== "script.evaluate") return Effect.never
       asked.push(command.method)
+      if (command.params.target?.sandbox !== undefined) {
+        return Effect.succeed({ type: "success", realm: "S2", result: { type: "number", value: origin } })
+      }
       return Effect.as(Deferred.await(answered), {
         type: "success",
         realm: "R2",
@@ -21443,28 +21450,47 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
       assert.isFalse(world.page.restorationAmbiguous)
     }))
 
-  it.effect("restores an about:blank the navigation was announced at", () =>
+  const blank = Effect.fnUntraced(function*(announced: string, origin: number, left: boolean) {
+    const world = yield* navigatedByPage(["about:blank", "complete"], origin)
+    if (left) world.page.past.set("http://past.example/", { id: world.document.id, urls: new Set() })
+    yield* world.start("N1", announced)
+    yield* world.realmDestroyed("R1")
+    yield* world.realmCreated("R2")
+    yield* world.release
+    return world
+  })
+
+  it.effect("restores an about:blank announced at it, older than the navigation", () =>
     Effect.gen(function*() {
-      const world = yield* navigatedByPage(["about:blank", "complete"])
-      yield* world.start("N1", "about:blank")
-      yield* world.realmDestroyed("R1")
-      yield* world.realmCreated("R2")
-      yield* world.release
+      const world = yield* blank("about:blank", 600, true)
       assert.deepStrictEqual(world.outcomes(), ["Restored"])
     }))
 
-  it.effect("waits for the commit past the temporary about:blank shown before a new page", () =>
+  for (
+    const [name, announced, origin, left] of [
+      ["the temporary one shown before another page", "http://next.example/", 600, true],
+      ["a new one the navigation goes to", "about:blank", 999, true],
+      ["one a page that has left no document shows", "about:blank", 600, false]
+    ] as const
+  ) {
+    it.effect(`waits for the commit past an about:blank: ${name}`, () =>
+      Effect.gen(function*() {
+        const world = yield* blank(announced, origin, left)
+        assert.deepStrictEqual(world.outcomes(), [])
+        yield* world.commit("N1", announced)
+        assert.deepStrictEqual(world.outcomes(), ["Committed"])
+      }))
+  }
+
+  it.effect("restores a document whose old realm ends after the new one has answered", () =>
     Effect.gen(function*() {
-      const world = yield* navigatedByPage(["about:blank", "complete"])
-      yield* world.start("N1", "http://next.example/")
-      yield* world.realmDestroyed("R1")
+      const world = yield* navigatedByPage(["http://past.example/", "complete"])
+      yield* world.start("N1", "http://past.example/")
       yield* world.realmCreated("R2")
       yield* world.release
       assert.deepStrictEqual(world.outcomes(), [])
-      yield* world.realmDestroyed("R2")
-      yield* world.realmCreated("R3")
-      yield* world.commit("N1", "http://next.example/")
-      assert.deepStrictEqual(world.outcomes(), ["Committed"])
+      yield* world.realmDestroyed("R1")
+      assert.deepStrictEqual(world.outcomes(), ["Restored"])
     }))
 
   it.effect("takes a document committed before its realm answers for a new one", () =>
