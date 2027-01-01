@@ -77,10 +77,12 @@ import {
   dispatchContext,
   type DocumentEntry,
   dropPendingWhere,
+  dropUnlisted,
   dropUnroutedAuthPauses,
   endConnections,
   endObligations,
   type Event,
+  foldKept,
   forgetWorker,
   type FrameEntry,
   type KeptFrame,
@@ -111,6 +113,7 @@ import {
   endNavigation,
   endPage,
   newFrame,
+  ownSession,
   releaseAfterTraversal,
   removeRealm
 } from "./tree.ts"
@@ -342,7 +345,10 @@ const attached = (
       const frame = known ??
         (parentFrame === undefined ? undefined : addFrame(state, info.targetId, parentFrame, created))
       const under = created.page === undefined ? undefined : state.navigables.get(created.page.id)?.document?.loaderId
-      const target = { ...created, frame, attachedBy: parent, under }
+      // Under a session that may be kept through the cache, this one may be too (`keepAttached`), and Chromium reports
+      // its contexts only once
+      const contexts = parent?.contexts === undefined ? undefined : new Map<string, Deferrable>()
+      const target = { ...created, frame, attachedBy: parent, under, contexts }
       // Chromium's own attach of a restored iframe that was left alone
       const remembered = state.keptFrames.get(info.targetId)
       if (remembered !== undefined && remembered.arrived !== undefined) {
@@ -962,6 +968,32 @@ const endWorkers = (state: State, parent: TargetEntry) => {
 }
 
 /**
+ * Keeps each iframe Chromium attached under a target's kept session, as one the target's document added once restored.
+ * Chromium doesn't detach it as the page is left, so `keep` never sees it: its one session is both the one kept and the
+ * one whose detach says the iframe is gone. It is cached with the target, whose document it is in, whatever the page
+ * showed as it attached.
+ */
+const keepAttached = (state: State, target: TargetEntry, { loaderId, page }: KeptFrame) => {
+  for (const inside of state.targets.values()) {
+    if (inside.kind !== "iframe" || inside.attachedBy !== target || inside.kept !== undefined) continue
+    const sessionId = inside.session.key as string
+    const kept: KeptFrame = {
+      page,
+      targetId: inside.targetId,
+      parentFrameId: inside.frame?.parent?.frameId,
+      loaderId,
+      session: inside.session,
+      target: inside,
+      explicit: sessionId,
+      // Nothing is to be asked for
+      asked: true
+    }
+    Object.assign(inside, { kept, under: loaderId })
+    state.keptFrames.set(inside.targetId, kept)
+  }
+}
+
+/**
  * A restored iframe's idle session detached: its page was left again, or the iframe moved to its parent's renderer. The
  * kept session, still attached, isn't told of a page being left; for a move, its own detach follows.
  *
@@ -978,9 +1010,11 @@ const cacheAgain = (state: State, kept: KeptFrame) => {
   // Before the iframes inside this one hand their frames to this session
   kept.frames = target.frame === undefined || target.frame.removed ? undefined : listedFrames(target, target.frame)
   // The iframes inside this one, at any depth, were left with it: those whose parent frame is this session's, which may
-  // be a same-site frame below this one. Each one's idle session is a child of this one's kept session, which Chromium
-  // doesn't detach as the page is left, so it has no signal of its own. The frame entries say whose the parent is even
-  // where the page's commit has removed the frames
+  // be a same-site frame below this one. Each one's sessions are children of this one's kept session, which Chromium
+  // doesn't detach as the page is left, so it has no signal of its own: neither one kept before, whose idle session
+  // stays, nor one attached since, which has no entry yet. The frame entries say whose the parent is even where the
+  // page's commit has removed the frames
+  keepAttached(state, target, kept)
   for (const inside of state.keptFrames.values()) {
     if (inside.target?.frame?.parent?.owner === target) cacheAgain(state, inside)
   }
@@ -1321,6 +1355,8 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
     (target.kind === "page" && target.page !== undefined ? state.navigables.get(target.page.id) : undefined)
   // The protocol client fails pending commands at session end. A successful reply on that session arrived earlier.
   if (frame !== undefined) beforeUnloadRendererEnding(state, frame, target, Infinity)
+  // What its page said is reported before its realms go
+  if (target.kind === "page") dropUnlisted(target, true)
   target.ended = true
   settled(state, target)
   if (reason.why === "connectionLost" || reason.why === "modelUnavailable") target.lost = true
@@ -1471,11 +1507,15 @@ const installTree = (
 ): void => {
   const visit = (node: Page.FrameTree, parent: FrameEntry | undefined) => {
     let frame = state.frames.get(node.frame.id)
-    if (frame === undefined) {
-      if (parent === undefined) return
-      frame = addFrame(state, node.frame.id, parent, target)
-    }
-    frame.owner = target
+    if (frame !== undefined) {
+      // A tree read as a frame moves to a renderer of its own can still have it, once its session is attached. It is
+      // that session's, which also says what document it and the frames inside it show. One that moved back has
+      // detached by now, and one whose renderer is gone has left the frame to its parent's
+      const own = ownSession(state, node.frame.id)
+      if (own !== undefined && own !== target && !rendererGone(own)) return
+      frame.owner = target
+    } else if (parent === undefined) return
+    else frame = addFrame(state, node.frame.id, parent, target)
     if (frame.document?.loaderId !== node.frame.loaderId) {
       const navigation = state.navigations.get(node.frame.loaderId)
       const document = commit(
@@ -1693,9 +1733,10 @@ export const restoreFrames = (
     const heard: Array<Deferrable> = []
     adoptKept(state, page, document.loaderId, heard)
     // Across frames and sessions, in the order the changes happened. One about a frame that is never listed does nothing
-    for (const event of [...events, ...heard].sort((a, b) => a.received - b.received)) {
-      if (!dropped.has(event)) event.fold()
-    }
+    foldKept(
+      target,
+      [...events, ...heard].filter((event) => !dropped.has(event)).sort((a, b) => a.received - b.received)
+    )
   }
   const read = whileSwapping(target.session.sendSequenced(Page.getFrameTree())).pipe(
     Effect.flatMap(({ received, result }) =>
@@ -1986,7 +2027,7 @@ const snapshot = Effect.fnUntraced(function*(
       if (resynced !== undefined) {
         // After the tree, whose commit of a new document keeps the frames that document added
         for (const child of state.navigables.get(resynced.id)?.children ?? []) child.incoming = false
-        for (const orphan of orphans ?? []) orphan.fold()
+        foldKept(target, orphans ?? [])
         // The frames they are under are listed now, though the traversal may still be pending
         for (const attach of resynced.heldAttaches?.splice(0) ?? []) attach()
       }

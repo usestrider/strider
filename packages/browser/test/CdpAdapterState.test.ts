@@ -27217,6 +27217,303 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  const innerUrl = "https://inner.test/"
+  /** Chromium attaches the cross-site frame `id`, held for the debugger, under the session of the frame `parent`. */
+  const attachAdded = (h: Harness, id: string, parent: string, session: string) =>
+    h.emit("Target.attachedToTarget", {
+      sessionId: id,
+      waitingForDebugger: true,
+      targetInfo: {
+        targetId: id,
+        type: "iframe",
+        title: "",
+        url: `https://${id}.test/`,
+        attached: true,
+        parentFrameId: parent
+      }
+    }, session).pipe(Effect.andThen(h.settle))
+  /** The frame `parent`, on its session, adds the frame `id`, which moves to a renderer of its own. */
+  const addIframe = (h: Harness, id: string, parent: string, session: string) =>
+    hear(h, session, ["Page.frameAttached", { frameId: id, parentFrameId: parent }]).pipe(
+      Effect.andThen(attachAdded(h, id, parent, session)),
+      Effect.andThen(hear(h, session, ["Page.frameDetached", { frameId: id, reason: "swap" }]))
+    )
+  const createdIn = (contextId: number, frameId: string) =>
+    ["Runtime.executionContextCreated", context(contextId, frameId)] as const
+  const consoledIn = (contextId: number, text: string, timestamp: number) =>
+    ["Runtime.consoleAPICalled", { ...consoled(text, timestamp)[1], executionContextId: contextId }] as const
+  /** The console messages reported, each with whether it names a realm that is listed as it's reported. */
+  const withRealms = (h: Harness) =>
+    h.facts.flatMap((fact, index) => {
+      if (fact._tag !== "ConsoleMessage") return []
+      const realm = Option.getOrUndefined(fact.realm)
+      const before = h.facts.slice(0, index)
+      const added = before.some((each) => each._tag === "RealmAdded" && each.realm === realm)
+      const removed = before.some((each) => each._tag === "RealmRemoved" && each.realm === realm)
+      return [[fact.message.text, added && !removed]]
+    })
+  /** The iframe is restored on the session kept for it, which has reported its context. */
+  const restoredOnKept = Effect.fnUntraced(function*(h: Harness) {
+    yield* reportedThenLeft(h, true)
+    yield* hear(h, "kept-child", created)
+    yield* goBack(h)
+  })
+
+  it.live("lists the iframes a restored iframe added, at any depth, on later restores", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* restoredOnKept(h)
+        yield* addIframe(h, "inner", "child", "kept-child")
+        yield* hear(h, "inner", createdIn(9, "inner"), consoledIn(9, "inner 0", 8))
+        yield* addIframe(h, "innermost", "inner", "inner")
+        yield* hear(h, "innermost", createdIn(11, "innermost"), consoledIn(11, "innermost 0", 9))
+        const all = [child, innerUrl, "https://innermost.test/"]
+        assert.deepStrictEqual(h.frames(), all)
+        for (const [turn, auto] of [[1, "third-child"], [2, "fourth-child"]] as const) {
+          yield* leave(h, turn === 1 ? "again-child" : "third-child")
+          assert.deepStrictEqual(h.frames(), [])
+          yield* hear(h, "inner", consoledIn(9, `inner ${turn}`, 10 * turn))
+          yield* hear(h, "innermost", consoledIn(11, `innermost ${turn}`, 10 * turn + 1))
+          const realms = h.realms()
+          yield* goBack(h, auto)
+          assert.deepStrictEqual(h.frames(), all)
+          // The page's realm and one for each of the three iframes
+          assert.strictEqual(h.realms(), realms + 4)
+        }
+        assert.deepStrictEqual(
+          withRealms(h),
+          ["inner 0", "innermost 0", "inner 1", "innermost 1", "inner 2", "innermost 2"].map((text) => [text, true])
+        )
+      })
+    ))
+
+  it.live("lists a same-site frame a restored iframe moved to another site on the next restore", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const same = "https://child.test/same"
+        h.attaching.held = ["kept-child Page.getFrameTree"]
+        yield* reportedThenLeft(h, true)
+        yield* answerTree(h, node("child", child, node("inner", same)))
+        yield* hear(h, "kept-child", created)
+        yield* goBack(h)
+        assert.deepStrictEqual(h.frames(), [child, same])
+        yield* attachAdded(h, "inner", "child", "kept-child")
+        yield* hear(h, "kept-child", ["Page.frameDetached", { frameId: "inner", reason: "swap" }])
+        yield* hear(
+          h,
+          "inner",
+          ["Page.frameNavigated", {
+            frame: { ...frameInfo("inner", "loader-inner", innerUrl), parentId: "child" },
+            type: "Navigation"
+          }],
+          createdIn(9, "inner")
+        )
+        yield* leave(h, "again-child")
+        yield* answerTree(h, node("child", child))
+        yield* hear(h, "inner", consoledIn(9, "inner 1", 10))
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual(h.frames(), [child, innerUrl])
+        assert.deepStrictEqual(withRealms(h), [["inner 1", true]])
+      })
+    ))
+
+  it.live("lists an iframe added before the page's restore commits on later restores", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* reportedThenLeft(h, true)
+        yield* hear(h, "kept-child", created)
+        yield* h.leaveAndReturn
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "again-child",
+          waitingForDebugger: false,
+          targetInfo: { targetId: "child", type: "iframe", title: "", url: child, attached: true, parentFrameId: "T1" }
+        })
+        yield* addIframe(h, "inner", "child", "kept-child")
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.restore
+        yield* h.settle
+        // Held for the debugger until now, the added iframe loads after
+        yield* hear(
+          h,
+          "inner",
+          ["Page.frameNavigated", {
+            frame: { ...frameInfo("inner", "loader-inner", innerUrl), parentId: "child" },
+            type: "Navigation"
+          }],
+          createdIn(9, "inner")
+        )
+        assert.deepStrictEqual(h.frames(), [child, innerUrl])
+        // A log entry names no context: it is about its session's frame
+        yield* hear(h, "inner", entry("blocked", 9))
+        const inner = h.facts.flatMap((fact) =>
+          fact._tag === "DocumentCommitted" && fact.url === innerUrl ? [fact.navigable] : []
+        )
+        assert.deepStrictEqual(
+          h.facts.flatMap((fact) =>
+            fact._tag === "ConsoleMessage" && fact.message.text === "blocked"
+              ? [Option.getOrUndefined(fact.message.frame)]
+              : []
+          ),
+          [inner.at(-1)]
+        )
+        yield* leave(h, "again-child")
+        yield* hear(h, "inner", consoledIn(9, "inner 1", 10))
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual(h.frames(), [child, innerUrl])
+        assert.deepStrictEqual(withRealms(h), [["blocked", false], ["inner 1", true]])
+      })
+    ))
+
+  it.live("gives an attached iframe the frame a tree read lists for it", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        // Attached under a parent the model has yet to list, which the tree then has with the frame still in it
+        yield* attachAdded(h, "late", "same", "P")
+        h.trees.current = tree(node("same", undefined, node("late")))
+        yield* resync(h)
+        yield* hear(h, "late", entry("blocked", 9))
+        const late = h.facts.flatMap((fact) =>
+          fact._tag === "DocumentCommitted" && fact.url === `${url}late` ? [fact.navigable] : []
+        )
+        assert.deepStrictEqual(
+          h.facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [Option.getOrUndefined(fact.message.frame)] : []),
+          [late.at(-1)]
+        )
+      })
+    ))
+
+  it.live("keeps an already listed iframe on its own session when a parent tree read precedes the swap", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* hear(h, "P", ["Page.frameAttached", { frameId: "late", parentFrameId: "T1" }])
+        yield* attachAdded(h, "late", "T1", "P")
+        // The parent's tree still includes the frame between the new renderer's attach and the swap.
+        h.trees.current = tree(node("late"))
+        yield* resync(h)
+        yield* hear(h, "P", ["Page.frameDetached", { frameId: "late", reason: "swap" }])
+        yield* hear(h, "late", ["Page.frameNavigated", {
+          frame: { ...frameInfo("late", "new-loader", "https://late.test/"), parentId: "T1" },
+          type: "Navigation"
+        }])
+        const frame = h.facts.flatMap((fact) => fact._tag === "FrameAdded" ? [fact.frame] : []).at(-1)!
+        h.attaching.held = ["P Page.navigate", "late Page.navigate"]
+        yield* h.adapter.navigate(frame, "https://late.test/next", {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        }).pipe(Effect.forkScoped)
+        yield* h.pendingRead
+        assert.strictEqual(h.sent.find((command) => command.method === "Page.navigate")?.sessionId, "late")
+      })
+    ))
+
+  /** The page lists the frame `late`, which then has a session of its own. */
+  const ownIframe = (h: Harness) =>
+    hear(h, "P", ["Page.frameAttached", { frameId: "late", parentFrameId: "T1" }]).pipe(
+      Effect.andThen(attachAdded(h, "late", "T1", "P"))
+    )
+  const lateNavigated = (loaderId: string, address: string) =>
+    ["Page.frameNavigated", {
+      frame: { ...frameInfo("late", loaderId, address), parentId: "T1" },
+      type: "Navigation"
+    }] as const
+  /** The URLs committed in the frame the page added. */
+  const committedInLate = (h: Harness) => {
+    const frame = h.facts.flatMap((fact) => fact._tag === "FrameAdded" ? [fact.frame] : []).at(-1)!
+    return h.facts.flatMap((fact) =>
+      fact._tag === "DocumentCommitted" && fact.navigable === frame ? [fact.url as string] : []
+    )
+  }
+
+  it.live("keeps the document an iframe's own session committed when the parent's older tree is read", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* ownIframe(h)
+        yield* hear(h, "late", lateNavigated("new-loader", "https://late.test/new"))
+        h.trees.current = tree(node("late"))
+        yield* resync(h)
+        assert.deepStrictEqual(committedInLate(h), ["about:blank", "https://late.test/", "https://late.test/new"])
+      })
+    ))
+
+  it.live("gives a frame back to its parent's tree read after lost messages once its own session has detached", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* ownIframe(h)
+        yield* hear(h, "late", lateNavigated("new-loader", "https://late.test/new"))
+        h.trees.held = true
+        h.trees.current = tree(node("late"))
+        yield* resync(h)
+        // Detached before the tree is answered, as a frame that moved into its parent's renderer is
+        yield* detach(h, "late")
+        yield* h.answerTree
+        assert.deepStrictEqual(committedInLate(h), [
+          "about:blank",
+          "https://late.test/",
+          "https://late.test/new",
+          `${url}late`
+        ])
+        const frame = h.facts.flatMap((fact) => fact._tag === "FrameAdded" ? [fact.frame] : []).at(-1)!
+        h.attaching.held = ["P Page.navigate"]
+        yield* h.adapter.navigate(frame, `${url}next`, { referrer: Option.none(), referrerPolicy: Option.none() }).pipe(
+          Effect.forkScoped
+        )
+        yield* h.pendingRead
+        assert.strictEqual(h.sent.find((command) => command.method === "Page.navigate")?.sessionId, "P")
+      })
+    ))
+
+  it.live("takes a crashed iframe's document from the parent's tree read after lost messages", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* ownIframe(h)
+        yield* hear(h, "late", lateNavigated("new-loader", "https://late.test/new"), ["Inspector.targetCrashed", {}])
+        h.trees.current = tree(node("late"))
+        yield* resync(h)
+        assert.strictEqual(committedInLate(h).at(-1), `${url}late`)
+      })
+    ))
+
+  it.live("lists an added iframe whose setup was unanswered as the page was left", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* restoredOnKept(h)
+        h.attaching.held = ["inner Runtime.enable"]
+        yield* addIframe(h, "inner", "child", "kept-child")
+        yield* hear(h, "inner", createdIn(9, "inner"))
+        const enable = yield* h.pendingRead
+        yield* leave(h, "again-child")
+        yield* hear(h, "inner", consoledIn(9, "inner 1", 10))
+        yield* goBack(h, "third-child")
+        // Listed with the restore, not by its setup ending
+        assert.strictEqual(h.frames().length, 2)
+        yield* h.browser.receive({ id: enable, sessionId: "inner", result: {} })
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [child, innerUrl])
+        assert.deepStrictEqual(withRealms(h), [["inner 1", true]])
+        // Set up by now, it is listed on the restore after too
+        yield* leave(h, "third-child")
+        yield* hear(h, "inner", consoledIn(9, "inner 2", 20))
+        yield* goBack(h, "fourth-child")
+        assert.deepStrictEqual(h.frames(), [child, innerUrl])
+        assert.deepStrictEqual(withRealms(h), [["inner 1", true], ["inner 2", true]])
+      })
+    ))
+
+  it.live("doesn't list an added iframe whose session detached while it was cached", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* restoredOnKept(h)
+        yield* addIframe(h, "inner", "child", "kept-child")
+        yield* leave(h, "again-child")
+        yield* detach(h, "inner", "kept-child")
+        const asked = attaches(h).length
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual(h.frames(), [child])
+        assert.strictEqual(attaches(h).length, asked)
+        yield* h.listing
+      })
+    ))
+
   it.live("reports once a frame added and one navigated after the iframe is left again", () =>
     run((h) =>
       Effect.gen(function*() {
@@ -28523,6 +28820,306 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       assert.deepStrictEqual(urls, ["about:blank", `${url}same`])
       assert.isTrue(facts.some((fact) => fact._tag === "DocumentOpened"))
     }).pipe(Effect.scoped))
+
+  const say = (h: Harness, contextId: number, value: string, timestamp = 0) =>
+    h.emit("Runtime.consoleAPICalled", { ...logged(contextId, value), timestamp })
+  const blocked = (h: Harness) => h.emit(...entry("entry", 1))
+  const throwNowhere = (h: Harness) =>
+    h.emit("Runtime.exceptionThrown", {
+      timestamp: 2,
+      exceptionDetails: { exceptionId: 1, text: "Uncaught nowhere", lineNumber: 0, columnNumber: 0 }
+    })
+  /** The messages and exceptions reported, in order, each with whether it names a realm. */
+  const said = (h: Harness) =>
+    h.facts.flatMap((fact) =>
+      fact._tag === "ConsoleMessage"
+        ? [[fact.message.text, Option.isSome(fact.realm)]]
+        : fact._tag === "UncaughtException"
+        ? [[fact.exception.message, Option.isSome(fact.realm)]]
+        : []
+    )
+
+  it.live("reports what a restored page's session says in the order received, once the commit is heard", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.adapter.declare({ _tag: "Browser" } as any, { _tag: "ConsoleArguments" })
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* say(h, 2, "before")
+        yield* blocked(h)
+        yield* throwNowhere(h)
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "T1" })
+        yield* h.emit("Runtime.executionContextCreated", context(3, "added"))
+        yield* h.emit("Runtime.consoleAPICalled", {
+          ...logged(3, "added"),
+          args: [{ type: "object", objectId: "object-added", description: "added" }]
+        })
+        yield* h.emit("Runtime.executionContextDestroyed", destroyed(3))
+        yield* h.emit("Page.frameDetached", { frameId: "added", reason: "remove" })
+        yield* say(h, 0, "gone")
+        yield* say(h, 2, "after")
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [])
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [
+          ["before", true],
+          ["entry", false],
+          ["nowhere", false],
+          ["added", true],
+          ["gone", false],
+          ["after", true]
+        ])
+        // The removed frame's argument has nothing to name, so releasing it releases nothing
+        const fact = h.facts.find((fact) => fact._tag === "ConsoleMessage" && fact.message.text === "added")
+        assert.strictEqual(fact?._tag, "ConsoleMessage")
+        if (fact?._tag !== "ConsoleMessage") return
+        const argument = fact.args!.values[0]!
+        assert.isTrue("handle" in argument)
+        yield* fact.args!.release([(argument as { readonly handle: Adapter.HandleId }).handle])
+        yield* h.settle
+        assert.deepStrictEqual(h.sent.filter((command) => command.method === "Runtime.releaseObject"), [])
+      })
+    ))
+
+  it.live("reports the kept messages in order where a traversal ends with no commit", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* say(h, 2, "before")
+        yield* blocked(h)
+        yield* say(h, 2, "after")
+        yield* h.emit("Network.requestWillBeSent", {
+          requestId: "traversal",
+          loaderId: "traversal",
+          frameId: "T1",
+          type: "Document",
+          documentURL: url,
+          request: {
+            url,
+            method: "GET",
+            headers: {},
+            initialPriority: "VeryHigh",
+            referrerPolicy: "no-referrer"
+          },
+          initiator: { type: "other" },
+          redirectHasExtraInfo: false,
+          timestamp: 0,
+          wallTime: 0
+        })
+        yield* h.emit("Network.loadingFailed", {
+          requestId: "traversal",
+          timestamp: 0,
+          type: "Document",
+          errorText: "net::ERR_ABORTED"
+        })
+        yield* h.emit("Page.frameStoppedLoading", { frameId: "T1" })
+        yield* h.settle
+        assert.lengthOf(h.ended(), 1)
+        assert.deepStrictEqual(said(h), [["before", true], ["entry", false], ["after", true]])
+      })
+    ))
+
+  it.live("reports the kept messages of listed frames as contexts are cleared again", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.emit("Runtime.executionContextCreated", context(3, "same"))
+        yield* say(h, 2, "before")
+        yield* say(h, 3, "unlisted")
+        yield* blocked(h)
+        yield* say(h, 2, "after")
+        yield* h.emit(...cleared)
+        yield* h.settle
+        // The pending realm is never reported, so nothing names it
+        assert.deepStrictEqual(said(h), [["before", false], ["entry", false], ["after", false]])
+      })
+    ))
+
+  it.live("doesn't hold a restored page's messages for a silent frame the tree has yet to list", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.held = true
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(1, "same"))
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* say(h, 2, "before")
+        yield* blocked(h)
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [["before", true], ["entry", false]])
+        yield* say(h, 2, "after")
+        yield* h.settle
+        assert.deepStrictEqual(said(h).at(-1), ["after", true])
+        yield* h.answerTree
+      })
+    ))
+
+  it.live("reports on a later restore a message dropped for a frame that wasn't listed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const restored = Effect.gen(function*() {
+          yield* h.leaveAndReturn
+          yield* h.emit("Runtime.executionContextCreated", context(3, "same"))
+          yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+          yield* say(h, 3, "kept", 5)
+          yield* h.restore
+          yield* h.settle
+        })
+        yield* restored
+        assert.deepStrictEqual(said(h), [])
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "L2",
+          url,
+          navigationType: "differentDocument"
+        })
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", url), type: "Navigation" })
+        yield* h.settle
+        h.trees.current = tree(node("same"))
+        yield* restored
+        assert.deepStrictEqual(said(h), [["kept", true]])
+      })
+    ))
+
+  it.live("releases the page's messages when a frame waiting for a traversal is removed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "L2", `${url}away`), parentId: "T1" }
+        })
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "child",
+          loaderId: "L3",
+          url,
+          navigationType: "historyDifferentDocument"
+        })
+        yield* h.emit("Runtime.executionContextCreated", context(3, "child"))
+        yield* say(h, 3, "inside")
+        yield* blocked(h)
+        yield* h.emit("Runtime.executionContextDestroyed", destroyed(3))
+        yield* h.emit("Page.frameDetached", { frameId: "child", reason: "remove" })
+        yield* say(h, 2, "after")
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [])
+        assert.deepStrictEqual(said(h), [["inside", false], ["entry", false], ["after", true]])
+      })
+    ))
+
+  it.live("releases the page's messages when its own context waiting for the commit is destroyed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* say(h, 2, "before")
+        yield* blocked(h)
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [])
+        yield* h.emit("Runtime.executionContextDestroyed", destroyed(2))
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [["before", false], ["entry", false]])
+      })
+    ))
+
+  it.live("keeps the messages of a restored frame whose context ends while they wait", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(7, "same"))
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* say(h, 7, "inside")
+        yield* h.emit(...threw("Uncaught error", 3))
+        yield* h.emit("Runtime.executionContextDestroyed", destroyed(7))
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [["inside", true], ["error", true]])
+      })
+    ))
+
+  it.live("keeps the messages of a frame listed by a resync whose context then ends", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(7, "same"))
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* say(h, 2, "before")
+        yield* say(h, 7, "inside")
+        yield* h.emit(...threw("Uncaught error", 3))
+        yield* resync(h)
+        assert.deepStrictEqual(h.frames(), [`${url}same`])
+        yield* h.emit("Runtime.executionContextDestroyed", destroyed(7))
+        yield* say(h, 2, "after")
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [["before", true], ["inside", true], ["error", true], ["after", true]])
+      })
+    ))
+
+  it.live("keeps waiting messages, with their arguments, through a resync during a traversal", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.adapter.declare({ _tag: "Browser" } as any, { _tag: "ConsoleArguments" })
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.emit("Runtime.consoleAPICalled", {
+          ...logged(2, "before"),
+          args: [{ type: "object", objectId: "object-before", description: "before" }]
+        })
+        yield* blocked(h)
+        yield* resync(h)
+        yield* say(h, 2, "after")
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [])
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [["before", true], ["entry", false], ["after", true]])
+        const fact = h.facts.find((fact) => fact._tag === "ConsoleMessage" && fact.message.text === "before")
+        assert.strictEqual(fact?._tag, "ConsoleMessage")
+        if (fact?._tag !== "ConsoleMessage") return
+        const argument = fact.args!.values[0]!
+        assert.isTrue("handle" in argument)
+        // The handle names the logged object, so releasing it releases that
+        yield* fact.args!.release([(argument as { readonly handle: Adapter.HandleId }).handle])
+        yield* h.settle
+        assert.deepStrictEqual(
+          h.sent.flatMap((command) => command.method === "Runtime.releaseObject" ? [command.params.objectId] : []),
+          ["object-before"]
+        )
+      })
+    ))
+
+  it.live("reports waiting messages as the page's session ends, ahead of the page's removal", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* say(h, 2, "before")
+        yield* blocked(h)
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [])
+        yield* h.browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "P", targetId: "T1" } })
+        yield* h.settle
+        // The pending realm is never reported, so nothing names it
+        assert.deepStrictEqual(said(h), [["before", false], ["entry", false]])
+        assert.deepStrictEqual(
+          h.facts.flatMap((fact) =>
+            fact._tag === "ConsoleMessage"
+              ? [fact.message.text]
+              : fact._tag === "NavigableRemoved"
+              ? ["removed"]
+              : []
+          ),
+          ["before", "entry", "removed"]
+        )
+      })
+    ))
 })
 
 describe("CDP records of requests with no reported end", () => {

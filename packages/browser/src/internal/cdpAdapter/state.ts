@@ -220,10 +220,16 @@ export interface KeptFrame {
   readonly loaderId: string | undefined
   /** That document's URL as it was last left. Unknown where the page showed another by then. */
   url?: string | undefined
-  /** The first session attached since, which is set up and becomes the iframe's. */
+  /**
+   * The first session attached since, which is set up and becomes the iframe's. For an iframe attached under a kept
+   * session (`keepAttached`), the one it already had.
+   */
   session?: ProtocolClient.Session | undefined
   target?: TargetEntry | undefined
-  /** The session Strider asked for, once the browser has named it. */
+  /**
+   * The session Strider asked for, once the browser has named it, or the one of an iframe attached under a kept session:
+   * its detach says that the iframe is gone, not that its page was left.
+   */
   explicit?: string | undefined
   /**
    * The other session, left idle: its detach says that the page was left again, or that the iframe moved to its parent's
@@ -232,7 +238,8 @@ export interface KeptFrame {
   idle?: ProtocolClient.Session | undefined
   /**
    * Whether Strider has asked for a session on it: only where its page has something to keep on it, or an iframe cached
-   * with the same document, itself or another, was left with a request in flight.
+   * with the same document, itself or another, was left with a request in flight. Set too where it has a session without
+   * asking, having been attached under a kept one.
    */
   asked?: boolean | undefined
   /** Done once the browser has answered the attach asked for. */
@@ -279,11 +286,11 @@ export interface TargetEntry {
    * for a cached iframe, and no realm for a cached worker.
    */
   cached?: boolean | undefined
-  /** For a session kept through the cache. */
+  /** For a session kept through the cache, or one attached under such a session, once its document is cached. */
   readonly kept?: KeptFrame | undefined
   /**
-   * The contexts a kept session reported, which `Runtime.enable` reports only once. One that ends while the iframe is
-   * cached moves to {@link heard}.
+   * The contexts a kept session, or an iframe's session attached under one, reported, which `Runtime.enable` reports only
+   * once. One that ends while the iframe is cached moves to {@link heard}.
    */
   readonly contexts?: Map<string, Deferrable> | undefined
   /**
@@ -306,8 +313,10 @@ export interface TargetEntry {
    */
   readonly under?: string | undefined
   /**
-   * While a restore may be under way, what arrived for contexts of frames the model doesn't have, in order: Chromium
-   * announces a restored frame only by its contexts, before the restore commits.
+   * What waits to be reported, in the order received. While a restore may be under way, Chromium announces a restored
+   * frame only by its contexts, before the restore commits, so what arrives for contexts of frames the model doesn't
+   * have is here: their creations, ends, and messages. A page's session also keeps here what its realms not yet
+   * reported say, and every console call, exception, and `Log` entry that comes behind a waiting one.
    */
   orphans?: Array<Orphan> | undefined
   event: DispatchContext
@@ -944,10 +953,62 @@ export interface Deferrable {
   readonly attaches?: boolean | undefined
 }
 
-/** An event of an execution context whose frame the model doesn't have yet. */
+/**
+ * An event of `TargetEntry.orphans`: a message, or the creation or end of a context whose frame the model doesn't have
+ * yet.
+ */
 export interface Orphan extends Deferrable {
-  readonly contextId: number
+  readonly contextId: number | undefined
   readonly uniqueId: string | undefined
+  /** For a message: whether what it is reported with is still to come. */
+  readonly waits?: (() => boolean) | undefined
+  /** For a message of a frame that wasn't listed as it was received: takes its realm, if that exists by now. */
+  readonly takeRealm?: (() => void) | undefined
+}
+
+/**
+ * Reports a session's kept messages in the order received, up to the first that still waits, or all of them
+ * `regardless`. What is kept of contexts stays until the frame tree is read.
+ */
+export const reportKept = (target: TargetEntry, regardless = false): void => {
+  const kept = target.orphans
+  if (kept === undefined) return
+  for (let index = 0; index < kept.length;) {
+    const each = kept[index]!
+    if (each.waits === undefined) {
+      index++
+      continue
+    }
+    if (!regardless && each.waits()) return
+    kept.splice(index, 1)
+    each.fold()
+  }
+}
+
+/**
+ * Folds events kept aside, in the order given. A message that still waits is kept again, and so is every message after
+ * it. Each takes its realm here, which may be gone by the time a message kept again is reported.
+ */
+export const foldKept = (target: TargetEntry, events: ReadonlyArray<Deferrable | Orphan>): void => {
+  for (const event of events) {
+    if ("waits" in event && event.waits !== undefined) {
+      event.takeRealm?.()
+      if (target.orphans?.some((orphan) => orphan.waits !== undefined) === true || event.waits()) {
+        ;(target.orphans ??= []).push(event)
+        continue
+      }
+    }
+    event.fold()
+  }
+}
+
+/**
+ * Drops what is kept of contexts whose frames were never listed, their messages with them, and reports the rest as
+ * {@link reportKept} does.
+ */
+export const dropUnlisted = (target: TargetEntry, regardless = false): void => {
+  target.orphans = target.orphans?.filter((each) => each.waits !== undefined)
+  reportKept(target, regardless)
 }
 
 export interface BeforeUnloadAttempt {

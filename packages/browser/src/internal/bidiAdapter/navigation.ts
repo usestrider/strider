@@ -1278,7 +1278,8 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
         ? { _tag: "Navigation", navigation: entry.id }
         : { _tag: "Restored", navigation: entry.id, from: from.id },
       entry.bidi,
-      evidence
+      evidence,
+      true
     )
     // The restored document has had every URL the one it restores had: a traversal within it may return to one
     for (const past of from?.urls ?? []) document.urls.add(past)

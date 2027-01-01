@@ -25,6 +25,7 @@ import {
   type DocumentEntry,
   dropOwnedCollectors,
   dropPendingWhere,
+  dropUnlisted,
   endConnections,
   endObligations,
   type FrameEntry,
@@ -37,6 +38,7 @@ import {
   type PageEntry,
   type RealmEntry,
   removeCloseRequest,
+  reportKept,
   restorePending,
   retireFrame,
   retireLeft,
@@ -47,7 +49,8 @@ import {
 
 // ── Ending things ─────────────────────────────────────────────────────────────────────────────────────────
 
-export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason) =>
+export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason) => {
+  const awaited = !realm.ended && realm.pending
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
     state.realms.delete(realm.id)
     state.realmsByContext.delete(contextKey(realm.target, realm.contextId))
@@ -56,6 +59,9 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
     HostBridge.discard(state, realm, reason)
     forgetHandles(state, realm)
   })
+  // No message waits for a realm that is gone, and one at the head of the queue would hold all behind it
+  if (awaited) reportKept(realm.target)
+}
 
 /** The handles a realm made go with it: a later use of one fails as `Gone`, its realm's end. */
 const forgetHandles = (state: State, realm: RealmEntry) => {
@@ -78,7 +84,7 @@ const forgetNavigation = (state: State, navigation: NavigationEntry) => {
 /** Once no restore may be under way, attaches the frames held for one and drops what waited for restored frames. */
 export const releaseAfterTraversal = (state: State, page: PageEntry): void => {
   if (restorePending(state, page)) return
-  page.target.orphans = undefined
+  dropUnlisted(page.target)
   // A traversal that ended without a commit left the document it was to replace, which what was kept is then about
   const incoming = page.incoming
   if (incoming !== undefined) {
@@ -227,6 +233,8 @@ export const adoptPending = (state: State, frame: FrameEntry, document: Document
       HostBridge.flush(state, realm.target)
     })
   }
+  // What they logged, and what came behind it
+  reportKept(frame.page.target)
 }
 
 /** Where `frame` is an out-of-process frame's own, the button pressed in it is gone. */
@@ -592,8 +600,25 @@ export const newFrame = (options: {
   removed: false
 })
 
+/**
+ * The session an iframe has of its own for `frameId`, whose parent's session then doesn't speak for the frame. One
+ * whose document is cached has none until it is restored (`adopt`).
+ */
+export const ownSession = (state: State, frameId: string): TargetEntry | undefined => {
+  const target = state.targetsById.get(frameId)
+  return target?.kind === "iframe" && target.cached !== true ? target : undefined
+}
+
+/**
+ * Adds a frame under `parent`, owned by `owner`, the session that lists it. An iframe's session attached before the
+ * model listed its parent, as while the page's restore was yet to commit, has no frame yet: the frame is its own. One
+ * whose document is cached gets its frame back as it is restored (`adopt`).
+ */
 export const addFrame = (state: State, frameId: string, parent: FrameEntry, owner: TargetEntry): FrameEntry => {
-  const frame = newFrame({ frameId, id: state.ids.navigable(), page: parent.page, parent, owner })
+  const own = ownSession(state, frameId)
+  const frameless = own?.frame === undefined ? own : undefined
+  const frame = newFrame({ frameId, id: state.ids.navigable(), page: parent.page, parent, owner: frameless ?? owner })
+  if (frameless !== undefined) Object.assign(frameless, { frame })
   parent.children.add(frame)
   state.frames.set(frameId, frame)
   state.navigables.set(frame.id, frame)

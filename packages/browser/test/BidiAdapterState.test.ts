@@ -153,8 +153,7 @@ const withPage = Effect.fnUntraced(function*(
     delivered: true,
     held: [],
     workers: new Set(),
-    heldRegain: new Map(),
-    regainedLogDedupe: new Map()
+    heldMessages: new Map()
   }
   state.realms.set(realm.bidi, realm)
   state.realmsById.set(realm.id, realm)
@@ -183,6 +182,29 @@ const errorNavigation = (
  * A page Firefox restores from its back/forward cache, as far as the read of its frames: Firefox 158 announces the
  * restore and the restored realms, but creates no context for the frames, which only `browsingContext.getTree` lists.
  */
+type Logged = readonly [type: "console" | "javascript", text: string, timestamp: number]
+
+/** A `log.entryAdded` from `realm` in `context`, thrown or logged from one call site. */
+const logEntry = (realm: string, context: string, [type, text, timestamp]: Logged) => ({
+  type,
+  level: type === "console" ? "info" : "error",
+  ...(type === "console" ? { method: "log", args: [{ type: "string", value: text }] } : {}),
+  text: type === "console" ? text : `Error: ${text}`,
+  timestamp,
+  stackTrace: { callFrames: [{ url: "http://past.example/", functionName: "", lineNumber: 1, columnNumber: 2 }] },
+  source: { realm, context }
+})
+
+/** What was reported, in order: a console message's text, or an exception's message. */
+const reportedLogs = (facts: ReadonlyArray<Adapter.Fact>) =>
+  facts.flatMap((fact) =>
+    fact._tag === "ConsoleMessage"
+      ? [fact.message.text]
+      : fact._tag === "UncaughtException"
+      ? [`thrown ${fact.exception.message}`]
+      : []
+  )
+
 const restoring = Effect.fnUntraced(function*(options?: {
   /** An update of the page's history Firefox reports before its replacement main realm, and before the reply. */
   readonly update?: "historyUpdated" | "fragmentNavigated"
@@ -190,6 +212,10 @@ const restoring = Effect.fnUntraced(function*(options?: {
   readonly otherTraversal?: Effect.Effect<void>
   /** The tree of that other page, when it restores one. */
   readonly otherTree?: Effect.Effect<{ result: unknown; received: number }>
+  /** What the page logged before it was left, as `[type, text, timestamp]`. */
+  readonly logged?: ReadonlyArray<Logged>
+  /** What an iframe, F1, logged before the page was left; the restore announces its realm late. */
+  readonly loggedInFrame?: ReadonlyArray<Logged>
 }) {
   const observed = yield* Deferred.make<void>()
   const asked = yield* Deferred.make<void>()
@@ -228,7 +254,10 @@ const restoring = Effect.fnUntraced(function*(options?: {
         ? (command.params as { root?: string }).root === "C2" && options?.otherTree !== undefined
           ? options.otherTree
           : Effect.andThen(Deferred.succeed(asked, undefined), Deferred.await(tree))
-        : Effect.succeed({ result: { realms: [realmOf(command.params.context!)] }, received: 100 }),
+        : Effect.succeed({
+          result: { realms: options?.loggedInFrame === undefined ? [realmOf(command.params.context!)] : [] },
+          received: 100
+        }),
     drainObserved: Deferred.await(observed)
   } as unknown as ProtocolClient.Session
   const world = yield* withPage({}, {}, root)
@@ -252,6 +281,14 @@ const restoring = Effect.fnUntraced(function*(options?: {
     clientWindow: "window",
     children
   })
+  for (const each of options?.logged ?? []) {
+    yield* event("log.entryAdded", logEntry(realm.bidi, page.bidi, each), 0)
+  }
+  if (options?.loggedInFrame !== undefined) {
+    yield* event("browsingContext.contextCreated", info("F1", page.bidi), 0)
+    yield* event("script.realmCreated", { ...realmOf("F1"), realm: "F1-first" }, 0)
+    for (const each of options.loggedInFrame) yield* event("log.entryAdded", logEntry("F1-first", "F1", each), 0)
+  }
   const fiber = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
   yield* Effect.yieldNow
   yield* event("browsingContext.navigationStarted", {
@@ -269,7 +306,7 @@ const restoring = Effect.fnUntraced(function*(options?: {
     }, 2)
   }
   yield* event("script.realmCreated", { ...realmOf(page.bidi), realm: "R2" }, 3)
-  yield* event("script.realmCreated", realmOf("F1"), 4)
+  if (options?.loggedInFrame === undefined) yield* event("script.realmCreated", realmOf("F1"), 4)
   // The traversal drains these events before reading location.href and the tree. Joining it waits for both.
   yield* Deferred.succeed(observed, undefined)
   return {
@@ -3212,7 +3249,7 @@ describe("BidiAdapter state", () => {
       }, "bidi:network.fetchError")
       yield* state.buffer.flush
       const recovered = state.realms.get("same-window")!
-      assert.strictEqual(recovered.heldRegain.size, 0)
+      assert.strictEqual(recovered.heldMessages.size, 0)
       assert.deepStrictEqual({
         consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
           text: fact.message.text,
@@ -3383,6 +3420,193 @@ describe("BidiAdapter state", () => {
       })
     }))
 
+  it.effect("reports a fresh console call after a restore even when its timestamp gives the same hash", () =>
+    Effect.gen(function*() {
+      // The document we leave logged at the same site. Its messages aren't replayed on the restored document.
+      const restore = yield* restoring({ logged: [["console", "away", 1798799052568]] })
+      const { event, facts, page } = restore
+      yield* restore.asked
+      yield* restore.answer([])
+      yield* restore.restored
+      yield* event("log.entryAdded", logEntry("R2", page.bidi, ["console", "later", 1798805712288]), 101)
+
+      assert.deepStrictEqual(reportedLogs(facts), ["away", "later"])
+    }))
+
+  it.effect("leaves a pending realm of another origin for its own commit without checking it for replays", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring({ logged: [["console", "before", 1]] })
+      const { event, facts, page } = restore
+      yield* restore.asked
+      yield* event("script.realmCreated", {
+        realm: "next",
+        context: page.bidi,
+        type: "window",
+        origin: "http://next.example"
+      }, 6)
+      yield* restore.answer([])
+      yield* restore.restored
+
+      const pending = page.pendingRealms.find((realm) => realm.bidi === "next")
+      assert.isDefined(pending)
+      const next = { context: page.bidi, navigation: "next", url: "http://next.example/", timestamp: 1 }
+      yield* event("browsingContext.navigationStarted", next, 101)
+      yield* event("log.entryAdded", logEntry("next", page.bidi, ["console", "new document", 1]), 102)
+      yield* event("browsingContext.navigationCommitted", next, 103)
+
+      assert.isTrue(page.document!.realms.has(pending!))
+      assert.deepStrictEqual(reportedLogs(facts), ["before", "new document"])
+    }))
+
+  it.effect("reports what a restore sends again once, and what it sends for the first time", () =>
+    Effect.gen(function*() {
+      const logged = [["console", "load", 1], ["console", "hide", 2], ["javascript", "load", 3]] as const
+      const restore = yield* restoring({ logged })
+      const { event, facts, page } = restore
+      for (const each of [...logged, ["console", "show", 4], ["javascript", "show", 5]] as const) {
+        yield* event("log.entryAdded", logEntry("R2", page.bidi, each), 5)
+      }
+      yield* restore.asked
+      yield* restore.answer([])
+      yield* restore.restored
+
+      assert.deepStrictEqual(reportedLogs(facts), ["load", "hide", "thrown load", "show", "thrown show"])
+    }))
+
+  it.effect("reports once what a restored iframe's realm, announced after the frame is listed, is sent again", () =>
+    Effect.gen(function*() {
+      const loggedInFrame = [["console", "in load", 1], ["javascript", "in load", 2]] as const
+      const restore = yield* restoring({ loggedInFrame })
+      const { event, facts, page } = restore
+      yield* restore.asked
+      yield* restore.answer([restore.info("F1", page.bidi)])
+      yield* restore.restored
+      yield* event("script.realmCreated", {
+        realm: "F1-restored",
+        context: "F1",
+        type: "window",
+        origin: "http://past.example"
+      }, 101)
+      for (const each of [...loggedInFrame, ["console", "in show", 3]] as const) {
+        yield* event("log.entryAdded", logEntry("F1-restored", "F1", each), 102)
+      }
+
+      assert.deepStrictEqual(reportedLogs(facts), ["in load", "thrown in load", "in show"])
+    }))
+
+  it.effect("reports what a restored iframe's next document, and a frame added since, log", () =>
+    Effect.gen(function*() {
+      const loggedInFrame = [["console", "in load", 1], ["javascript", "in load", 2]] as const
+      const restore = yield* restoring({ loggedInFrame })
+      const { event, facts, info, page, state } = restore
+      const realmIn = (context: string, realm: string) => ({
+        realm,
+        context,
+        type: "window",
+        origin: "http://past.example"
+      })
+      yield* restore.asked
+      // The restored page adds another while the tree is read, which lists it
+      yield* event("browsingContext.contextCreated", info("F2", page.bidi), 5)
+      yield* restore.answer([info("F1", page.bidi), info("F2", page.bidi)])
+      yield* restore.restored
+      yield* event("script.realmCreated", realmIn("F1", "F1-restored"), 101)
+      yield* event("script.realmCreated", realmIn("F2", "F2-first"), 101)
+      assert.strictEqual(state.realms.get("F2-first")!.takenOver, undefined)
+
+      const next = { context: "F1", navigation: "next", url: "http://past.example/next", timestamp: 3 }
+      yield* event("browsingContext.navigationStarted", next, 102)
+      yield* event("script.realmCreated", realmIn("F1", "F1-next"), 103)
+      for (const each of loggedInFrame) yield* event("log.entryAdded", logEntry("F1-next", "F1", each), 104)
+      yield* event("browsingContext.navigationCommitted", next, 105)
+
+      assert.deepStrictEqual(reportedLogs(facts), ["in load", "thrown in load", "in load", "thrown in load"])
+    }))
+
+  it.effect("remembers a message reported again as recent", () =>
+    Effect.gen(function*() {
+      const { page } = yield* withPage()
+      const report = (key: string) => State.reportMessage(page, "console", key, undefined)
+      const sentAgain = (key: string) => !State.reportMessage(page, "console", key, "again" as Script.Realm)
+
+      report("first")
+      report("second")
+      report("first")
+      for (let i = 0; i < State.rememberedMessages - 1; i++) report(`later-${i}`)
+
+      assert.deepStrictEqual({ first: sentAgain("first"), second: sentAgain("second") }, { first: true, second: false })
+    }))
+
+  it.effect("drops what a restore goes on sending again after it commits", () =>
+    Effect.gen(function*() {
+      const logged = [["console", "load", 1], ["console", "timer", 2], ["javascript", "load", 3]] as const
+      const restore = yield* restoring({ logged })
+      const { event, facts, page } = restore
+      yield* event("log.entryAdded", logEntry("R2", page.bidi, logged[0]), 5)
+      yield* restore.asked
+      for (const each of [logged[1], logged[2], ["console", "after", 4]] as const) {
+        yield* event("log.entryAdded", logEntry("R2", page.bidi, each), 11)
+      }
+      yield* restore.answer([])
+      yield* restore.restored
+
+      assert.deepStrictEqual(reportedLogs(facts), ["load", "timer", "thrown load", "after"])
+    }))
+
+  it.effect("counts messages from one call site in one millisecond, whatever their text is by the restore", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring({ logged: [["console", "Object(1)", 1], ["console", "Object(1)", 1]] })
+      const { event, facts, page } = restore
+      for (const text of ["Object(2)", "Object(2)", "third"]) {
+        yield* event("log.entryAdded", logEntry("R2", page.bidi, ["console", text, 1]), 5)
+      }
+      yield* restore.asked
+      yield* restore.answer([])
+      yield* restore.restored
+
+      assert.deepStrictEqual(reportedLogs(facts), ["Object(1)", "Object(1)", "third"])
+    }))
+
+  it.effect("drops an exception sent again for a realm it doesn't hold", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Evaluation.register(Kit.handlers<State.Event>())
+      const emit = (source: string, each: Logged) =>
+        handlers.apply("log.entryAdded", logEntry(source, page.bidi, each), { state })
+      emit(realm.bidi, ["javascript", "load", 1])
+      emit("unannounced", ["javascript", "load", 1])
+      emit("unannounced", ["javascript", "new", 2])
+      yield* state.buffer.flush
+
+      assert.deepStrictEqual(reportedLogs(facts), ["thrown load", "thrown new"])
+    }))
+
+  it.effect("reports what a page's next document logs the same as the last, and not again once replayed", () =>
+    Effect.gen(function*() {
+      const { facts, page, realm, state } = yield* withPage()
+      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
+      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const logged = [["console", "load", 1], ["javascript", "load", 2]] as const
+      for (const each of logged) event("log.entryAdded", logEntry(realm.bidi, page.bidi, each))
+
+      const next = { context: page.bidi, navigation: "next", url: "http://example.test/next", timestamp: 3 }
+      event("browsingContext.navigationStarted", next)
+      event("script.realmCreated", { realm: "next", context: page.bidi, type: "window", origin: "null" })
+      // Held until the commit
+      for (const each of logged) event("log.entryAdded", logEntry("next", page.bidi, each))
+      event("browsingContext.navigationCommitted", next)
+
+      // A download gives the window a new realm, which is sent them again
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 4 }
+      event("browsingContext.navigationStarted", download)
+      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
+      event("script.realmCreated", { realm: "again", context: page.bidi, type: "window", origin: "null" })
+      for (const each of logged) event("log.entryAdded", logEntry("again", page.bidi, each))
+      yield* state.buffer.flush
+
+      assert.deepStrictEqual(reportedLogs(facts), ["load", "thrown load", "load", "thrown load"])
+    }))
+
   it.effect("keeps R2 entries when regainWindow runs before R1's late copies arrive on the alias", () =>
     Effect.gen(function*() {
       const { facts, page, realm, state } = yield* withPage()
@@ -3472,12 +3696,10 @@ describe("BidiAdapter state", () => {
         response: Option.none()
       }, "bidi:network.fetchError")
       const second = state.realms.get("same-window-1")!
-      assert.strictEqual(second.regainedLogDedupe.size, 2)
 
-      // Late R2 copies consume regainedLogDedupe and are dropped without emitting
+      // Late R2 copies are dropped without emitting
       event("log.entryAdded", { ...log, source: { realm: second.bidi, context: page.bidi } })
       event("log.entryAdded", { ...error, source: { realm: second.bidi, context: page.bidi } })
-      assert.strictEqual(second.regainedLogDedupe.size, 0)
 
       // Chained download R2 -> R3 with two identical same-ms logs emitted on R2 and paired on pending R3
       const download2 = {
@@ -3585,7 +3807,7 @@ describe("BidiAdapter state", () => {
 
   it.effect("deduplicates pre-download console messages and exceptions replayed after immediate regainWindow", () =>
     Effect.gen(function*() {
-      const { document, facts, page, realm, state } = yield* withPage()
+      const { facts, page, realm, state } = yield* withPage()
       const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
       const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
       startWorker(handlers, state, "worker-1", realm.bidi)
@@ -3622,8 +3844,6 @@ describe("BidiAdapter state", () => {
       event("log.entryAdded", { ...pageLog, source: { realm: realm.bidi, context: page.bidi } })
       event("log.entryAdded", { ...pageError, source: { realm: realm.bidi, context: page.bidi } })
       event("log.entryAdded", { ...workerLog, source: { realm: realm.bidi, context: page.bidi } })
-      assert.strictEqual(document.emittedLogs.console.size, 2)
-      assert.strictEqual(document.emittedLogs.javascript.size, 1)
 
       const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 20 }
       event("browsingContext.navigationStarted", download)
@@ -3631,15 +3851,11 @@ describe("BidiAdapter state", () => {
       event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
       const recovered = state.realms.get("same-window")!
       assert.strictEqual(recovered.pending, false)
-      assert.strictEqual(recovered.regainedLogDedupe.size, 3)
 
       // Firefox 158 replays the pre-download cached entries under R2 immediately after realm creation
       event("log.entryAdded", { ...pageLog, source: { realm: recovered.bidi, context: page.bidi } })
       event("log.entryAdded", { ...workerLog, source: { realm: recovered.bidi, context: page.bidi } })
       event("log.entryAdded", { ...pageError, source: { realm: recovered.bidi, context: page.bidi } })
-      assert.strictEqual(recovered.regainedLogDedupe.size, 0)
-      assert.strictEqual(document.emittedLogs.console.size, 2)
-      assert.strictEqual(document.emittedLogs.javascript.size, 1)
 
       yield* state.buffer.flush
       assert.deepStrictEqual({
@@ -3701,7 +3917,6 @@ describe("BidiAdapter state", () => {
         response: Option.none()
       }, "bidi:network.fetchError")
       yield* state.buffer.flush
-      assert.strictEqual(pending.regainedLogDedupe.size, 0)
       assert.deepStrictEqual({
         consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
           text: fact.message.text,
@@ -3786,7 +4001,6 @@ describe("BidiAdapter state", () => {
       event("log.entryAdded", { ...preError, source: { realm: r3.bidi, context: page.bidi } })
       event("log.entryAdded", { ...displacedLog, source: { realm: r3.bidi, context: page.bidi } })
       event("log.entryAdded", { ...displacedError, source: { realm: r3.bidi, context: page.bidi } })
-      assert.strictEqual(r3.regainedLogDedupe.size, 0)
 
       yield* state.buffer.flush
       assert.deepStrictEqual({
@@ -3810,9 +4024,9 @@ describe("BidiAdapter state", () => {
       })
     }))
 
-  it.effect("retains document.emittedLogs across transient pending realm destruction and clears on commit or navigable removal", () =>
+  it.effect("keeps what a page reported across transient pending realm destruction", () =>
     Effect.gen(function*() {
-      const { document, facts, page, realm, state } = yield* withPage()
+      const { facts, page, realm, state } = yield* withPage()
       const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
       const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
 
@@ -3832,8 +4046,6 @@ describe("BidiAdapter state", () => {
       }
       event("log.entryAdded", { ...log, source: { realm: realm.bidi, context: page.bidi } })
       event("log.entryAdded", { ...error, source: { realm: realm.bidi, context: page.bidi } })
-      assert.strictEqual(document.emittedLogs.console.size, 1)
-      assert.strictEqual(document.emittedLogs.javascript.size, 1)
 
       // A cancelled navigation creates and destroys a transient pending realm before the download
       event("browsingContext.navigationStarted", {
@@ -3844,8 +4056,6 @@ describe("BidiAdapter state", () => {
       })
       event("script.realmCreated", { realm: "transient", context: page.bidi, type: "window", origin: "null" })
       event("script.realmDestroyed", { realm: "transient" })
-      assert.strictEqual(document.emittedLogs.console.size, 1)
-      assert.strictEqual(document.emittedLogs.javascript.size, 1)
 
       // A later replacement realm replaying both pre-download entries is still deduplicated
       event("script.realmCreated", { realm: "later", context: page.bidi, type: "window", origin: "null" })
@@ -3857,8 +4067,6 @@ describe("BidiAdapter state", () => {
         response: Option.none()
       }, "bidi:network.fetchError")
       yield* state.buffer.flush
-      assert.strictEqual(document.emittedLogs.console.size, 1)
-      assert.strictEqual(document.emittedLogs.javascript.size, 1)
       assert.deepStrictEqual({
         consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
           text: fact.message.text,
@@ -3872,165 +4080,36 @@ describe("BidiAdapter state", () => {
         consoles: [{ text: "before-cancelled-nav", realm: Option.some(realm.id) }],
         exceptions: [{ message: "before-cancelled-nav", realm: Option.some(realm.id) }]
       })
-
-      // Removing the navigable clears both document.emittedLogs caches
-      Tree.removeNavigable(state, page, new Target.PageClosed({ by: "command" }), "test")
-      assert.strictEqual(document.emittedLogs.console.size, 0)
-      assert.strictEqual(document.emittedLogs.javascript.size, 0)
     }))
 
-  it.effect("bounds console and javascript emittedLogs caches independently FIFO to maxEmittedLogs", () =>
+  it.effect("remembers a bounded count of each kind of message, the oldest going first", () =>
     Effect.gen(function*() {
-      const { document, facts, page, realm, state } = yield* withPage()
+      const { facts, page, realm, state } = yield* withPage()
       const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
       const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
+      const emit = (source: string, each: Logged) => event("log.entryAdded", logEntry(source, page.bidi, each))
 
-      const earlyError = {
-        type: "javascript",
-        level: "error",
-        text: "Error: before-console-burst",
-        timestamp: 1
-      }
-      event("log.entryAdded", { ...earlyError, source: { realm: realm.bidi, context: page.bidi } })
-
-      const total = State.maxEmittedLogs + 5
-      for (let i = 0; i < total; i++) {
-        event("log.entryAdded", {
-          type: "console",
-          level: "info",
-          method: "log",
-          args: [{ type: "string", value: `msg-${i}` }],
-          text: `msg-${i}`,
-          timestamp: i + 10,
-          source: { realm: realm.bidi, context: page.bidi }
-        })
-      }
-      assert.strictEqual(document.emittedLogs.console.size, State.maxEmittedLogs)
-      assert.strictEqual(document.emittedLogs.javascript.size, 1)
-      const consoleKeys = [...document.emittedLogs.console.keys()]
-      assert.isFalse(consoleKeys.some((key) => key.includes("\"msg-0\"")))
-      assert.isFalse(consoleKeys.some((key) => key.includes("\"msg-4\"")))
-      assert.isTrue(consoleKeys[0]!.includes("\"msg-5\""))
-      assert.isTrue(consoleKeys.at(-1)!.includes(`"msg-${total - 1}"`))
-
-      // A download recovery still deduplicates the pre-burst exception despite > maxEmittedLogs console messages
-      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 5000 }
+      emit(realm.bidi, ["javascript", "before-burst", 1])
+      const total = State.rememberedMessages + 1
+      for (let i = 0; i < total; i++) emit(realm.bidi, ["console", `msg-${i}`, i + 10])
+      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 2 }
       event("browsingContext.navigationStarted", download)
       event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
       event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
-      const recovered = state.realms.get("same-window")!
-      event("log.entryAdded", { ...earlyError, source: { realm: recovered.bidi, context: page.bidi } })
       yield* state.buffer.flush
-      assert.deepStrictEqual(
-        facts.filter((fact) => fact._tag === "UncaughtException").map((fact) => ({
-          message: fact.exception.message,
-          realm: fact.realm
-        })),
-        [{ message: "before-console-burst", realm: Option.some(realm.id) }]
-      )
-    }))
+      facts.length = 0
 
-  it.effect("keeps console emittedLogs intact when javascript exceptions exceed maxEmittedLogs", () =>
-    Effect.gen(function*() {
-      const { document, facts, page, realm, state } = yield* withPage()
-      const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
-      const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
-
-      const earlyLog = {
-        type: "console",
-        level: "info",
-        method: "log",
-        args: [{ type: "string", value: "before-error-burst" }],
-        text: "before-error-burst",
-        timestamp: 1
-      }
-      event("log.entryAdded", { ...earlyLog, source: { realm: realm.bidi, context: page.bidi } })
-
-      const total = State.maxEmittedLogs + 5
-      for (let i = 0; i < total; i++) {
-        event("log.entryAdded", {
-          type: "javascript",
-          level: "error",
-          text: `Error: err-${i}`,
-          timestamp: i + 10,
-          source: { realm: realm.bidi, context: page.bidi }
-        })
-      }
-      assert.strictEqual(document.emittedLogs.console.size, 1)
-      assert.strictEqual(document.emittedLogs.javascript.size, State.maxEmittedLogs)
-      const jsKeys = [...document.emittedLogs.javascript.keys()]
-      assert.isFalse(jsKeys.some((key) => key.includes("\"Error: err-0\"")))
-      assert.isFalse(jsKeys.some((key) => key.includes("\"Error: err-4\"")))
-      assert.isTrue(jsKeys[0]!.includes("\"Error: err-5\""))
-      assert.isTrue(jsKeys.at(-1)!.includes(`"Error: err-${total - 1}"`))
-
-      // A download recovery still deduplicates the pre-burst console entry
-      const download = { context: page.bidi, navigation: "download", url: "http://example.test/file", timestamp: 5000 }
-      event("browsingContext.navigationStarted", download)
-      event("browsingContext.downloadWillBegin", { ...download, download: "D1", suggestedFilename: "file.txt" })
-      event("script.realmCreated", { realm: "same-window", context: page.bidi, type: "window", origin: "null" })
-      const recovered = state.realms.get("same-window")!
-      event("log.entryAdded", { ...earlyLog, source: { realm: recovered.bidi, context: page.bidi } })
+      emit("same-window", ["javascript", "before-burst", 1])
+      emit("same-window", ["console", `msg-${total - 1}`, total + 9])
+      emit("same-window", ["console", "msg-0", 10])
       yield* state.buffer.flush
-      assert.deepStrictEqual(
-        facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
-          text: fact.message.text,
-          realm: fact.realm
-        })),
-        [{ text: "before-error-burst", realm: Option.some(realm.id) }]
-      )
-    }))
 
-  it.effect("refreshes FIFO recency order when recordEmittedLog increments a repeated key", () =>
-    Effect.gen(function*() {
-      for (const kind of ["console", "javascript"] as const) {
-        const { document, page, realm, state } = yield* withPage()
-        const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
-        const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
-        const emit = (label: string, timestamp: number) => {
-          if (kind === "console") {
-            event("log.entryAdded", {
-              type: "console",
-              level: "info",
-              method: "log",
-              args: [{ type: "string", value: label }],
-              text: label,
-              timestamp,
-              source: { realm: realm.bidi, context: page.bidi }
-            })
-          } else {
-            event("log.entryAdded", {
-              type: "javascript",
-              level: "error",
-              text: `Error: ${label}`,
-              timestamp,
-              source: { realm: realm.bidi, context: page.bidi }
-            })
-          }
-        }
-
-        // Fill up to maxEmittedLogs: "hot" is inserted first, then "cold-1" .. "cold-(max-1)"
-        emit("hot", 1)
-        for (let i = 1; i < State.maxEmittedLogs; i++) emit(`cold-${i}`, i + 1)
-        // Re-emit "hot" with the exact same key (same timestamp), refreshing its recency to newest
-        emit("hot", 1)
-        // One more distinct entry evicts "cold-1" (the oldest untouched key), not "hot"
-        emit("after-hot", State.maxEmittedLogs + 10)
-
-        const bucket = document.emittedLogs[kind]
-        assert.strictEqual(bucket.size, State.maxEmittedLogs)
-        const keys = [...bucket.keys()]
-        assert.isFalse(keys.some((key) => key.includes("cold-1\"")))
-        assert.isTrue(keys[0]!.includes("cold-2\""))
-        assert.isTrue(keys.at(-2)!.includes("hot\""))
-        assert.isTrue(keys.at(-1)!.includes("after-hot\""))
-        assert.strictEqual(bucket.get(keys.at(-2)!)?.count, 2)
-      }
+      assert.deepStrictEqual(reportedLogs(facts), ["msg-0"])
     }))
 
   it.effect("keeps matching same-ms logs on both R1 and R2 across a real navigation commit", () =>
     Effect.gen(function*() {
-      const { document, facts, page, realm, state } = yield* withPage()
+      const { facts, page, realm, state } = yield* withPage()
       const handlers = Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
       const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
       startWorker(handlers, state, "old-worker", realm.bidi)
@@ -4056,8 +4135,6 @@ describe("BidiAdapter state", () => {
       event("log.entryAdded", { ...log, source: { realm: pending.bidi, context: page.bidi } })
       event("log.entryAdded", { ...error, source: { realm: realm.bidi, context: page.bidi } })
       event("log.entryAdded", { ...error, source: { realm: pending.bidi, context: page.bidi } })
-      assert.strictEqual(document.emittedLogs.console.size, 1)
-      assert.strictEqual(document.emittedLogs.javascript.size, 1)
 
       event("browsingContext.navigationCommitted", {
         context: page.bidi,
@@ -4066,10 +4143,7 @@ describe("BidiAdapter state", () => {
         timestamp: 3
       })
       yield* state.buffer.flush
-      assert.strictEqual(document.emittedLogs.console.size, 0)
-      assert.strictEqual(document.emittedLogs.javascript.size, 0)
-      assert.strictEqual(pending.heldRegain.size, 0)
-      assert.strictEqual(pending.regainedLogDedupe.size, 0)
+      assert.strictEqual(pending.heldMessages.size, 0)
       assert.deepStrictEqual({
         consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
           text: fact.message.text,
@@ -5277,7 +5351,7 @@ describe("BidiAdapter state", () => {
         const err = { type: "javascript", level: "error", text: "Error: from-new-doc", timestamp: 3 }
         event("log.entryAdded", { ...log, source: { realm: pending.bidi, context: page.bidi } })
         event("log.entryAdded", { ...err, source: { realm: pending.bidi, context: page.bidi } })
-        assert.isTrue(pending.heldRegain.size > 0, "regain metadata is staged while pending")
+        assert.isTrue(pending.heldMessages.size > 0, "what is held is staged while pending")
 
         event("browsingContext.navigationCommitted", {
           context: page.bidi,
@@ -5286,7 +5360,7 @@ describe("BidiAdapter state", () => {
           timestamp: 4
         })
         yield* state.buffer.flush
-        assert.strictEqual(pending.heldRegain.size, 0, "commit clears regain metadata")
+        assert.strictEqual(pending.heldMessages.size, 0, "commit clears what is held")
         assert.deepStrictEqual({
           consoles: facts.filter((fact) => fact._tag === "ConsoleMessage").map((fact) => ({
             text: fact.message.text,
@@ -11358,8 +11432,7 @@ describe("BidiAdapter state", () => {
         delivered: false,
         held: [],
         workers: new Set(),
-        heldRegain: new Map(),
-        regainedLogDedupe: new Map()
+        heldMessages: new Map()
       }
       state.realms.set(pending.bidi, pending)
       state.realmsById.set(pending.id, pending)
@@ -12907,8 +12980,7 @@ it.effect("retires a Firefox missing realm without a handler error and reclaims 
       aliasIds: new Set(),
       held: [],
       workers: new Set(),
-      heldRegain: new Map(),
-      regainedLogDedupe: new Map()
+      heldMessages: new Map()
     }
     state.realms.set(replacement.bidi, replacement)
     state.realmsById.set(replacement.id, replacement)
@@ -17236,8 +17308,7 @@ describe("BiDi null realm lookup retry", () => {
         delivered: true,
         held: [],
         workers: new Set(),
-        heldRegain: new Map(),
-        regainedLogDedupe: new Map()
+        heldMessages: new Map()
       }
       geometryWorld.state.realms.set(utility.bidi, utility)
       geometryWorld.state.realmsById.set(utility.id, utility)

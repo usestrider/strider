@@ -41,6 +41,7 @@ import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Redacted from "effect/Redacted"
 import * as Result from "effect/Result"
+import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -8029,6 +8030,83 @@ document.getElementById("form").addEventListener("submit", (event) => {
 
       // Stock WebKit refuses history traversal
       if (name !== "WebKit") {
+        // Leaves a page and restores it, and returns once what the browser sends again of it has come
+        const restore = Effect.fnUntraced(function*(page: Page.Page, shownAgain?: string) {
+          const shown = shownAgain === undefined ? undefined : yield* ConsoleMessage.next(page, { text: shownAgain })
+          assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+          if (shown !== undefined) {
+            yield* shown
+          }
+          // What the browser sends again of a restored page comes before what the page does next
+          const after = yield* UncaughtException.next(page)
+          yield* page.evaluateInMainWorld(() => {
+            setTimeout(() => {
+              throw new Error("after")
+            })
+          })
+          yield* after
+        })
+        const visit = Effect.fnUntraced(function*(page: Page.Page, url: string) {
+          const thrown = yield* UncaughtException.next(page)
+          yield* page.goto(url, { waitUntil: "load" })
+          yield* thrown
+        })
+        const reported = Effect.fnUntraced(function*(page: Page.Page) {
+          return {
+            console: (yield* ConsoleMessage.history(page)).entries.map((each) =>
+              each.text
+            ),
+            exceptions: (yield* UncaughtException.history(page)).entries.map((each) => each.message)
+          }
+        })
+
+        it.effect("reports a restored page's logs once, and what it logs as it is shown", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            // The object has changed by the time a restore could send it again
+            const shown = fixtureUrl(
+              origin,
+              `<body><script>const box = { a: 1 }; console.log(box); box.b = 2; console.log("load")
+                onpagehide = () => console.log("hide")
+                onpageshow = (event) => { if (event.persisted) console.log("show") }
+                setTimeout(() => { throw new Error("thrown") }, 0)</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* visit(page, shown)
+              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              yield* restore(page, "show")
+              yield* page.forward({ waitUntil: "load" })
+              yield* restore(page, "show")
+
+              const { console, exceptions } = yield* reported(page)
+              assert.deepStrictEqual(console, [console[0]!, "load", "hide", "show", "hide", "show"])
+              assert.deepStrictEqual(exceptions, ["thrown", "after", "after"])
+            }))
+          }), timeout)
+
+        it.effect("reports nothing again restoring the older of two entries at one URL", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const shown = fixtureUrl(
+              origin,
+              `<body><script>console.log("load"); setTimeout(() => { throw new Error("thrown") }, 0)</script>`
+            )
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* visit(page, shown)
+              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              yield* visit(page, shown)
+              yield* page.back({ waitUntil: "load" })
+              yield* restore(page)
+
+              assert.deepStrictEqual(yield* reported(page), {
+                console: ["load", "load"],
+                exceptions: ["thrown", "thrown", "after"]
+              })
+            }))
+          }), timeout)
+
         it.effect("lists a restored page's frames, nested ones too, as back() and forward() return", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
@@ -8070,9 +8148,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
                   child.url === sameSite
                 )
                 assert.strictEqual(
-                  tree.children.find((child) =>
-                    child.url === direct
-                  )?.children[0]?.url,
+                  tree.children.find((child) => child.url === direct)?.children[0]?.url,
                   deep
                 )
                 const nested = same?.children[0]
@@ -8166,6 +8242,66 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
+        it.effect("lists the iframes a restored cross-site iframe added once the page is restored again", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const inner = fixtureUrl(
+              crossSite,
+              `<script>onpageshow = (e) => {
+                console.log("inner " + e.persisted)
+                if (e.persisted) fetch("https://inner.test/restored").then((r) => r.text()).then(console.log)
+              }</script>`
+            )
+            // Adds its iframe once: on its own load, or on the first restore of the outer one
+            const adds = (who: string, when: string, src: string) =>
+              `<script>onpageshow = (e) => {
+                console.log("${who} " + e.persisted)
+                if (${when} || document.querySelector("iframe")) return
+                const frame = document.createElement("iframe")
+                frame.src = ${JSON.stringify(src)}
+                document.body.append(frame)
+              }</script><p>${who}</p>`
+            const middle = fixtureUrl(origin, adds("middle", "false", inner))
+            const outer = fixtureUrl(crossSite, adds("outer", "!e.persisted", middle))
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.route("https://inner.test/**", () =>
+                Route.fulfill(
+                  HttpServerResponse.text("answered", { headers: { "access-control-allow-origin": "*" } })
+                ))
+              yield* page.goto(fixtureUrl(origin, `<iframe src="${outer}"></iframe>`), { waitUntil: "load" })
+              const added = page.frames.waitFor((tree) =>
+                tree.children[0]?.children[0]?.children.length === 1
+              ).pipe(
+                Deadline.within("1 second")
+              )
+              const heard = (text: string) =>
+                ConsoleMessage.history(page).pipe(
+                  Effect.map((history) =>
+                    history.entries.filter((message) =>
+                      message.text === text
+                    ).length
+                  )
+                )
+              const once = (text: string) =>
+                heard(text).pipe(
+                  Effect.repeat({ until: (count) => count > 0, schedule: Schedule.spaced("10 millis") }),
+                  Effect.andThen(heard(text)),
+                  Deadline.within("1 second")
+                )
+              for (const turn of [1, 2]) {
+                yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+                assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+                yield* added
+                // Logged as the iframe is added, which the first restore does
+                if (turn === 1) assert.strictEqual(yield* once("inner false"), 1)
+              }
+              assert.strictEqual(yield* once("answered"), 1)
+              assert.strictEqual(yield* heard("middle true"), 1)
+              assert.strictEqual(yield* heard("inner true"), 1)
+            }))
+          }), timeout)
+
         it.effect("reports what a frame a restored cross-site frame removed had logged in pageshow", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
@@ -8244,6 +8380,63 @@ document.getElementById("form").addEventListener("submit", (event) => {
             message.text
           ).sort()
         })
+
+        /** Logs, has a frame it adds and removes log, and logs again. */
+        const logsAroundARemovedFrame = (who: string) =>
+          `console.log("${who} before")
+          const frame = document.body.appendChild(document.createElement("iframe"))
+          frame.contentWindow.console.log("${who} gone")
+          frame.remove()
+          console.log("${who} after")`
+
+        const restoredMessages = Effect.fnUntraced(function*(shown: string) {
+          const { origin } = yield* site
+          const page = yield* SharedContext.newPage
+          yield* page.goto(shown, { waitUntil: "load" })
+          yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+          assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+          return (yield* ConsoleMessage.history(page)).entries.map((message) =>
+            message.text
+          )
+        })
+
+        it.effect("reports what a restored page and a frame it adds log in pageshow in order", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const shown = fixtureUrl(
+              origin,
+              `<body><script>onpageshow = (e) => {
+                if (!e.persisted) return
+                ${logsAroundARemovedFrame("main")}
+              }</script>`
+            )
+            assert.deepStrictEqual(yield* Effect.scoped(restoredMessages(shown)), [
+              "main before",
+              "main gone",
+              "main after"
+            ])
+          }), timeout)
+
+        it.effect("reports what a restored page and its frame logged in pagehide in order", () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const logging = (who: string) =>
+              `<body><script>onpagehide = () => {
+              ${logsAroundARemovedFrame(who)}
+            }</script>`
+            const shown = fixtureUrl(
+              origin,
+              `<iframe src="${fixtureUrl(origin, logging("in"))}"></iframe>${logging("main")}`
+            )
+            assert.deepStrictEqual(yield* Effect.scoped(restoredMessages(shown)), [
+              "main before",
+              "main gone",
+              "main after",
+              "in before",
+              "in gone",
+              "in after"
+            ])
+          }), timeout)
 
         it.effect("reports once what frames removed before Strider heard them logged around a restore", () =>
           Effect.gen(function*() {

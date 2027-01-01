@@ -5,7 +5,7 @@
  * pending realms and retains only origin-eligible old realms when no replacement is proved, unless nothing could
  * commit another document, when a pending main realm replaces the old realms in the same document (`regainWindow`)
  * or pending same-origin sandboxes are promoted back into the live document (`reclaimPendingSandboxes`) after
- * reconciling any buffered logs against `document.emittedLogs`.
+ * checking any buffered messages against what the page has reported.
  */
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -32,15 +32,13 @@ import {
   type DisplacedRealm,
   type DocumentEntry,
   doubt,
-  type EmittedLogEntry,
   type HeldCommand,
   type HeldEvent,
   type NavigableEntry,
   type NavigationEntry,
   type PastDocument,
   type RealmEntry,
-  recordEmittedLog,
-  sameWorld,
+  reportMessage,
   settleChallenge,
   type State
 } from "./state.ts"
@@ -203,7 +201,6 @@ export const displaceRealm = (state: State, realm: RealmEntry): boolean => {
     if (state.regainedIds.get(id) === realm) state.regainedIds.delete(id)
   }
   realm.aliasIds.clear()
-  realm.regainedLogDedupe.clear()
   const workers = new Set(realm.workers)
   const displaced: DisplacedRealm = {
     bidi: realm.bidi,
@@ -240,8 +237,7 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
     removed = true
     if (realm.navigable !== undefined) realm.navigable.page.losses++
-    realm.heldRegain.clear()
-    realm.regainedLogDedupe.clear()
+    realm.heldMessages.clear()
     for (const worker of Array.from(realm.workers)) removeRealm(state, worker, reason)
     for (const alias of realm.aliases) {
       if (state.realmAliases.get(alias) === realm) state.realmAliases.delete(alias)
@@ -489,8 +485,6 @@ export const removeNavigable = (
     state.pointerIn.delete(navigable.id)
     state.keysIn.delete(navigable.id)
     if (navigable.document !== undefined) {
-      navigable.document.emittedLogs.console.clear()
-      navigable.document.emittedLogs.javascript.clear()
       endDocumentDisplaced(state, navigable.document, reason)
       for (const realm of Array.from(navigable.document.realms)) removeRealm(state, realm, reason)
       state.documents.delete(navigable.document.id)
@@ -568,7 +562,9 @@ export const commit = (
   origin: string,
   createdBy: Adapter.DocumentCreatedBy,
   navigation: string | undefined,
-  evidence: string
+  evidence: string,
+  /** Whether the document is one restored from the back/forward cache (`DocumentEntry.restored`). */
+  restored?: boolean
 ): DocumentEntry => {
   // Frames a restored page has created already are the committing document's
   const kept = navigable.restoring?.created
@@ -590,9 +586,9 @@ export const commit = (
     startUrl: (navigation === undefined ? undefined : state.navigations.get(navigation)?.url) ?? url,
     generation: 0,
     navigation,
+    restored,
     realms: new Set(),
     displaced: new Set(),
-    emittedLogs: { console: new Map(), javascript: new Map() },
     displacedMain: false,
     hadMainRealm: false,
     interactive: false,
@@ -615,8 +611,6 @@ export const commit = (
     evidence
   })
   if (old !== undefined) {
-    old.emittedLogs.console.clear()
-    old.emittedLogs.javascript.clear()
     state.documents.delete(old.id)
     Deferred.doneUnsafe(old.left, Effect.void)
     const left: PastDocument = { id: old.id, urls: old.urls }
@@ -642,9 +636,33 @@ export const commit = (
   return document
 }
 
+/**
+ * Checks or records what a realm held while pending, as it joins a document: a realm that took a window over drops
+ * what the page has reported. A realm given the same window anew also names no frame for a main-world console message
+ * a dedicated worker may have logged.
+ */
+const reportHeld = (realm: RealmEntry, page: NavigableEntry): void => {
+  if (realm.heldMessages.size === 0) return
+  let write = 0
+  for (const fact of realm.held) {
+    const meta = realm.heldMessages.get(fact)
+    if (
+      meta !== undefined &&
+      !reportMessage(page, meta.kind, meta.key, realm.takenOver === undefined ? undefined : realm.bidi)
+    ) continue
+    realm.held[write++] = realm.takenOver === "regained" && meta?.suppressFrame && fact._tag === "ConsoleMessage" &&
+        Option.isSome(fact.message.frame)
+      ? { ...fact, message: new ConsoleMessage.ConsoleMessage({ ...fact.message, frame: Option.none() }) }
+      : fact
+  }
+  realm.held.length = write
+  realm.heldMessages.clear()
+}
+
 /** Reports a window's realm as its document's, then what it logged while it was pending. */
 export const addWindowRealm = (state: State, realm: RealmEntry, document: DocumentEntry) => {
-  realm.heldRegain.clear()
+  if (document.restored) realm.takenOver ??= "restored"
+  reportHeld(realm, document.navigable.page)
   document.realms.add(realm)
   const { navigable } = document
   if (navigable.page !== navigable) navigable.page.restoring?.frames?.attached(realm.bidi, document.id)
@@ -659,53 +677,6 @@ export const addWindowRealm = (state: State, realm: RealmEntry, document: Docume
     realm.delivered = true
     HostBridge.flush(state, realm)
   })
-}
-
-/**
- * Reconciles facts held while replacement realms were pending for the same document against a snapshot of both
- * independent emitted-log caches (`document.emittedLogs.console` and `document.emittedLogs.javascript`, covering
- * both pre-download cached replays and live overlapping emissions): drops held copies matched by the budget, keeps
- * unmatched copies (clearing `frame` on main-world console messages logged while a dedicated worker was alive on the
- * same origin, and recording each newly emitted held copy in its own cache bucket for any subsequent chained
- * recovery), and transfers remaining budget counts to matching recovered realms' `regainedLogDedupe` so
- * post-recovery replays and late paired copies are dropped once. Both `document.emittedLogs` caches stay intact
- * across recovery; `commit` never calls this and leaves new-document held facts and frames untouched.
- */
-const reconcileRegainedLogs = (document: DocumentEntry, realms: ReadonlyArray<RealmEntry>): void => {
-  if (realms.length === 0) return
-  const budget = new Map<string, EmittedLogEntry>()
-  for (const [key, entry] of document.emittedLogs.console) budget.set(key, { ...entry })
-  for (const [key, entry] of document.emittedLogs.javascript) budget.set(key, { ...entry })
-  for (const realm of realms) {
-    if (realm.heldRegain.size > 0) {
-      let write = 0
-      for (const fact of realm.held) {
-        const meta = realm.heldRegain.get(fact)
-        if (meta !== undefined) {
-          const seen = budget.get(meta.key)
-          if (seen !== undefined && seen.count > 0) {
-            if (seen.count === 1) budget.delete(meta.key)
-            else seen.count--
-            continue
-          }
-          recordEmittedLog(document, meta.kind, realm.origin, realm.world, meta.key)
-        }
-        realm.held[write++] = meta?.suppressFrame && fact._tag === "ConsoleMessage" && Option.isSome(fact.message.frame)
-          ? { ...fact, message: new ConsoleMessage.ConsoleMessage({ ...fact.message, frame: Option.none() }) }
-          : fact
-      }
-      realm.held.length = write
-      realm.heldRegain.clear()
-    }
-  }
-  for (const [key, entry] of budget) {
-    if (entry.count <= 0) continue
-    for (const target of realms) {
-      if (!target.ended && target.origin === entry.origin && sameWorld(target.world, entry.world)) {
-        target.regainedLogDedupe.set(key, (target.regainedLogDedupe.get(key) ?? 0) + entry.count)
-      }
-    }
-  }
 }
 
 /**
@@ -798,8 +769,10 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
     for (const id of displaced.ids) recordRegainedId(id)
   }
   document.displacedMain = false
-  reconcileRegainedLogs(document, realms)
-  for (const realm of realms) addWindowRealm(state, realm, document)
+  for (const realm of realms) {
+    realm.takenOver = "regained"
+    addWindowRealm(state, realm, document)
+  }
   return true
 }
 
@@ -811,8 +784,8 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
  * hold a current-document sandbox in `pendingRealms`; once that conflicting realm ends and no navigation, traversal,
  * restoration (or restoration/navigation command ambiguity), command, or early document request remains active,
  * Firefox keeps reusing the live sandbox without sending another `script.realmCreated`, so reclaiming it here
- * prevents `Evaluation.realm` from looping on `DocumentReplaced`. Held console and javascript logs are reconciled
- * against `document.emittedLogs` before announcement (`reconcileRegainedLogs`). `navigationAmbiguous` persists
+ * prevents `Evaluation.realm` from looping on `DocumentReplaced`. A promoted realm's held messages are checked
+ * against what the page has reported, as a regained window's are. `navigationAmbiguous` persists
  * after an interrupted or generic-error `navigate`/`reload` command whose navigation is held by neither `navigations`
  * nor `commandNavigations` (a reply-bound command already blocks reclamation via `commandNavigations` until its bound
  * navigation resolves) and clears only on an observed `commit` or `removeNavigable`. A failed or aborted navigation's
@@ -863,8 +836,10 @@ export const reclaimPendingSandboxes = (state: State, navigable: NavigableEntry)
     }
   }
   navigable.pendingRealms.length = write
-  reconcileRegainedLogs(document, promoted)
-  for (const realm of promoted) addWindowRealm(state, realm, document)
+  for (const realm of promoted) {
+    realm.takenOver = "regained"
+    addWindowRealm(state, realm, document)
+  }
   return promoted.length > 0
 }
 
@@ -1201,7 +1176,15 @@ const addFrames = (
   held: ReadonlyArray<HeldEvent>,
   ended: ReadonlySet<string>
 ) => {
+  // A frame not held yet counts as restored with the page. One a restored frame has just added can be among them, which
+  // does no harm: its context id is new, so the page has reported nothing of it
+  const known = new Set(state.navigables.keys())
   for (const child of tree?.result.contexts[0]?.children ?? []) addTree(state, child, true, navigable.bidi, ended)
+  for (const [context, frame] of state.navigables) {
+    if (!known.has(context) && frame.document) {
+      frame.document.restored = true
+    }
+  }
   RestoredEvents.applyRestored(state, navigable, held, tree)
   const frames: Array<string> = []
   const visit = (parent: NavigableEntry) => {

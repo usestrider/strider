@@ -858,6 +858,73 @@ for (const [name, backend] of backends) {
           assert.deepStrictEqual(result, { alone: "worker reply", afterContext: "worker reply" })
         }), 60_000)
 
+      it.effect(
+        "resolves a socket's URL with a script route as the browser does without one",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            const page = yield* Browser.newPage()
+            // The form takes the place of `document.baseURI`, and the page's `Node` that of the DOM's
+            const html = `<script>function Node(value) { this.value = value }</script>
+            <base href="/deep/er/"><form name="baseURI"></form>
+            <iframe srcdoc="<p>srcdoc</p>"></iframe><iframe></iframe>`
+            const url = `${origin}/fixture?html=${encodeURIComponent(html)}`
+            // Each socket's URL, or the name of what its constructor threw, in the page and its two frames
+            const read = page.evaluateInMainWorld(() =>
+              [window, ...Array.from(document.querySelectorAll("iframe"), (frame) => frame.contentWindow!)].map((
+                realm: any
+              ) => ({
+                native: String(realm.WebSocket).includes("[native code]"),
+                urls: ["socket", "/socket", "http://["].map((input) => {
+                  try {
+                    const socket = new realm.WebSocket(input)
+                    socket.close()
+                    return socket.url as string
+                  } catch (error) {
+                    return (error as Error).name
+                  }
+                })
+              }))
+            )
+            yield* page.goto(url, { waitUntil: "load" })
+            const without = yield* read
+            const socket = origin.replace("http:", "ws:")
+            const options = {
+              implementation: "script",
+              ...(name === "WebKit" ? { timing: "bestEffort" as const } : {})
+            } as const
+            yield* page.routeWebSocket(`${socket}/socket`, (connection) => connection.open({}), options)
+            const all = yield* page.routeWebSocket("**", (connection) => connection.open({}), options)
+            const routed = yield* read
+            assert.deepStrictEqual(routed.map((realm) => realm.native), [false, false, false])
+            assert.deepStrictEqual(
+              routed.map((realm) => realm.urls),
+              // Firefox's own constructor ignores `<base href>`; a routed socket follows the standard
+              without.map((realm) =>
+                name === "Firefox" ? [`${socket}/deep/er/socket`, ...realm.urls.slice(1)] : realm.urls
+              )
+            )
+            assert.deepStrictEqual(routed[0]!.urls, [`${socket}/deep/er/socket`, `${socket}/socket`, "SyntaxError"])
+            yield* all.remove
+            // Only /socket is intercepted now. The browser must get the /deep/er/socket address the shim checked,
+            // even if it ignores the base or the page changes it while the browser reads the protocols.
+            const passed = yield* page.evaluateInMainWorld(() => {
+              const first = new WebSocket("socket")
+              first.close()
+              const second = new WebSocket("socket", [{
+                toString() {
+                  document.querySelector("base")!.remove()
+                  return "chat"
+                }
+              } as any])
+              second.close()
+              return [first.url, second.url]
+            })
+            assert.deepStrictEqual(passed, [`${socket}/deep/er/socket`, `${socket}/deep/er/socket`])
+          }),
+        60_000
+      )
+
       it.effect("routes first-script sockets with only a page registration", () =>
         Effect.gen(function*() {
           const served = yield* site
