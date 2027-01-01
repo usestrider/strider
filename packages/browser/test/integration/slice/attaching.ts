@@ -632,6 +632,9 @@ export const attaching = (
                 const url = fixtureUrl(origin, "<h1>Popup</h1>")
                 const opener = fixtureUrl(origin, `<a target="_blank" rel="opener" href="${url}">Open</a>`)
                 for (const context of [yield* browser.defaultContext.control, yield* Browser.newContext()]) {
+                  // The popup waits for its context's routes, so one sees its first document
+                  const routed = yield* context.route(url, () =>
+                    Route.continue)
                   const page = yield* context.newPage
                   yield* page.goto(opener, { waitUntil: "load" })
                   yield* page.activate
@@ -643,11 +646,12 @@ export const attaching = (
                     }, url),
                     page.getByRole("link", { name: "Open" }).click()
                   ]
-                  for (const step of open) {
+                  for (const [index, step] of open.entries()) {
                     const opened = yield* Popup.next(page)
                     yield* step.pipe(Deadline.within("5 seconds"))
                     const popup = yield* (yield* opened.pipe(Deadline.within("5 seconds"))).control
                     yield* popup.getByRole("heading").pipe(Expect.toHaveText("Popup"), Deadline.within("5 seconds"))
+                    assert.strictEqual(yield* routed.hits, index + 1)
                     assert.strictEqual(
                       yield* page.evaluateInMainWorld(() =>
                         1 + 1

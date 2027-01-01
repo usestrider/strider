@@ -376,7 +376,7 @@ export interface UserContext extends ObservedUserContext {
    *
    * On an attached Chromium, a `noopener` popup, as a `target="_blank"` link opens by default, and a tab that opens
    * by itself aren't paused as they open, so their first requests can pass the route. A popup that can access its
-   * opener waits for it.
+   * opener waits until the route is in place.
    *
    * On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the
    * page's script starts as that dialog returns, such as a `fetch` right after `alert`. Requests that start later
