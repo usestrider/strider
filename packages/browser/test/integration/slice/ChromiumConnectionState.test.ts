@@ -2,7 +2,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline } from "@usestrider/browser"
+import { Browser, Deadline, Dialog } from "@usestrider/browser"
 import { Debugger, Runtime, Target } from "@usestrider/browser/cdp"
 import { Chromium } from "@usestrider/browser/chromium"
 import { CdpConnection, Protocol, Transport } from "@usestrider/browser/protocol"
@@ -30,6 +30,11 @@ connectionState(
 
 const dedicatedWorkerFixture = (url: string, port: number): string | undefined => {
   switch (url) {
+    case "/dialog-worker":
+      return "<script>new Worker('/inner.js').onmessage = () => setTimeout(() => alert('x'), 100)</script>"
+    // Leaves itself once its worker runs, so it's cached with no client attached
+    case "/cached-worker":
+      return "<script>onload = () => new Worker('/inner.js').onmessage = () => setTimeout(() => { location.href = '/plain' }, 100)</script>"
     case "/clock-worker":
       return "<script>new Worker('/inner.js').onmessage = () => { document.title = 'ready' }</script>"
     case "/nested-workers":
@@ -618,6 +623,12 @@ describe("connecting to a Chromium that has a service worker", () => {
   }
 })
 
+/** Another client of a browser already running, whose page has no worker but the ones it opens itself. */
+const client = (endpoint: string) =>
+  Layer.build(
+    Chromium.layerConnect(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
+  ).pipe(Effect.map(Context.get(Browser.Browser)), Effect.timeout("3 seconds"))
+
 /** Opens a page with no client attached, then connects once its workers have run. */
 const connectedTo = Effect.fnUntraced(function*(path: string) {
   const origin = yield* serve
@@ -677,6 +688,70 @@ describe("connecting to a Chromium that has a dedicated worker", () => {
           pages.map((page) => page.workers.waitFor((workers) => workers.length === 1))
         ).pipe(Effect.map((workers) => workers[0]!), Deadline.within("3 seconds"))
         assert.strictEqual(yield* worker.evaluate(() => new Date().getUTCFullYear()), 2020)
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    60_000
+  )
+
+  it.live(
+    "a page with a dialog open and a worker connects at once, and lists the worker once the dialog closes",
+    () =>
+      Effect.gen(function*() {
+        const origin = yield* serve
+        const { endpoint } = yield* startable.start
+        const first = yield* client(endpoint)
+        const loaded = yield* (yield* first.defaultContext.control).newPage
+        const opened = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
+        yield* Dialog.handle(loaded, (dialog) =>
+          Deferred.succeed(opened, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.andThen(Dialog.acceptAll(dialog))
+          ))
+        yield* loaded.goto(`${origin}/dialog-worker`, { waitUntil: "load" })
+        yield* Deferred.await(opened).pipe(Effect.timeout("5 seconds"))
+        const context = yield* (yield* client(endpoint)).defaultContext.control
+        // The blank startup tab has no worker and reads at once
+        const pages = yield* Effect.forEach(yield* context.pages, (page) => page.control)
+        const errors = yield* Effect.forEach(pages, (page) =>
+          page.workers.waitFor((workers) =>
+            workers.length === 1
+          ).pipe(Deadline.within("1 second"), Effect.flip), { concurrency: "unbounded" })
+        assert.isTrue(
+          errors.some((error) =>
+            /dialog/.test(error.message)
+          ),
+          errors.map(String).join("\n")
+        )
+        yield* Deferred.succeed(release, undefined)
+        const listed = yield* Effect.forEach(pages, (page) => page.workers.pipe(Deadline.within("5 seconds")))
+        assert.deepStrictEqual(listed.flat().map((worker) => new URL(String(worker.url)).pathname), ["/inner.js"])
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    60_000
+  )
+
+  it.live(
+    "a page whose worker belongs to a document in the back/forward cache lists none",
+    () =>
+      Effect.gen(function*() {
+        const origin = yield* serve
+        const { endpoint } = yield* startable.start
+        yield* Effect.promise(async () => {
+          await fetch(`${endpoint}/json/new?${encodeURIComponent(`${origin}/cached-worker`)}`, { method: "PUT" })
+          for (;;) {
+            const targets = await fetch(`${endpoint}/json/list`).then((response) => response.json())
+            if (targets.some((target: { url: string }) => target.url === `${origin}/plain`)) return
+            await new Promise((resolve) => setTimeout(resolve, 20))
+          }
+        }).pipe(Effect.timeout("10 seconds"))
+        const [{ targetInfos }] = yield* raw(endpoint, [{ method: "Target.getTargets", params: { filter: [{}] } }])
+        assert.isTrue(
+          targetInfos.some((target: { type: string }) => target.type === "worker"),
+          "the cached document keeps its worker"
+        )
+        const context = yield* (yield* client(endpoint)).defaultContext.control
+        const pages = yield* Effect.forEach(yield* context.pages, (page) => page.control)
+        const listed = yield* Effect.forEach(pages, (page) => page.workers.pipe(Deadline.within("3 seconds")))
+        assert.deepStrictEqual(listed.flat(), [])
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     60_000
   )
