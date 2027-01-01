@@ -218,6 +218,8 @@ describe("Firefox capture during document replacement", () => {
               }
               assert.deepStrictEqual(painted(yield* resized(570, 40, "png")), { rows: 40, painted: 20 })
               assert.deepStrictEqual(painted(yield* resized(700, 100, "png")), { rows: 100, painted: 100 })
+              // Shrinking leaves half a pixel on the page, which the image keeps as one row.
+              assert.deepStrictEqual(painted(yield* resized(570, 20, "png", 569.5)), { rows: 20, painted: 1 })
               // Only half a pixel was on the page when measured, but Firefox can now capture all 40 rows.
               assert.deepStrictEqual(painted(yield* resized(700, 40, "png", 599.5)), { rows: 40, painted: 40 })
               // Shrunk to above the clip, Firefox refuses it, as it misses the document
