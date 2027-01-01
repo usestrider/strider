@@ -388,6 +388,14 @@ export type Source = typeof Source.Type
  * lost, as it can't be told from a cut stack frame: `console.log([new Error("boom\n    at " + "x".repeat(200))])` reads
  * `[Error: boom]`.
  *
+ * Some messages logged from a `pagehide` handler aren't reported:
+ *
+ * - when the page closes, all of them on Firefox and WebKit, and those of its iframes on Chromium
+ * - when the page navigates, all of them on Chromium, unless `page.back()` restores the page
+ * - when the page reloads, all of them on Chromium, and those of its cross-site iframes on Firefox
+ * - when an iframe navigates, those of a cross-site iframe on Chromium
+ * - when an iframe is removed, those of a cross-site iframe on Firefox.
+ *
  * **Example** (How long after navigating a page logged an error)
  *
  * ```ts import.meta.vitest

@@ -64,6 +64,7 @@ import {
   cachesFetches,
   continueSendsCurrentCookies,
   fullySupports,
+  iframesWithOwnRun,
   preflightRouted,
   responseRouteInFlight,
   screenFollowsViewport,
@@ -4493,28 +4494,52 @@ export const declarations = (
           const { origin } = yield* site
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
-            const ownRun = yield* fullySupports("initScripts.reusedWindow")
+            const ownRun = iframesWithOwnRun[name] ?? ["plain", "early"]
+            assert.strictEqual(
+              yield* status("initScripts.reusedWindow"),
+              iframesWithOwnRun[name] === undefined ? "supported" : "partial"
+            )
             // Each run records the URL it read on the window, which a same-origin first document keeps from the
             // frame's initial blank one, and marks the document it ran in, which is the loaded document's own
             yield* page.addInitScript({
               source: "(window.initRuns ??= []).push(document.URL); document.initRan = true"
             })
-            const child =
-              `<script>parent.postMessage(JSON.stringify({ url: location.href, runs: window.initRuns ?? [], ran: document.initRan === true }), '*')</script>`
-            const [report] = (yield* run(
+            const child = (frame: string) =>
+              fixtureUrl(
+                origin,
+                `<script>parent.postMessage(JSON.stringify({ frame: '${frame}', url: location.href, runs: window.initRuns ?? [], ran: document.initRan === true }), '*')</script>`
+              )
+            // The early frame's window is read in the script that appends it, so it can't have loaded yet
+            const reports = (yield* run(
               page,
               origin,
-              `await new Promise((resolve) => { if (messages.length >= 1) return resolve(); addEventListener('message', () => resolve()) }); return window.messages`,
+              `await new Promise((resolve) => { const done = () => { if (messages.length >= 2) resolve() }; done(); addEventListener('message', done) }); return window.messages`,
               `<script>window.messages = []; addEventListener('message', (e) => messages.push(e.data))</script><iframe src="${
-                fixtureUrl(origin, child)
-              }"></iframe>`
-            )) as [string]
-            const { ran, runs, url } = JSON.parse(report) as { url: string; runs: Array<string>; ran: boolean }
-            assert.isNotEmpty(runs, "the script ran in the frame's window")
-            // Where the loaded document keeps its initial blank window and the backend runs the script only in a
-            // new one, the run it has is the blank document's
-            if (ownRun) {
-              assert.deepStrictEqual({ lastRun: runs.at(-1), ran }, { lastRun: url, ran: true }, JSON.stringify(runs))
+                child("plain")
+              }"></iframe><script>const early = document.createElement('iframe'); early.src = ${
+                JSON.stringify(child("early"))
+              }; document.body.append(early); early.contentWindow</script>`
+            )) as Array<string>
+            const frames = reports.map((report) =>
+              JSON.parse(report) as { frame: "plain" | "early"; url: string; runs: Array<string>; ran: boolean }
+            )
+            assert.sameMembers(
+              frames.map(({ frame }) =>
+                frame
+              ),
+              ["plain", "early"]
+            )
+            for (const { frame, ran, runs, url } of frames) {
+              assert.isNotEmpty(runs, `the script ran in the ${frame} frame's window`)
+              // Where the loaded document keeps its initial blank window and the backend runs the script only in
+              // a new one, the run it has is the blank document's
+              if (ownRun.includes(frame)) {
+                assert.deepStrictEqual(
+                  { lastRun: runs.at(-1), ran },
+                  { lastRun: url, ran: true },
+                  `${frame}: ${JSON.stringify(runs)}`
+                )
+              }
             }
           }))
         }), timeout)
