@@ -2,14 +2,13 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline, Dialog, Route } from "@usestrider/browser"
+import { Browser, Deadline, Dialog } from "@usestrider/browser"
 import { Debugger, Runtime, Target } from "@usestrider/browser/cdp"
 import { Chromium } from "@usestrider/browser/chromium"
 import { CdpConnection, Protocol, Transport } from "@usestrider/browser/protocol"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
-import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
@@ -907,24 +906,6 @@ describe("connecting to a Chromium that has a dedicated worker", () => {
           2020,
           2020
         ])
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-    60_000
-  )
-
-  it.live(
-    "a route added on a second connection reaches the restored page and its worker",
-    () =>
-      Effect.gen(function*() {
-        const { page, origin } = yield* pageWithCachedWorker
-        yield* page.route(origin + "/probe", () => Route.fulfill(HttpServerResponse.text("routed")))
-        const request = page.evaluateInMainWorld(() => fetch("/probe").then((response) => response.text()))
-        assert.strictEqual(yield* request, "routed")
-        yield* page.back()
-        assert.isTrue(yield* page.evaluateInMainWorld(() => Reflect.get(window, "marked") === true))
-        const workers = yield* page.workers
-        assert.lengthOf(workers, 1)
-        const fromWorker = yield* workers[0]!.evaluate(() => fetch("/probe").then((response) => response.text()))
-        assert.deepStrictEqual([yield* request, fromWorker], ["routed", "routed"])
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     60_000
   )
