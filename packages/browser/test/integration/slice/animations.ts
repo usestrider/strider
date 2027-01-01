@@ -4,8 +4,8 @@
  * one paused at a playback rate of 0 left alone, and an element captured where its animation leaves it.
  */
 import { assert } from "@effect/vitest"
-import { Deadline, Expect } from "@usestrider/browser"
 import type { Browser, Page } from "@usestrider/browser"
+import { Deadline, Expect } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import { pngRegion } from "../../pngRegion.ts"
 import { site } from "../adapter/harness.ts"

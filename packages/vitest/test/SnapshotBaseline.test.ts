@@ -41,18 +41,19 @@ const harness = (info = { protocol: "cdp", product: "Chrome/155.0" }) => {
     attach: (artifact) => Effect.sync(() => attached.push((artifact as { screenshot: string }).screenshot))
   }
   const browser = { info } as unknown as Browser.Browser
-  const provide = (update: SnapshotBaseline.Update) =>
-  <A, E>(
-    effect: Effect.Effect<A, E, Browser.Browser | TestRun.TestRun>
-  ) =>
-    effect.pipe(
-      Effect.provideService(Browser.Browser, browser),
-      Effect.provideService(TestRun.TestRun, testRun),
-      Effect.provideService(SnapshotBaseline.CurrentSettings, {
-        update,
-        outputDirectory: join(directory, "results")
-      })
-    )
+  const provide =
+    (update: SnapshotBaseline.Update) =>
+    <A, E>(
+      effect: Effect.Effect<A, E, Browser.Browser | TestRun.TestRun>
+    ) =>
+      effect.pipe(
+        Effect.provideService(Browser.Browser, browser),
+        Effect.provideService(TestRun.TestRun, testRun),
+        Effect.provideService(SnapshotBaseline.CurrentSettings, {
+          update,
+          outputDirectory: join(directory, "results")
+        })
+      )
   const baselineOf = (stem: string, extension: string) =>
     join(directory, "__baselines__", "invoice.test.ts", `${stem}-chromium-${process.platform}.${extension}`)
   return { attached, baselineOf, directory, provide }

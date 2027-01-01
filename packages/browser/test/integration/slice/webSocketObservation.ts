@@ -24,8 +24,7 @@ import { supports } from "./capabilities.ts"
 const timeout = 60_000
 
 /** A page that opens a socket to `path` once told to, and sends `message` once it is open and released. */
-const opener = (path: string, message: string) =>
-  `<title>socket</title><script>
+const opener = (path: string, message: string) => `<title>socket</title><script>
     window.released = new Promise((resolve) => { window.release = resolve });
     window.closed = new Promise((resolve) => { window.markClosed = resolve });
     window.connect = (size) => {
@@ -622,16 +621,16 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             waitUntil: "load"
           })
           // Only the script's report omits it; the browser's carries it whole
-          const opened = yield* NetworkConnection.next(page, { kind: "webSocket" }, (connection) =>
-            Effect.succeed(connection.observedBy === "script"))
+          const opened = yield* NetworkConnection.next(
+            page,
+            { kind: "webSocket" },
+            (connection) => Effect.succeed(connection.observedBy === "script")
+          )
           const size = 1024 * 1024 + 1
-          yield* page.evaluateInMainWorld((size) =>
-            (window as any).connect(size), size)
+          yield* page.evaluateInMainWorld((size) => (window as any).connect(size), size)
           const connection = yield* opened
           const frames = yield* connection.frames
-          yield* page.evaluateInMainWorld(() =>
-            (window as any).release()
-          )
+          yield* page.evaluateInMainWorld(() => (window as any).release())
           const [frame] = yield* frames.pipe(Stream.take(1), Stream.runCollect)
           assert.deepStrictEqual([frame!.direction, frame!.payload], ["sent", { _tag: "Omitted", size }])
         }), timeout)

@@ -324,15 +324,18 @@ describe("Chromium video writer", () => {
             startupWindow: true,
             executablePath: chromium.executable
           })
-          return yield* CdpAdapter.connect({
-            ...transport,
-            send: Effect.fnUntraced(function*(message: string) {
-              const command = JSON.parse(message)
-              if (command.method === "Page.screencastFrameAck") acknowledgements++
-              if (command.method === "Page.stopScreencast") stops++
-              yield* transport.send(message)
-            })
-          }, { sink, ownership: "launched" }).pipe(Effect.provideService(VideoWriter.VideoWriter, writer))
+          return yield* CdpAdapter.connect(
+            {
+              ...transport,
+              send: Effect.fnUntraced(function*(message: string) {
+                const command = JSON.parse(message)
+                if (command.method === "Page.screencastFrameAck") acknowledgements++
+                if (command.method === "Page.stopScreencast") stops++
+                yield* transport.send(message)
+              })
+            },
+            { sink, ownership: "launched" }
+          ).pipe(Effect.provideService(VideoWriter.VideoWriter, writer))
         }))
         yield* Effect.gen(function*() {
           const page = yield* Browser.newPage()

@@ -147,9 +147,12 @@ it.effect("a restored observation acknowledges lifecycle reports even for socket
         for (let i = 0; i < 64; i++) {
           const payload = JSON.stringify({ token: bridge.token, type: "socketClosed", id: String(i) })
           assert.isTrue(
-            bridge.receive(realm, Effect.succeed(payload), { _tag: "Frame", page: target.id, frame: target.id }, {
-              isAlive: () => true
-            })
+            bridge.receive(
+              realm,
+              Effect.succeed(payload),
+              { _tag: "Frame", page: target.id, frame: target.id },
+              { isAlive: () => true }
+            )
           )
         }
         yield* settle

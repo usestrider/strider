@@ -47,9 +47,9 @@ it("failing navigation probe retained", async () => {
     yield* Fiber.interrupt(waiting)
   }))
   await Effect.runPromise(reached("COMMIT_DOCUMENT", Option.none(), Option.none(), "commit"))
-  modelFact({ _tag: "DocumentReadiness", document: "READY_DOCUMENT", readiness: "complete" }, {
-    documents: new Map([["READY_DOCUMENT", {}]]),
-    navigables: []
-  })
+  modelFact(
+    { _tag: "DocumentReadiness", document: "READY_DOCUMENT", readiness: "complete" },
+    { documents: new Map([["READY_DOCUMENT", {}]]), navigables: [] }
+  )
   expect(false).toBe(true)
 })

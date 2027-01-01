@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs"
 import type * as Fs from "node:fs"
+import { readFileSync } from "node:fs"
 import { assert, it, vi } from "vitest"
 import { members } from "./integration/groupProbe.ts"
 

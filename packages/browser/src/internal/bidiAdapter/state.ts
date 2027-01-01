@@ -1071,43 +1071,44 @@ export const certainEnd = (state: State, page: NavigableEntry): Effect.Effect<L1
  * the page's prompt. While a close or context removal is on its way, it waits to learn whether it succeeds. A missed
  * deadline stays as it is.
  */
-export const reportingGone = (
-  state: State,
-  page: NavigableEntry,
-  own: boolean,
-  document?: L1Target.DocumentId
-) =>
-<A, R>(effect: Effect.Effect<A, Adapter.AdapterError, R>): Effect.Effect<A, Adapter.AdapterError, R> =>
-  Effect.catch(effect, (failure) => {
-    if (failure.reason._tag !== "Protocol") return Effect.fail(failure)
-    const error = failure.reason.error
-    const gone = (reason: L1Target.CloseReason) => Kit.gone({ _tag: "Page", id: page.id }, reason)
-    const targetGone = Kit.isTargetGone(error) ||
-      (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame")
-    if (!targetGone && error.reason._tag !== "Rejected") return Effect.fail(failure)
-    if (targetGone) {
-      if (own) {
-        return Effect.fail(gone(
-          state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error) ?? closingReason(state, page) ??
-            new L1Target.PageClosed({ by: "script" })
+export const reportingGone =
+  (
+    state: State,
+    page: NavigableEntry,
+    own: boolean,
+    document?: L1Target.DocumentId
+  ) =>
+  <A, R>(effect: Effect.Effect<A, Adapter.AdapterError, R>): Effect.Effect<A, Adapter.AdapterError, R> =>
+    Effect.catch(effect, (failure) => {
+      if (failure.reason._tag !== "Protocol") return Effect.fail(failure)
+      const error = failure.reason.error
+      const gone = (reason: L1Target.CloseReason) => Kit.gone({ _tag: "Page", id: page.id }, reason)
+      const targetGone = Kit.isTargetGone(error) ||
+        (error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame")
+      if (!targetGone && error.reason._tag !== "Rejected") return Effect.fail(failure)
+      if (targetGone) {
+        if (own) {
+          return Effect.fail(gone(
+            state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error) ?? closingReason(state, page) ??
+              new L1Target.PageClosed({ by: "script" })
+          ))
+        }
+        if (
+          error.reason._tag === "SessionEnded" &&
+          (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
+        ) {
+          return Effect.fail(gone(state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error)!))
+        }
+      }
+      return Effect.flatMap(certainEnd(state, page), (certain) =>
+        Effect.fail(
+          certain !== undefined
+            ? gone(certain)
+            : targetGone && document !== undefined
+            ? Kit.gone({ _tag: "Document", id: document }, new L1Target.DocumentReplaced({}))
+            : failure
         ))
-      }
-      if (
-        error.reason._tag === "SessionEnded" &&
-        (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
-      ) {
-        return Effect.fail(gone(state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error)!))
-      }
-    }
-    return Effect.flatMap(certainEnd(state, page), (certain) =>
-      Effect.fail(
-        certain !== undefined
-          ? gone(certain)
-          : targetGone && document !== undefined
-          ? Kit.gone({ _tag: "Document", id: document }, new L1Target.DocumentReplaced({}))
-          : failure
-      ))
-  })
+    })
 
 /** Held while a context's removal is on its way to Firefox. */
 export const contextLock = (context: ContextEntry) => context.lifecycleLock ??= Semaphore.makeUnsafe(1)

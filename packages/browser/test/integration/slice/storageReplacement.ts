@@ -468,14 +468,14 @@ export const storageReplacement = (name: string, backend: Layer.Layer<Browser.Br
             yield* live.goto(origin, { waitUntil: "load" })
             assert.isNull(yield* live.evaluateInMainWorld(() => localStorage.getItem("initial")))
             assert.lengthOf(yield* imported.cookies.list, 0)
-            yield* live.route("http://unvisited.example/private/**", () =>
-              Route.fulfill(HttpServerResponse.text("<!DOCTYPE html>", { contentType: "text/html" })))
+            yield* live.route(
+              "http://unvisited.example/private/**",
+              () => Route.fulfill(HttpServerResponse.text("<!DOCTYPE html>", { contentType: "text/html" }))
+            )
             yield* live.goto("http://unvisited.example/private/check", { waitUntil: "load" })
             assert.lengthOf(yield* imported.cookies.list, 0)
             assert.equal(
-              yield* page.evaluateInMainWorld(() =>
-                localStorage.getItem("initial")
-              ),
+              yield* page.evaluateInMainWorld(() => localStorage.getItem("initial")),
               "kept"
             )
             assert.lengthOf(yield* sibling.cookies.list, 1)

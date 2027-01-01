@@ -179,9 +179,11 @@ describe("Session closed-page cleanup", () => {
         })
         Object.defineProperty(page, "snapshot", { value: () => Effect.succeed(snapshot) })
         if (discoverContextPages) yield* session.name(page, "remote")
-        else {yield* session.toolkit.handle("control", { tab: String(page.id), name: "remote" }).pipe(
+        else {
+          yield* session.toolkit.handle("control", { tab: String(page.id), name: "remote" }).pipe(
             Effect.flatMap(Stream.runDrain)
-          )}
+          )
+        }
         yield* session.rename("remote", "renamed")
         yield* session.toolkit.handle("snapshot", { page: "renamed" }).pipe(Effect.flatMap(Stream.runDrain))
         assert.isTrue(Option.isSome(session.latest("renamed")))
@@ -195,9 +197,11 @@ describe("Session closed-page cleanup", () => {
         assert.deepStrictEqual(yield* session.pages, [])
         const replacement = yield* context.newPage
         if (discoverContextPages) yield* session.name(replacement, "renamed")
-        else {yield* session.toolkit.handle("control", { tab: String(replacement.id), name: "renamed" }).pipe(
+        else {
+          yield* session.toolkit.handle("control", { tab: String(replacement.id), name: "renamed" }).pipe(
             Effect.flatMap(Stream.runDrain)
-          )}
+          )
+        }
         assert.strictEqual((yield* session.keptPage("renamed")).id, replacement.id)
         if (!discoverContextPages) {
           yield* session.toolkit.handle("release", { page: "renamed" }).pipe(Effect.flatMap(Stream.runDrain))

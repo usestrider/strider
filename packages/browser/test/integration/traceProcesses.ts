@@ -8,8 +8,8 @@ import { processCapture } from "./nativeInputProcess.ts"
 import { settings as stallProbe, watch as watchStall } from "./stallProbe.ts"
 import { pipeObserver } from "./tracePipe.ts"
 import { stderrText } from "./traceStderr.ts"
-import { prepareChild } from "./traceTransfer.ts"
 import type { SpawnOptions } from "./traceTransfer.ts"
+import { prepareChild } from "./traceTransfer.ts"
 
 const patched = Symbol.for("strider.integration.processObserver")
 // Node's spawn, execFile and fork all reach this method; it is absent from @types/node's public surface.

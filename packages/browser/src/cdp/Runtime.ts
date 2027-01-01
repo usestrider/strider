@@ -2533,11 +2533,10 @@ export const callFunctionOn: Protocol.CommandDef<"Runtime.callFunctionOn", CallF
     {
       status: "stable",
       createsResource: true,
-      release: [{ method: "Runtime.releaseObject", param: "objectId", from: "/result/objectId" }, {
-        method: "Runtime.releaseObject",
-        param: "objectId",
-        from: "/exceptionDetails/exception/objectId"
-      }]
+      release: [
+        { method: "Runtime.releaseObject", param: "objectId", from: "/result/objectId" },
+        { method: "Runtime.releaseObject", param: "objectId", from: "/exceptionDetails/exception/objectId" }
+      ]
     }
   )
 
@@ -2620,11 +2619,10 @@ export const evaluate: Protocol.CommandDef<"Runtime.evaluate", EvaluateParams, E
     {
       status: "stable",
       createsResource: true,
-      release: [{ method: "Runtime.releaseObject", param: "objectId", from: "/result/objectId" }, {
-        method: "Runtime.releaseObject",
-        param: "objectId",
-        from: "/exceptionDetails/exception/objectId"
-      }]
+      release: [
+        { method: "Runtime.releaseObject", param: "objectId", from: "/result/objectId" },
+        { method: "Runtime.releaseObject", param: "objectId", from: "/exceptionDetails/exception/objectId" }
+      ]
     }
   )
 

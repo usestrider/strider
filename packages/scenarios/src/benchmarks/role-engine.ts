@@ -13,14 +13,14 @@ const focusable = (disabled: boolean, hoisted: boolean) => `
   const focusable = (element) => {
     const tag = element.localName;
     if (${
-  disabled ? "(DISABLABLE_TAGS.has(tag) || tag.includes(\"-\")) && " : ""
-}element.matches(":disabled")) return false;
+      disabled ? "(DISABLABLE_TAGS.has(tag) || tag.includes(\"-\")) && " : ""
+    }element.matches(":disabled")) return false;
     const tabindex = element.getAttribute("tabindex");
     return (tabindex !== null && HTML_INTEGER_PREFIX.test(tabindex)) ||
       ((tag === "a" || tag === "area") && element.hasAttribute("href")) ||
       ${
-  hoisted ? "NATIVE_FOCUSABLE_TAGS.has(tag)" : "[\"button\", \"details\", \"select\", \"textarea\"].includes(tag)"
-} ||
+        hoisted ? "NATIVE_FOCUSABLE_TAGS.has(tag)" : "[\"button\", \"details\", \"select\", \"textarea\"].includes(tag)"
+      } ||
       (element instanceof HTMLInputElement && element.type !== "hidden") ||
       (element instanceof HTMLElement && element.isContentEditable);
   };

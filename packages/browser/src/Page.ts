@@ -2237,9 +2237,10 @@ export interface Page extends ReadonlyPage {
    *
    * const installHooks = Effect.fn("installHooks")(function*(page: Page.Page) {
    *   const helper = yield* page.addInitScript({ source: "window.__hooks = []" })
-   *   yield* page.addInitScript({ source: "window.__hooks.push('ready')" }, {
-   *     after: [helper]
-   *   })
+   *   yield* page.addInitScript(
+   *     { source: "window.__hooks.push('ready')" },
+   *     { after: [helper] }
+   *   )
    * })
    * ```
    */

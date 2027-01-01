@@ -1758,12 +1758,16 @@ export const restoreWorkers = (
         if (left() || target.ended) return
         // Reissuing auto-attach on a page also reattaches workers of other cached documents. Attach the
         // remembered targets through their original parent instead. A worker can close during the restore.
-        yield* Effect.forEach(byParent.get(target.targetId) ?? [], (targetId) =>
-          Effect.suspend(() =>
-            left() || state.targetsById.has(targetId) || !state.workerOwners.has(targetId)
-              ? Effect.void
-              : Target.attachToTarget({ targetId, flatten: true }).pipe(Protocol.on(target.session), Effect.ignore)
-          ), { concurrency: "unbounded", discard: true })
+        yield* Effect.forEach(
+          byParent.get(target.targetId) ?? [],
+          (targetId) =>
+            Effect.suspend(() =>
+              left() || state.targetsById.has(targetId) || !state.workerOwners.has(targetId)
+                ? Effect.void
+                : Target.attachToTarget({ targetId, flatten: true }).pipe(Protocol.on(target.session), Effect.ignore)
+            ),
+          { concurrency: "unbounded", discard: true }
+        )
       }
       yield* target.session.drainObserved
       if (left() || target.ended) {

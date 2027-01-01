@@ -22,11 +22,14 @@ describe("HeaderFields", () => {
       field("X-DUP", "v3"),
       field("Content-Type", "text/html")
     ])
-    assert.deepStrictEqual({ ...headers }, {
-      "x-dup": "v1, v2, v3",
-      "set-cookie": "a=b; Expires=Wed, 21 Oct 2037 07:28:00 GMT\nc=d",
-      "content-type": "text/html"
-    })
+    assert.deepStrictEqual(
+      { ...headers },
+      {
+        "x-dup": "v1, v2, v3",
+        "set-cookie": "a=b; Expires=Wed, 21 Oct 2037 07:28:00 GMT\nc=d",
+        "content-type": "text/html"
+      }
+    )
   })
 
   it("reads a record's newline-joined value as a field per line, in the case reported", () => {

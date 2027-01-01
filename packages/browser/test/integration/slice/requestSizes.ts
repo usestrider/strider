@@ -183,8 +183,11 @@ export const requestSizes = (name: string, backend: Layer.Layer<Browser.Browser,
             yield* page.goto(served.origin, { waitUntil: "load" })
             for (const path of Object.keys(entity)) {
               const sent = yield* NetworkRequest.next(page, { url: served.origin + path })
-              yield* page.evaluateInMainWorld((path) =>
-                fetch(path, path === "/fixed" ? { method: "POST", body: "€" } : undefined).then((r) => r.text()), path)
+              yield* page.evaluateInMainWorld(
+                (path) =>
+                  fetch(path, path === "/fixed" ? { method: "POST", body: "€" } : undefined).then((r) => r.text()),
+                path
+              )
               const original = yield* sent
               yield* ended(page, original)
               const sizes = yield* NetworkRequest.sizes(context, original)

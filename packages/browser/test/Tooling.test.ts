@@ -359,11 +359,10 @@ describe("Diagnostics presets", () => {
     assert.strictEqual(copy.name, "AggregateError")
     assert.strictEqual(copy.message, "fetch failed")
     assert.strictEqual(cause.message, "refused http://a.example/?token=REDACTED")
-    assert.deepStrictEqual([cause.code, cause.port, cause.url], [
-      "ECONNREFUSED",
-      80,
-      "http://a.example/?token=REDACTED"
-    ])
+    assert.deepStrictEqual(
+      [cause.code, cause.port, cause.url],
+      ["ECONNREFUSED", 80, "http://a.example/?token=REDACTED"]
+    )
     assert.strictEqual(copy.errors[0], cause)
     assert.strictEqual(copy.errors[1], "http://a.example/?token=REDACTED")
     assert.strictEqual(cause.cause, copy, "the cycle ends at the copy")
@@ -940,10 +939,12 @@ describe("Recordings", () => {
 
   for (
     const [matcher, condition, observed, secrets] of [
-      ["toHaveValues", "to have the values [\"expected-password-secret\"]", ["typed-password-secret"], [
-        "expected-password-secret",
-        "typed-password-secret"
-      ]],
+      [
+        "toHaveValues",
+        "to have the values [\"expected-password-secret\"]",
+        ["typed-password-secret"],
+        ["expected-password-secret", "typed-password-secret"]
+      ],
       ["toHaveValue", "to have the value \"expected-password-secret\"", "typed-password-secret", [
         "expected-password-secret",
         "typed-password-secret"

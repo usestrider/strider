@@ -33,26 +33,29 @@ describe("Firefox capture during document replacement", () => {
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
               const { transport: launched } = yield* FirefoxLauncher.launch({ executablePath: firefox.executable })
               const transport = record(launched, BidiWire.wire, fixtures.bidi)
-              return yield* BidiAdapter.connect({
-                ...transport,
-                send: (message: string) =>
-                  Effect.suspend(() => {
-                    wire.push({ at: performance.now() - start, direction: "send", ...JSON.parse(message) })
-                    return transport.send(message)
-                  }),
-                messages: transport.messages.pipe(Stream.tap((message) =>
-                  Effect.sync(() => {
-                    const received = JSON.parse(message)
-                    // Keep the reply's metadata without the image's bytes
-                    wire.push({
-                      at: performance.now() - start,
-                      direction: "receive",
-                      ...received,
-                      ...(received.result?.data ? { result: { dataLength: received.result.data.length } } : {})
+              return yield* BidiAdapter.connect(
+                {
+                  ...transport,
+                  send: (message: string) =>
+                    Effect.suspend(() => {
+                      wire.push({ at: performance.now() - start, direction: "send", ...JSON.parse(message) })
+                      return transport.send(message)
+                    }),
+                  messages: transport.messages.pipe(Stream.tap((message) =>
+                    Effect.sync(() => {
+                      const received = JSON.parse(message)
+                      // Keep the reply's metadata without the image's bytes
+                      wire.push({
+                        at: performance.now() - start,
+                        direction: "receive",
+                        ...received,
+                        ...(received.result?.data ? { result: { dataLength: received.result.data.length } } : {})
+                      })
                     })
-                  })
-                ))
-              }, { sink, ownership: "launched" })
+                  ))
+                },
+                { sink, ownership: "launched" }
+              )
             }))
             const outcomes: Array<string> = []
             yield* Effect.gen(function*() {

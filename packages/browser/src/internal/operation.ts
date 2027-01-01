@@ -865,8 +865,10 @@ export const apart =
     Effect.flatMap(
       BrowserClock.after(Duration.toMillis(budget)),
       (at) =>
-        Effect.flatMap(under(start(name, undefined, id), at), (record) =>
-          under(Effect.provideService(self, Current, record), at))
+        Effect.flatMap(
+          under(start(name, undefined, id), at),
+          (record) => under(Effect.provideService(self, Current, record), at)
+        )
     )
 
 /**
