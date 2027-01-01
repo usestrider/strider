@@ -464,9 +464,12 @@ const toAdapter = (
         web.headers.forEach((value, name) => {
           if (name !== "set-cookie") fields.push([name, value])
         })
-        // Node's `Headers` drops the name `__proto__` from a record, which is how the response is converted
+        // Node's `Headers` drops the name `__proto__` from a record, which is how the response is converted. It keeps
+        // it from a pair, and trims and checks the value as it does the others'. `web` may be the caller's own raw
+        // response, so it isn't changed
         if (Object.hasOwn(data.response.headers, "__proto__")) {
-          fields.push(["__proto__", data.response.headers["__proto__"]!])
+          const own = new globalThis.Headers([["__proto__", data.response.headers["__proto__"]!]])
+          fields.push(["__proto__", own.get("__proto__")!])
         }
         const headers: Record<string, string> = Object.fromEntries(fields)
         // Several cookies in one record, a line each, which the adapters send as separate headers

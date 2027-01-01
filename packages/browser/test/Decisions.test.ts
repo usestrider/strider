@@ -664,6 +664,24 @@ describe("Route.fetch", () => {
     }).pipe(Effect.provide(fixture.connection))
   })
 
+  it.effect("refuses an invalid __proto__ header value as it does under another name", () => {
+    const decided = (name: string) => {
+      const fixture = routed()
+      return Effect.gen(function*() {
+        const page = yield* Browser.newPage()
+        const headers = Object.fromEntries([[name, "a\nb"]])
+        yield* page.route(original, () => Route.fulfill(HttpServerResponse.text("ok", { headers })))
+        const [decision] = yield* fixture.pause(page, original)
+        return decision
+      }).pipe(Effect.scoped, Effect.provide(fixture.connection))
+    }
+    return Effect.gen(function*() {
+      const other = yield* decided("x-other")
+      assert.notStrictEqual(other?._tag, "Fulfill")
+      assert.deepStrictEqual(yield* decided("__proto__"), other)
+    })
+  })
+
   it.effect("keeps the bytes and headers of a client that returns a still-encoded response", () => {
     const fixture = routed()
     const bytes = Uint8Array.from(gzipSync("encoded by the server"))
