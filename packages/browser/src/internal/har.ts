@@ -89,6 +89,7 @@ import * as Operation from "./operation.ts"
 import * as Recordings from "./recordings.ts"
 import * as Runtime from "./runtime.ts"
 import * as SentHeaders from "./sentHeaders.ts"
+import * as Urls from "./urls.ts"
 import * as Version from "./version.ts"
 import * as WebSocketObservations from "./webSocketObservations.ts"
 
@@ -235,9 +236,6 @@ const requestPrefix = (hop: NetworkRequest.HopId): string => {
 const hopStateOf = (hop: Option.Option<Model.HopEntry>): Option.Option<Model.HopState> =>
   Option.flatMap(hop, (entry) => entry.state === undefined ? Option.none() : Option.some(entry.state.getUnsafe()))
 
-/** A WebSocket's URL with the scheme its handshake request would have, so either form compares equal. */
-const socketUrl = (url: string): string => url.replace(/^ws(s?):/, "http$1:")
-
 /** Starts recording a page's or context's requests for the scope: a child scope of it, which `stop` closes. */
 export const start = (
   runtime: Runtime.Runtime,
@@ -365,7 +363,7 @@ export const start = (
     const matches = (item: Observed, each: Recorded): boolean => {
       // The browser's own connection names its handshake
       if (item.connection.handshake !== undefined) return each.request.hop === item.connection.handshake
-      if (socketUrl(each.request.url) !== item.url) return false
+      if (Urls.httpScheme(each.request.url) !== item.url) return false
       const frame = NetworkRequest.frame(each.request)
       const sameFrame = item.connection.frame !== undefined && Option.contains(frame, item.connection.frame)
       if (item.connection.frame !== undefined && Option.isSome(frame) && !sameFrame) return false
@@ -503,8 +501,7 @@ export const start = (
         target.events.connection,
         (entry) =>
           entry.value.kind === "webSocket" && entry.value.observedBy === settings.webSocketFrames &&
-          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url) ||
-            settings.matches(socketUrl(entry.value.url))),
+          (WebSocketObservations.isLost(entry.value) || settings.matches(entry.value.url)),
         (entry) => {
           const connection = entry.value
           if (stopped || WebSocketObservations.isLost(connection)) return
@@ -521,7 +518,7 @@ export const start = (
           }
           const item: Observed = {
             connection,
-            url: socketUrl(connection.url),
+            url: Urls.httpScheme(connection.url),
             frames: [],
             release,
             handshake: undefined,

@@ -317,8 +317,6 @@ export interface Recording extends Declaration.Registration {
  * - A page script reports a socket's messages to Strider after the page has them, so an export right after the page
  *   sees its socket close can miss the last ones, as on WebKit: wait for the script's `NetworkConnection` to close
  *   first.
- * - A WebSocket's handshake entry is named by the socket's `ws:` URL on Chromium and WebKit, and by its `http:` URL
- *   on Firefox, as each browser reports it.
  * - Each recording takes one source's frames, so a socket that both the browser and a page script report, as on
  *   Chromium while `observeWebSockets` is in place, is recorded once: by the browser's report with `true`, and by
  *   the script's with `{ implementation: "script" }`.

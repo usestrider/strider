@@ -77,6 +77,7 @@ import * as Runtime from "./runtime.ts"
 import * as Storage from "./storage.ts"
 import * as StorageStates from "./storageState.ts"
 import * as UrlPattern from "./urlPattern.ts"
+import * as Urls from "./urls.ts"
 import * as Watchable from "./watchable.ts"
 import * as WebSocketObservations from "./webSocketObservations.ts"
 import * as WebSocketRoutes from "./webSocketRoutes.ts"
@@ -1038,7 +1039,8 @@ export const make = Effect.fnUntraced(function*(model: Model.Model, launchedNetw
             Effect.succeed({
               _tag: "Decided",
               decision: paused.authSource === "server" &&
-                  (credentialOrigin === undefined || URL.parse(paused.request.url)?.origin === credentialOrigin)
+                  (credentialOrigin === undefined ||
+                    URL.parse(Urls.httpScheme(paused.request.url))?.origin === credentialOrigin)
                 ? {
                   _tag: "ProvideCredentials",
                   username: credentials.username,

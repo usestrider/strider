@@ -1017,19 +1017,19 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             yield* page.evaluateInMainWorld(() => (window as unknown as { exchanged: Promise<void> }).exchanged)
             const requests = (yield* NetworkRequest.history(page)).entries
               .filter((request) => request.resourceType === "webSocket")
-            // Firefox names the handshake by its http: URL, Chromium and WebKit by the socket's ws: one
+            const url = `${served.origin.replace("http:", "ws:")}/ws`
             assert.deepStrictEqual(
-              requests.map((request) => ({
-                method: request.method,
-                url: String(request.url).replace(/^http:/, "ws:")
-              })),
-              [{ method: "GET", url: `${served.origin.replace("http:", "ws:")}/ws` }]
+              requests.map((request) => ({ method: request.method, url: String(request.url) })),
+              [{ method: "GET", url }]
             )
             const end = yield* yield* NetworkRequest.end(page, requests[0]!)
             assert.strictEqual(end._tag, "Finished")
             const responses = (yield* NetworkResponse.history(page)).entries
               .filter((response) => response.hop === requests[0]!.hop)
-            assert.deepStrictEqual(responses.map((response) => response.status), [101])
+            assert.deepStrictEqual(
+              responses.map((response) => ({ status: response.status, url: String(response.url) })),
+              [{ status: 101, url }]
+            )
           })),
         timeout
       )

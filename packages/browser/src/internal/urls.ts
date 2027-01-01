@@ -52,6 +52,12 @@ export const sent = (url: string): string => {
   return fragment === -1 ? url : url.slice(0, fragment)
 }
 
+/**
+ * A `ws:` or `wss:` URL, or pattern, with the scheme its handshake request is sent by; any other as it is. Firefox
+ * reports and matches a WebSocket's handshake by it.
+ */
+export const httpScheme = (url: string): string => url.replace(/^ws(s?):/i, "http$1:")
+
 /** A request or response URL a browser reported, without its fragment (`sent`), as a `Url.Url`. */
 export const reportedSent = (url: string): Url.Url => reported(sent(url))
 
