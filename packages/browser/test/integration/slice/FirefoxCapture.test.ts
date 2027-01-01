@@ -197,7 +197,7 @@ describe("Firefox capture during document replacement", () => {
               const resized = Effect.fnUntraced(function*(
                 end: number,
                 height: number,
-                format: "png" | "jpeg"
+                format: "png" | "jpeg" | "webp"
               ) {
                 yield* page.setContent(square)
                 const command = yield* holdNext("browsingContext.captureScreenshot")
@@ -221,6 +221,13 @@ describe("Firefox capture during document replacement", () => {
               assert.deepStrictEqual(painted(yield* resized(500, 40, "png")), { rows: 40, painted: 0 })
               const jpeg = yield* resized(570, 40, "jpeg")
               assert.deepStrictEqual(Adapter.jpegSize(jpeg), { width: 10, height: 40 })
+              const webp = yield* resized(570, 40, "webp")
+              assert.strictEqual(Buffer.from(webp).toString("ascii", 8, 12), "WEBP")
+              const size = yield* page.evaluateInMainWorld(async (data: string) => {
+                const image = await createImageBitmap(await (await fetch("data:image/webp;base64," + data)).blob())
+                return { width: image.width, height: image.height }
+              }, Buffer.from(webp).toString("base64"))
+              assert.deepStrictEqual(size, { width: 10, height: 40 })
 
               // The completion of a capture that came back short is the capture's last reply
               yield* page.setContent(square)
