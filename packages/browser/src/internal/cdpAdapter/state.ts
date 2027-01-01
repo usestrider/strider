@@ -140,11 +140,21 @@ const hearingOf = (target: TargetEntry, received: number): Tally => {
 }
 
 /**
- * Whether the page has reported an exception or a `Log` entry that Chromium sends again, which is then not reported.
- * Otherwise it's recorded as reported. `id` is what Chromium stores with a message and sends the same each time: an
+ * What was reported of what a session's target keeps: a page's and its iframes' together, and each dedicated worker's
+ * own, over all its sessions. Nothing for another target.
+ */
+const reportedOf = (target: TargetEntry): Tally | undefined => {
+  if (target.kind === "worker") return target.reported
+  if (target.kind !== "page" && target.kind !== "iframe") return undefined
+  return target.page === undefined ? undefined : target.page.reported ??= {}
+}
+
+/**
+ * Whether the page or dedicated worker has reported an exception or a `Log` entry that Chromium sends again, which is
+ * then not reported. Otherwise it's recorded as reported. `id` is what Chromium stores with a message and sends the same each time: an
  * exception's number, a session's own, so told apart by target too, and a `Log` entry's content, without the target,
  * since sessions share those. Messages can share a timestamp and `id`, so the nth copy a session hears since its last
- * replay began is new only where the page has reported fewer than n. `received` is the message's receive sequence.
+ * replay began is new only where the page or worker has reported fewer than n. `received` is the message's receive sequence.
  */
 export const reportedBefore = (
   target: TargetEntry,
@@ -153,15 +163,13 @@ export const reportedBefore = (
   id: number | string,
   received: number
 ): boolean => {
-  // A worker's session has a store of its own
-  if (target.kind !== "page" && target.kind !== "iframe") return false
-  const page = target.page
-  if (page === undefined) return false
+  const memory = reportedOf(target)
+  if (memory === undefined) return false
   const key = kind === "entry" ? `${at} ${id}` : `${target.targetId} ${at} ${id}`
   const hearing = hearingOf(target, received)[kind] ??= new Map()
   const nth = (hearing.get(key) ?? 0) + 1
   tallied(hearing, key, nth)
-  const reported = (page.reported ??= {})[kind] ??= new Map()
+  const reported = memory[kind] ??= new Map()
   if (nth <= (reported.get(key) ?? 0)) return true
   tallied(reported, key, nth)
   return false
@@ -173,7 +181,7 @@ const sum = (counts: ReadonlyMap<number, number>) =>
 /**
  * {@link reportedBefore} for a console call, which Chromium stores with its execution context, and sends with context 0
  * once that is destroyed. One with a context is a repeat as other messages are. One with context 0 may have been
- * reported under any, so it is new only where the session has now heard more calls of its time than the page has
+ * reported under any, so it is new only where the session has now heard more calls of its time than have been
  * reported.
  */
 export const callReportedBefore = (
@@ -182,16 +190,15 @@ export const callReportedBefore = (
   contextId: number,
   received: number
 ): boolean => {
-  if (target.kind !== "page" && target.kind !== "iframe") return false
-  const page = target.page
-  if (page === undefined) return false
+  const memory = reportedOf(target)
+  if (memory === undefined) return false
   const key = `${target.targetId} ${at}`
   const hearing = hearingOf(target, received).console ??= new Map()
   const heard = hearing.get(key) ?? new Map<number, number>()
   const nth = (heard.get(contextId) ?? 0) + 1
   heard.set(contextId, nth)
   tallied(hearing, key, heard)
-  const reported = (page.reported ??= {}).console ??= new Map()
+  const reported = memory.console ??= new Map()
   const counts = reported.get(key) ?? new Map<number, number>()
   const known = counts.get(contextId) ?? 0
   const unreported = contextId === 0 ? sum(heard) - sum(counts) : nth - known
@@ -291,7 +298,9 @@ export interface TargetEntry {
    * each one's unique id by its id.
    */
   leftOut?: Map<number, string | undefined> | undefined
-  /** For a page's or an iframe's session: the messages heard since Chromium last began sending what it keeps. */
+  /** For a dedicated worker's session: the worker's entry in {@link State.workerReports}. */
+  reported?: Tally | undefined
+  /** For a page's, iframe's, or dedicated worker's session: messages heard since Chromium last began sending what it keeps. */
   hearing?: Tally | undefined
   /** The receive sequence after which {@link hearing} starts over, at the first message counted past it. */
   hearAfreshAfter?: number | undefined
@@ -1542,6 +1551,12 @@ export interface State extends Kit.Ending {
     { readonly page: L1Target.NavigableId; readonly loaderId: string; readonly parentId: string }
   >
   /**
+   * What was reported for each dedicated worker, nested ones included, by target id, until Chromium destroys the
+   * target: a restored worker's new session is sent what it keeps again. Apart from its page's, so that a worker that
+   * logs a lot doesn't make the page forget its own.
+   */
+  readonly workerReports: Map<string, Tally>
+  /**
    * Page ids given out before their page is known: an attached browser can list a popup before its opener, so the
    * popup names the opener by the id its opener then takes.
    */
@@ -1821,6 +1836,7 @@ export const make = (options: {
     targets: new Map(),
     targetsById: new Map(),
     workerOwners: new Map(),
+    workerReports: new Map(),
     reservedIds: new Map(),
     pages: new Map(),
     endedPages: new Map(),
