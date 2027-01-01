@@ -27416,11 +27416,18 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* h.emit("Runtime.consoleAPICalled", consoleCall("leaving", 5, 1), "kept-inner")
         yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-inner", targetId: "inner" })
         // The iframe joins its parent iframe's renderer, whose session hears its new document
-        yield* h.emit("Runtime.executionContextCreated", context(7, "child"), "kept-child")
+        yield* h.emit("Page.frameAttached", { frameId: "inner", parentFrameId: "child" }, "kept-child")
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("inner", "moved", `${child}moved`), parentId: "child" },
+          type: "Navigation"
+        }, "kept-child")
+        yield* h.emit("Runtime.executionContextCreated", context(7, "inner"), "kept-child")
         yield* h.emit("Runtime.consoleAPICalled", consoleCall("after", 7, 2), "kept-child")
         h.trees.current = tree()
         yield* h.answerTree
-        assert.deepStrictEqual(saidSoFar(h).map(([text]) => text), ["leaving", "after"])
+        const frame = saidSoFar(h).at(-1)![1]
+        assert.isDefined(frame)
+        assert.deepStrictEqual(saidSoFar(h), [["leaving", frame, false], ["after", frame, true]])
       })
     ))
 

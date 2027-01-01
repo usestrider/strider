@@ -88,6 +88,7 @@ import {
   type KeptFrame,
   loseButton,
   markRequestEventGap,
+  type Orphan,
   type PageEntry,
   pageless,
   placement,
@@ -1378,6 +1379,39 @@ export const ended = (state: State, session: ProtocolClient.Session, reason: Pro
   endTarget(state, target, reason)
 }
 
+/**
+ * Keeps the messages a cached iframe's ended session heard with what its page's session holds, so that they are reported
+ * once the frames are listed, before anything that session hears later, and in the order received, the starts of
+ * replays among them. Only those of the restored document are: a traversal that ends without restoring it, or that
+ * restores another history entry's, drops them.
+ */
+const keepOutlived = (state: State, target: TargetEntry, heard: ReadonlyArray<Deferrable>) => {
+  const page = target.page
+  const under = target.kept?.loaderId
+  if (page === undefined || under === undefined) return
+  // Nothing is held back where it said nothing
+  if (!heard.some((event) => event.outlived !== undefined && event.afresh !== true)) return
+  const contexts = new Map(
+    [...target.contexts?.values() ?? [], ...heard].flatMap((event) =>
+      event.context === undefined ? [] : [[event.context.id, event.context] as const]
+    )
+  )
+  const waits = () => page.restoring?.listed !== true && restorePending(state, page)
+  const messages = heard.flatMap(({ outlived, received }): Array<Orphan> =>
+    outlived === undefined ? [] : [{
+      received,
+      contextId: undefined,
+      uniqueId: undefined,
+      waits,
+      left: true,
+      fold: () => {
+        if (state.navigables.get(page.id)?.document?.loaderId === under) outlived(contexts)
+      }
+    }]
+  )
+  page.target.orphans = [...page.target.orphans ?? [], ...messages].sort((a, b) => a.received - b.received)
+}
+
 const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEnded) => {
   const session = target.session
   if (target.ended) return
@@ -1418,12 +1452,17 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
     // may have no frame yet to mark as handed back, which is recorded for the commit on its parent's session. What
     // it said of its frames is kept with the rest of what the restore kept, marked as this session's. The session has
     // ended, so of that only the start of the last load it started on the iframe still counts, as that of the move,
-    // and only while it is under way (`restoreFrames`)
+    // and only while it is under way (`restoreFrames`). What it logged and threw is still to be reported
+    // (`keepOutlived`)
     if (target.cached === true) {
-      const heard = (target.heard?.splice(0) ?? []).flatMap((event) =>
-        event.frame === undefined ? [] : [{ ...event, ended: target }]
-      )
-      ;(target.page?.restoring ?? target.page?.incoming)?.unlisted.push(...heard)
+      const said = target.heard?.splice(0) ?? []
+      const restore = target.page?.restoring ?? target.page?.incoming
+      if (restore !== undefined) {
+        restore.unlisted.push(
+          ...said.flatMap((event) => event.frame === undefined ? [] : [{ ...event, ended: target }])
+        )
+        keepOutlived(state, target, said)
+      }
       // So that they fold rather than being kept again
       target.cached = false
       if (reason.why === "detached" && target.kept !== undefined) Moving.handedBackCached(state, target.kept)
@@ -1705,6 +1744,26 @@ export const restoreWorkers = (
 }
 
 /**
+ * The events in the order given, but for each message of an ended session (`Orphan.left`), which comes just before the
+ * next other message: the frames added in between, as the one its iframe moved into, are listed by then.
+ */
+const behindFrames = (events: ReadonlyArray<Deferrable | Orphan>): ReadonlyArray<Deferrable | Orphan> => {
+  const ordered: Array<Deferrable | Orphan> = []
+  const left: Array<Deferrable | Orphan> = []
+  for (const event of events) {
+    if ("left" in event && event.left === true) {
+      left.push(event)
+      continue
+    }
+    const message = ("waits" in event && event.waits !== undefined) ||
+      (event.outlived !== undefined && event.afresh !== true)
+    if (message) ordered.push(...left.splice(0))
+    ordered.push(event)
+  }
+  return [...ordered, ...left]
+}
+
+/**
  * Reads a restored document's frames. Chromium announces only the page's own commit: a same-site frame comes back with
  * its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it. Those
  * attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
@@ -1713,7 +1772,9 @@ export const restoreWorkers = (
  * ended session of an iframe heard, only the last start of the iframe's own load of another document is folded, as that
  * of the move that ended the session, any earlier load being over. It folds only where that document hasn't committed
  * on that session, nor the iframe any document on another since. The rest was about documents that went with the
- * session. The effect returned ends once the frames are listed, those attached inside them included.
+ * session. Its console calls, exceptions, and `Log` entries, which the page's session keeps (`keepOutlived`), fold at
+ * their place in that order, each just before the next message (`behindFrames`). The effect returned ends once the
+ * frames are listed, those attached inside them included.
  */
 export const restoreFrames = (
   state: State,
@@ -1803,11 +1864,11 @@ export const restoreFrames = (
     for (const each of tree.childFrames ?? []) list(each, frame)
     const heard: Array<Deferrable> = []
     adoptKept(state, page, document.loaderId, heard)
+    // What ended sessions heard folds in its place among the rest
+    restoring.listed = true
     // Across frames and sessions, in the order the changes happened. One about a frame that is never listed does nothing
-    foldKept(
-      target,
-      [...events, ...heard].filter((event) => !dropped.has(event)).sort((a, b) => a.received - b.received)
-    )
+    const ordered = [...events, ...heard].filter((event) => !dropped.has(event)).sort((a, b) => a.received - b.received)
+    foldKept(target, behindFrames(ordered))
   }
   const read = whileSwapping(target.session.sendSequenced(Page.getFrameTree())).pipe(
     Effect.flatMap(({ received, result }) =>
