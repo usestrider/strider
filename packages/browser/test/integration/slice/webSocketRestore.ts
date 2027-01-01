@@ -1,0 +1,168 @@
+/** WebSocket routes and observations in a page restored from the back/forward cache, one case per rule. */
+import { assert, describe, layer } from "@effect/vitest"
+import { type Browser, NetworkConnection, type Page, type WebSocketRoute } from "@usestrider/browser"
+import * as Effect from "effect/Effect"
+import type * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
+import { site } from "../adapter/harness.ts"
+import { framed } from "./framed.ts"
+import { leaveFromPage } from "./leaveFromPage.ts"
+import * as SharedContext from "./sharedContext.ts"
+import { newPage } from "./sharedContext.ts"
+
+const fixtureUrl = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+const consent = { implementation: "script", timing: "bestEffort" } as const
+
+/** Opens a socket at `path`, sends `ping`, and gives the first thing heard. */
+const ask = (path: string) =>
+  new Promise<string>((resolve) => {
+    const socket = new WebSocket(`ws://${location.host}${path}`)
+    socket.onopen = () => socket.send("ping")
+    socket.onmessage = (event) => (resolve(`got ${event.data}`), socket.close())
+    socket.onclose = (event) => resolve(`closed ${event.code}`)
+    setTimeout(resolve, 2000, "no answer")
+  })
+
+/** Answers each message with `data`. */
+const answering = (data: string) => (connection: WebSocketRoute.Connection) =>
+  connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data }) })
+
+const back = Effect.fnUntraced(function*(page: Page.Page) {
+  assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+})
+
+/** Arms a wait for the script's report of the socket at `path`. */
+const reportOf = (page: Page.Page, path: string) =>
+  NetworkConnection.next(
+    page,
+    { kind: "webSocket", url: `**${path}` },
+    (connection) => Effect.succeed(connection.observedBy === "script")
+  )
+
+export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
+  describe(`${name} WebSockets in a restored page`, () => {
+    layer(SharedContext.layer(backend), { excludeTestServices: true, timeout: 60_000 })((suite) => {
+      const it = SharedContext.guard(suite)
+
+      it.effect("a restored page and its iframes have the routes registered when it comes back", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const page = yield* newPage
+          // One before the documents load, for the context, and one into documents already loaded, for the page
+          yield* page.context.routeWebSocket("**/ws-kept", answering("kept"), consent)
+          const inEach = yield* framed(page, origin, crossSite)
+          const removed = yield* page.routeWebSocket("**/ws-removed", answering("removed"), consent)
+          yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+          yield* removed.remove
+          yield* page.routeWebSocket("**/ws-added", answering("added"), consent)
+          yield* back(page)
+          for (
+            const [path, expected] of [["/ws-kept", "got kept"], ["/ws-removed", "got ping"], [
+              "/ws-added",
+              "got added"
+            ]]
+          ) {
+            const got = yield* inEach(ask, path!)
+            assert.deepStrictEqual(got, [expected, expected, expected], path)
+          }
+        }).pipe(Effect.scoped))
+
+      for (const when of ["kept", "added"] as const) {
+        it.effect(`an observation ${when} across a restore reports the sockets of the page and its iframes`, () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const page = yield* newPage
+            const observe = page.observeWebSockets(consent)
+            const inEach = yield* framed(page, origin, crossSite)
+            if (when === "kept") yield* observe
+            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+            if (when === "added") yield* observe
+            yield* back(page)
+            const reports = yield* Effect.forEach(["top", "same", "cross"], (each) => reportOf(page, `/ws-${each}`))
+            // Each document asks at a path of its own: an iframe's text, and `top` for the page, which has none
+            yield* inEach(() =>
+              new Promise<string>((resolve) => {
+                const socket = new WebSocket(`ws://${location.host}/ws-${document.body.textContent || "top"}`)
+                socket.onopen = () => (resolve("opened"), socket.close())
+              })
+            )
+            yield* Effect.all(reports)
+          }).pipe(Effect.scoped))
+      }
+
+      it.effect("a restored page and its iframes lose an observation removed while the page was cached", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const page = yield* newPage
+          const registration = yield* page.observeWebSockets(consent)
+          const inEach = yield* framed(page, origin, crossSite)
+          yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+          yield* registration.remove
+          yield* back(page)
+          assert.deepStrictEqual(
+            yield* inEach(() => String(String(WebSocket).includes("[native code]"))),
+            ["true", "true", "true"]
+          )
+        }).pipe(Effect.scoped))
+
+      it.effect("a route registered after the page loaded lasts through a restore once the console was cleared", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+          yield* page.routeWebSocket("**/ws", answering("routed"), consent)
+          yield* page.evaluateInMainWorld(() => console.clear())
+          yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+          yield* back(page)
+          assert.strictEqual(yield* page.evaluateInMainWorld(ask, "/ws"), "got routed")
+        }).pipe(Effect.scoped))
+
+      it.effect("a routed socket left open as the page was left fails as a restored page shows", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          yield* page.routeWebSocket("**/ws", answering("routed"), consent)
+          yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() =>
+            new Promise<void>((resolve) => {
+              const global = window as any
+              global.log = []
+              global.socket = new WebSocket(`ws://${location.host}/ws`)
+              global.socket.onopen = () => resolve()
+              global.socket.onerror = () => global.log.push("error")
+              global.socket.onclose = (event: CloseEvent) => global.log.push(`close ${event.code}`)
+            })
+          )
+          yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+          yield* back(page)
+          assert.deepStrictEqual(
+            yield* page.evaluateInMainWorld(() => [(window as any).socket.readyState, ...(window as any).log]),
+            [3, "error", "close 1006"]
+          )
+        }).pipe(Effect.scoped))
+
+      it.effect("routes a socket a restored page opens as it shows", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const page = yield* newPage
+          yield* page.routeWebSocket("**/ws", answering("routed"), consent)
+          yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() => {
+            addEventListener("pageshow", () => {
+              ;(window as any).early = new Promise<string>((resolve) => {
+                const socket = new WebSocket(`ws://${location.host}/ws`)
+                socket.onopen = () => socket.send("ping")
+                socket.onmessage = (event) => resolve(`got ${event.data}`)
+                setTimeout(resolve, 2000, "no answer")
+              })
+            })
+          })
+          yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+          yield* back(page)
+          assert.strictEqual(
+            yield* page.evaluateInMainWorld(() => (window as any).early as Promise<string>),
+            "got routed"
+          )
+        }).pipe(Effect.scoped))
+    })
+  })

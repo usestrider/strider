@@ -67,6 +67,7 @@ import { styleTags } from "./styleTags.ts"
 import { tooling } from "./tooling.ts"
 import { toolkit } from "./toolkit.ts"
 import { webauthn } from "./webauthn.ts"
+import { webSocketRestore } from "./webSocketRestore.ts"
 
 const backend = Chromium.layer({ executablePath: chromium.executable }).pipe(Layer.provide(NodeServices.layer))
 // For the suites with cases about the launched browser's own first tab, which Chromium opens only when asked
@@ -114,6 +115,7 @@ sharedContextChecks("Chromium", backend)
 stalledReadProbes("Chromium", backend)
 styleTags("Chromium", backend)
 
+webSocketRestore("Chromium", backend)
 bindings("Chromium", windowed)
 clientCertificates("Chromium", backend)
 screenshotBaselines("Chromium", backend)
