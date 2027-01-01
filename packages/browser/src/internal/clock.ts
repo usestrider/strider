@@ -1424,11 +1424,10 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
           () => Option.some("a page's dedicated workers were still to be listed")
         )
         yield* Runtime.announcedPages(owner.runtime, owner.scope).pipe(
+          // Pages attached while already running may still have workers to list, which run already too
+          Effect.andThen(workers ? workersListed : Effect.void),
           Effect.andThen(send),
           Effect.andThen(send),
-          // Then the workers that pages attached while already running have yet to list, which run already too. The
-          // sends above don't wait for them, so one blocked page holds up no other
-          Effect.andThen(workers ? Effect.andThen(workersListed, send) : Effect.void),
           Effect.mapError((hint) => Deadline.isTimeout(hint) ? hint : fail(backendFailure("evaluate", hint))),
           Effect.onError(() => Scope.close(scope, Exit.void))
         )

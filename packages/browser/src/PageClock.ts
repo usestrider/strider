@@ -105,6 +105,12 @@ export interface InstallOptions {
    * once, and a later one before its own script. `adjust`, `setTime`, `pauseAt`, and `resume` reach workers as
    * they reach documents. Fails with `Unsupported` on Firefox (`initScripts.workers`).
    *
+   * **Details**
+   *
+   * On Chromium, `install` waits for the workers that a page already open and running as Strider attached to it had.
+   * Where one is in a page or cross-site iframe that doesn't answer, as with a dialog open or a script busy, it fails
+   * with `Timeout` and leaves no page with the clock.
+   *
    * @default false
    */
   readonly workers?: boolean | undefined
