@@ -77,10 +77,12 @@ import {
   dispatchContext,
   type DocumentEntry,
   dropPendingWhere,
+  dropUnlisted,
   dropUnroutedAuthPauses,
   endConnections,
   endObligations,
   type Event,
+  foldKept,
   forgetWorker,
   type FrameEntry,
   type KeptFrame,
@@ -1331,6 +1333,8 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
     (target.kind === "page" && target.page !== undefined ? state.navigables.get(target.page.id) : undefined)
   // The protocol client fails pending commands at session end. A successful reply on that session arrived earlier.
   if (frame !== undefined) beforeUnloadRendererEnding(state, frame, target, Infinity)
+  // What its page said is reported before its realms go
+  if (target.kind === "page") dropUnlisted(target, true)
   target.ended = true
   settled(state, target)
   if (reason.why === "connectionLost" || reason.why === "modelUnavailable") target.lost = true
@@ -1703,9 +1707,10 @@ export const restoreFrames = (
     const heard: Array<Deferrable> = []
     adoptKept(state, page, document.loaderId, heard)
     // Across frames and sessions, in the order the changes happened. One about a frame that is never listed does nothing
-    for (const event of [...events, ...heard].sort((a, b) => a.received - b.received)) {
-      if (!dropped.has(event)) event.fold()
-    }
+    foldKept(
+      target,
+      [...events, ...heard].filter((event) => !dropped.has(event)).sort((a, b) => a.received - b.received)
+    )
   }
   const read = whileSwapping(target.session.sendSequenced(Page.getFrameTree())).pipe(
     Effect.flatMap(({ received, result }) =>
@@ -1996,7 +2001,7 @@ const snapshot = Effect.fnUntraced(function*(
       if (resynced !== undefined) {
         // After the tree, whose commit of a new document keeps the frames that document added
         for (const child of state.navigables.get(resynced.id)?.children ?? []) child.incoming = false
-        for (const orphan of orphans ?? []) orphan.fold()
+        foldKept(target, orphans ?? [])
         // The frames they are under are listed now, though the traversal may still be pending
         for (const attach of resynced.heldAttaches?.splice(0) ?? []) attach()
       }

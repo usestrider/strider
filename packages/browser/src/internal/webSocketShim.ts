@@ -1,28 +1,40 @@
 import type { Matcher } from "./urlPattern.ts"
 
 /**
- * Main-world constructor shim. This function is serialized; it must not close over host code. Given a secret,
- * constructing the shim's `WebSocket` with that secret returns the holder, so every preload script of the same
- * document that holds the secret shares it, without anything on the page global.
+ * Main-world constructor shim. This function is serialized; it must not close over host code. Given a secret, the
+ * shim answers `find`'s event of that name with its holder, so every script of the same document that holds the
+ * secret shares it, without anything on the page global.
  */
 export const install = (secret?: string) => {
   const global = globalThis as any
   const Native = global.WebSocket
+  // A page can replace its global `URL`, as with `var URL`.
+  const NativeURL = global.URL
   const debug = global.console.debug.bind(global.console)
   const stringify = global.JSON.stringify.bind(global.JSON)
   const microtask = global.queueMicrotask.bind(global)
   const wellFormed = global.String.prototype.toWellFormed
   const blobBytes = global.Blob.prototype.arrayBuffer
-  const getter = (prototype: any, name: string) => {
+  const findGetter = (prototype: any, name: string) => {
     for (let at = prototype; at !== null; at = Object.getPrototypeOf(at)) {
       const get = Object.getOwnPropertyDescriptor(at, name)?.get
       if (get !== undefined) return get
     }
-    throw new TypeError(`No ${name} getter`)
+    return undefined
+  }
+  const getter = (prototype: any, name: string) => {
+    const get = findGetter(prototype, name)
+    if (get === undefined) throw new TypeError(`No ${name} getter`)
+    return get
   }
   const bufferLength = getter(global.ArrayBuffer.prototype, "byteLength")
   const blobSize = getter(global.Blob.prototype, "size")
   const isView = global.ArrayBuffer.isView
+  // From the document's own prototypes: a page can declare its own `Node`, and a `<form name="baseURI">` takes the
+  // place of `document.baseURI`. A worker has no document, or one its script made, which has no such getter.
+  const baseURI = global.document == null
+    ? undefined
+    : findGetter(Object.getPrototypeOf(global.document), "baseURI")
   // Brand checks, which hold for a buffer or Blob from another window, where `instanceof` doesn't.
   const isBuffer = (value: any) => {
     if (typeof value !== "object" || value === null) return false
@@ -136,6 +148,53 @@ export const install = (secret?: string) => {
     observers.push(observer)
     if (nativeSend !== undefined && Native.prototype.send !== observedSend) Native.prototype.send = observedSend
     emit(observer, { type: "ready", id: "" })
+  }
+  /**
+   * Ends a socket decided before the document was left, whose connection ended with the page: `error`, then `close`
+   * 1006, as for a native one the browser cuts off.
+   */
+  const cutOff = (socket: any) => {
+    sockets.delete(socket.id)
+    socket.endTerminals()
+    P(socket).native?.close()
+    if (socket.readyState === 3) return
+    socket.readyState = 3
+    socket.fire("error", new global.Event("error"))
+    socket.closed(1006, "", false, false)
+  }
+  /**
+   * Gives a registration of a restored document or worker the channel the host put back, and starts its limits
+   * afresh. `held` are the ids of the route's sockets the host has in the realm. One it doesn't have was left with the
+   * page: still waiting for the handler, it is offered again, and already decided, it ends. Gives whether the shim has
+   * the registration.
+   */
+  const reconnect = (token: string, name: string, held: Array<string> = []) => {
+    const observer = observers.find((each) => each.token === token)
+    const route = routes.find((each) => each.token === token)
+    const each = observer ?? route
+    if (each === undefined) return false
+    if (each.transport === "binding") {
+      if (typeof global[name] === "function") each.binding = global[name]
+      hide(name)
+    }
+    if (observer !== undefined) {
+      observer.lifecycle = 0
+      observer.lost = false
+      for (const state of watchedById.values()) state.flows.delete(token)
+      return true
+    }
+    route!.failed = false
+    for (const socket of sockets.values()) {
+      if (P(socket).route !== route || socket.readyState === 3 || held.includes(socket.id)) continue
+      if (!socket.pending) {
+        cutOff(socket)
+        continue
+      }
+      // The host that now hears of it grants it anew
+      P(socket).queues = { page: pool(), server: pool() }
+      emit(route!, { type: "create", id: socket.id, url: socket.url, protocols: socket.protocols })
+    }
+    return true
   }
   // Reports keep each socket's order, past the asynchronous reading of a Blob.
   const report = (state: Watched, message: any, to?: Array<(typeof observers)[number]>) => {
@@ -296,6 +355,17 @@ export const install = (secret?: string) => {
       throw new global.DOMException("Close reason exceeds 123 bytes", "SyntaxError")
     }
   }
+  const parse = (input: string, base: string): URL | undefined => {
+    let url: URL
+    try {
+      url = new NativeURL(input, base)
+    } catch {
+      return undefined
+    }
+    if (url.protocol === "http:") url.protocol = "ws:"
+    if (url.protocol === "https:") url.protocol = "wss:"
+    return ["ws:", "wss:"].includes(url.protocol) && !url.hash ? url : undefined
+  }
   const pool = () => ({
     credit: 0,
     grant: 0,
@@ -351,25 +421,33 @@ export const install = (secret?: string) => {
     terminalWait: (() => void) | undefined
     constructor(input: string | URL, protocols?: string | Array<string>) {
       super()
-      if (secret !== undefined && input === secret) return holder as any
       this.id = `${++next}`
       setState(this, { route: undefined, native: undefined, queues: { page: pool(), server: pool() } })
-      const url = new global.URL(String(input), global.location.href)
-      if (url.protocol === "http:") url.protocol = "ws:"
-      if (url.protocol === "https:") url.protocol = "wss:"
-      if (!["ws:", "wss:"].includes(url.protocol) || url.hash) {
-        throw new global.DOMException("Invalid WebSocket URL", "SyntaxError")
-      }
+      // With a route, the browser must open the URL the routes were checked against: given the page's own input, it
+      // would convert and resolve it again, possibly to one a route matches. So convert it once, here.
+      const given = `${input}`
+      let url: URL | undefined
       // The newest matching route of the highest rank: a page's routes come before its context's.
       let route: typeof routes[number] | undefined
-      for (const each of routes) {
-        if (each.match(url.href) && (route === undefined || each.rank >= route.rank)) route = each
+      // With no route, nothing can be bypassed, and what the URL is stays the browser's to say.
+      if (routes.length > 0) {
+        // The URL the standard gives the socket, against the base of the document the window has now: a popup's
+        // window can outlive its blank document, and a blank document's `location.href` can be empty.
+        url = parse(
+          given,
+          baseURI === undefined || global.document === undefined ? global.location.href : baseURI.call(global.document)
+        )
+        // Refused here: the browser might read it as a URL a route answers, and connect to it.
+        if (url === undefined) throw new global.DOMException("Invalid WebSocket URL", "SyntaxError")
+        for (const each of routes) {
+          if (each.match(url.href) && (route === undefined || each.rank >= route.rank)) route = each
+        }
       }
-      if (route === undefined) {
-        const native = new Native(input, protocols)
+      if (url === undefined || route === undefined) {
+        const native = new Native(url?.href ?? given, protocols)
         if (observers.length === 0) return native
         const offered = protocols === undefined ? [] : typeof protocols === "string" ? [protocols] : [...protocols]
-        return watch(native, url.href, offered.map(String))
+        return watch(native, native.url, offered.map(String))
       }
       if (url.href.length > 8192) throw new global.DOMException("Routing URL exceeds 8192 characters", "SyntaxError")
       const offered: Array<string> = []
@@ -624,7 +702,7 @@ export const install = (secret?: string) => {
         if (socket.readyState === 1) {
           socket.fire(
             "message",
-            new global.MessageEvent("message", { data: value, origin: new global.URL(socket.url).origin })
+            new global.MessageEvent("message", { data: value, origin: new NativeURL(socket.url).origin })
           )
         }
       } else P(socket).native?.send(value)
@@ -686,10 +764,16 @@ export const install = (secret?: string) => {
       activate()
       observe(...args)
     },
+    reconnect,
     /** Removes the routes and observers the host no longer has, which an earlier revision's preload script added. */
     retain: (tokens: Array<string>) => {
       for (const each of [...routes, ...observers]) {
-        if (!tokens.includes(each.token)) void dispatch(each.token, { type: "remove" })
+        if (tokens.includes(each.token)) continue
+        // A decided socket of a route removed without this document hearing of it ended with the page it was left on
+        for (const socket of sockets.values()) {
+          if (P(socket).route === each && !socket.pending && socket.readyState !== 3) cutOff(socket)
+        }
+        void dispatch(each.token, { type: "remove" })
       }
     },
     dispatch
@@ -699,6 +783,16 @@ export const install = (secret?: string) => {
   const nativeConstructor = global.Object.getOwnPropertyDescriptor(Native.prototype, "constructor")
   global.Object.defineProperty(Native.prototype, "constructor", { value: Mock, configurable: true, writable: true })
   global.WebSocket = Mock
+  if (secret !== undefined) {
+    const answer = (event: any) => {
+      event.detail.holder = holder
+    }
+    // On the visual viewport, whose listeners last through `document.open`, a restore, and Firefox's reuse of a
+    // frame's first window for a same-origin document. A worker has none.
+    try {
+      addListener.call(global.visualViewport ?? global.performance, secret, answer)
+    } catch {}
+  }
   return Object.freeze(holder)
 }
 
@@ -717,9 +811,10 @@ export const source = (
   pattern: Matcher,
   transport: "binding" | "console",
   rank: Rank,
+  secret: string,
   bidi = false
 ) =>
-  `${holder} ??= (${install.toString()})();
+  `${holder} ??= ${join(secret)};
   ${
     bidi ?
       `globalThis[${JSON.stringify(name)}](${holder});` :
@@ -730,8 +825,14 @@ export const source = (
   },${rank});`
 
 /** An observation's preload script, as `source` writes a route's: it shares the realm's shim with every route. */
-export const observeSource = (name: string, token: string, transport: "binding" | "console", bidi = false) =>
-  `${holder} ??= (${install.toString()})();
+export const observeSource = (
+  name: string,
+  token: string,
+  transport: "binding" | "console",
+  secret: string,
+  bidi = false
+) =>
+  `${holder} ??= ${join(secret)};
   ${
     bidi ?
       `globalThis[${JSON.stringify(name)}](${holder});` :
@@ -742,20 +843,26 @@ export const observeSource = (name: string, token: string, transport: "binding" 
 /** Whether an init script's source is a route's, as `source` writes it. */
 export const isRoute = (script: string) => script.startsWith(`${holder} ??=`)
 
-/**
- * What a routing preload script declares its holder with: the one a shim already in the document answers to the
- * secret with, or a new shim that answers to it. A secret that isn't a URL makes the browser's own constructor
- * throw without connecting.
- */
-export const join = (secret: string) =>
-  `let ${holder} = (() => { try { const found = new globalThis.WebSocket(${
+/** The holder of the shim already in the document that answers to `secret`, or `undefined`. */
+export const find = (secret: string) =>
+  `(() => { const box = {}; try { (globalThis.visualViewport ?? globalThis.performance).dispatchEvent(new globalThis.CustomEvent(${
     JSON.stringify(secret)
-  }); if (typeof found?.dispatch === "function") return found } catch {} return (${install.toString()})(${
-    JSON.stringify(secret)
-  }) })();`
+  }, { detail: box })) } catch {} return box.holder })()`
+
+/** An expression for the document's holder: the one `find` gets, or a new shim's, which answers to `secret`. */
+export const join = (secret: string) => `(${find(secret)} ?? (${install.toString()})(${JSON.stringify(secret)}))`
 
 /** What a routing preload script ends with: only the routes the host has when it was registered stay. */
 export const retain = (tokens: ReadonlyArray<string>) => `${holder}.retain(${JSON.stringify(tokens)});`
+
+/**
+ * Reconnects what a restored page's worker already has of a registration, and takes its channel off the worker's
+ * global. A worker gets no shim or registration it didn't start with. Gives the shim where it has the registration.
+ */
+export const reconnectWorker = (secret: string, token: string, name: string, held: ReadonlyArray<string>) =>
+  `() => { const holder = ${find(secret)}; const has = holder?.reconnect(${JSON.stringify(token)}, ${
+    JSON.stringify(name)
+  }, ${JSON.stringify(held)}) === true; delete globalThis[${JSON.stringify(name)}]; return has ? holder : undefined }`
 
 export const command = (token: string, value: unknown) =>
   `(holder) => holder.dispatch(${JSON.stringify(token)},${JSON.stringify(value)})`

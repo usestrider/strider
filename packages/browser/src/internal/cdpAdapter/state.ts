@@ -319,8 +319,10 @@ export interface TargetEntry {
    */
   readonly under?: string | undefined
   /**
-   * While a restore may be under way, what arrived for contexts of frames the model doesn't have, in order: Chromium
-   * announces a restored frame only by its contexts, before the restore commits.
+   * What waits to be reported, in the order received. While a restore may be under way, Chromium announces a restored
+   * frame only by its contexts, before the restore commits, so what arrives for contexts of frames the model doesn't
+   * have is here: their creations, ends, and messages. A page's session also keeps here what its realms not yet
+   * reported say, and every console call, exception, and `Log` entry that comes behind a waiting one.
    */
   orphans?: Array<Orphan> | undefined
   event: DispatchContext
@@ -957,10 +959,62 @@ export interface Deferrable {
   readonly attaches?: boolean | undefined
 }
 
-/** An event of an execution context whose frame the model doesn't have yet. */
+/**
+ * An event of `TargetEntry.orphans`: a message, or the creation or end of a context whose frame the model doesn't have
+ * yet.
+ */
 export interface Orphan extends Deferrable {
-  readonly contextId: number
+  readonly contextId: number | undefined
   readonly uniqueId: string | undefined
+  /** For a message: whether what it is reported with is still to come. */
+  readonly waits?: (() => boolean) | undefined
+  /** For a message of a frame that wasn't listed as it was received: takes its realm, if that exists by now. */
+  readonly takeRealm?: (() => void) | undefined
+}
+
+/**
+ * Reports a session's kept messages in the order received, up to the first that still waits, or all of them
+ * `regardless`. What is kept of contexts stays until the frame tree is read.
+ */
+export const reportKept = (target: TargetEntry, regardless = false): void => {
+  const kept = target.orphans
+  if (kept === undefined) return
+  for (let index = 0; index < kept.length;) {
+    const each = kept[index]!
+    if (each.waits === undefined) {
+      index++
+      continue
+    }
+    if (!regardless && each.waits()) return
+    kept.splice(index, 1)
+    each.fold()
+  }
+}
+
+/**
+ * Folds events kept aside, in the order given. A message that still waits is kept again, and so is every message after
+ * it. Each takes its realm here, which may be gone by the time a message kept again is reported.
+ */
+export const foldKept = (target: TargetEntry, events: ReadonlyArray<Deferrable | Orphan>): void => {
+  for (const event of events) {
+    if ("waits" in event && event.waits !== undefined) {
+      event.takeRealm?.()
+      if (target.orphans?.some((orphan) => orphan.waits !== undefined) === true || event.waits()) {
+        ;(target.orphans ??= []).push(event)
+        continue
+      }
+    }
+    event.fold()
+  }
+}
+
+/**
+ * Drops what is kept of contexts whose frames were never listed, their messages with them, and reports the rest as
+ * {@link reportKept} does.
+ */
+export const dropUnlisted = (target: TargetEntry, regardless = false): void => {
+  target.orphans = target.orphans?.filter((each) => each.waits !== undefined)
+  reportKept(target, regardless)
 }
 
 export interface BeforeUnloadAttempt {

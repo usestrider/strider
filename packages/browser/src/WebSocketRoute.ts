@@ -449,7 +449,16 @@ export interface Connection {
    */
   readonly id: Id
   /**
-   * The URL the page constructed, with `http` and `https` turned into `ws` and `wss`.
+   * The socket's URL: what the page gave `new WebSocket`, with `http` and `https` turned into `ws` and `wss`. A
+   * relative URL is resolved against the document's base URL, which `<base href>` sets, and in a worker against the
+   * worker's URL.
+   *
+   * **Gotchas**
+   *
+   * Firefox's own `WebSocket` ignores `<base href>` and `history.replaceState`, and resolves a relative URL against
+   * the URL the document loaded from. With a script route in place, every socket the page makes, whether or not a
+   * route matches it, follows the base URL instead, so it can differ from the one the same page connects to without
+   * the route.
    *
    * **Example** (Reading it)
    *
@@ -623,6 +632,8 @@ export interface Connection {
  * Once it is removed, no document has the route, one opened while it was being removed included, except one that
  * couldn't answer while the route was being installed, as with a dialog open, or a page that hasn't answered the
  * removal yet: either loses the route when it answers.
+ * A document in the back/forward cache loses the route once its page is restored, except after a restore that goes
+ * unnoticed: one the page starts itself on Firefox or WebKit.
  *
  * A page that doesn't answer, as one with a dialog open on it, is waited for one command timeout
  * (`Protocol.CommandTimeout`, 30 seconds by default) at most, and `remove` returns. The page loses the route once it

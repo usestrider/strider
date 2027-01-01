@@ -25,6 +25,7 @@ import {
   type DocumentEntry,
   dropOwnedCollectors,
   dropPendingWhere,
+  dropUnlisted,
   endConnections,
   endObligations,
   type FrameEntry,
@@ -37,6 +38,7 @@ import {
   type PageEntry,
   type RealmEntry,
   removeCloseRequest,
+  reportKept,
   restorePending,
   retireFrame,
   retireLeft,
@@ -47,15 +49,19 @@ import {
 
 // ── Ending things ─────────────────────────────────────────────────────────────────────────────────────────
 
-export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason) =>
+export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.CloseReason) => {
+  const awaited = !realm.ended && realm.pending
   Kit.removeRealm(state.buffer, realm, reason, (realm) => {
     state.realms.delete(realm.id)
     state.realmsByContext.delete(contextKey(realm.target, realm.contextId))
     state.realmsByUnique.delete(realm.uniqueId)
     if (realm.target.realm === realm) realm.target.realm = undefined
-    HostBridge.discard(state, realm)
+    HostBridge.discard(state, realm, reason)
     forgetHandles(state, realm)
   })
+  // No message waits for a realm that is gone, and one at the head of the queue would hold all behind it
+  if (awaited) reportKept(realm.target)
+}
 
 /** The handles a realm made go with it: a later use of one fails as `Gone`, its realm's end. */
 const forgetHandles = (state: State, realm: RealmEntry) => {
@@ -78,7 +84,7 @@ const forgetNavigation = (state: State, navigation: NavigationEntry) => {
 /** Once no restore may be under way, attaches the frames held for one and drops what waited for restored frames. */
 export const releaseAfterTraversal = (state: State, page: PageEntry): void => {
   if (restorePending(state, page)) return
-  page.target.orphans = undefined
+  dropUnlisted(page.target)
   // A traversal that ended without a commit left the document it was to replace, which what was kept is then about
   const incoming = page.incoming
   if (incoming !== undefined) {
@@ -227,6 +233,8 @@ export const adoptPending = (state: State, frame: FrameEntry, document: Document
       HostBridge.flush(state, realm.target)
     })
   }
+  // What they logged, and what came behind it
+  reportKept(frame.page.target)
 }
 
 /** Where `frame` is an out-of-process frame's own, the button pressed in it is gone. */

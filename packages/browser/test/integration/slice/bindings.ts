@@ -27,6 +27,7 @@ import * as Scope from "effect/Scope"
 import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { site } from "../adapter/harness.ts"
 import { fullySupports, supports } from "./capabilities.ts"
+import { framed } from "./framed.ts"
 import { leaveFromPage } from "./leaveFromPage.ts"
 import * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
@@ -49,25 +50,6 @@ const outcome = (page: Page.Page, name: string, args: ReadonlyArray<unknown>) =>
     [name, args] as const
   )
 const timeout = 60_000
-
-/**
- * Loads a page of `origin` holding a same-site iframe and a cross-site one. Returns what runs a function in the main
- * world of each of the three documents, in that order.
- */
-const framed = Effect.fnUntraced(function*(page: Page.Page, origin: string, crossSite: string) {
-  const same = fixtureUrl(origin, "<p>same</p>")
-  const cross = fixtureUrl(crossSite, "<p>cross</p>")
-  yield* page.goto(
-    fixtureUrl(origin, `<iframe id="same" src="${same}"></iframe><iframe id="cross" src="${cross}"></iframe>`),
-    { waitUntil: "load" }
-  )
-  return Effect.fnUntraced(function*(run: () => string | Promise<string>) {
-    const inPage = yield* page.evaluateInMainWorld(run)
-    const inSame = yield* (yield* page.frame(page.locator("#same")).resolve).evaluateInMainWorld(run)
-    const inCross = yield* (yield* page.frame(page.locator("#cross")).resolve).evaluateInMainWorld(run)
-    return [inPage, inSame, inCross]
-  })
-})
 
 export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unknown>) =>
   describe(`${name} bindings`, () => {
@@ -694,7 +676,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           assert.strictEqual(yield* outcome(page, "add", [4, 5]), "resolved 9")
         }).pipe(Effect.scoped))
 
-      if (name === "Firefox") {
+      if (name !== "WebKit") {
         it.effect("a restored page still hides a WebSocket route's channel", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -1562,6 +1544,13 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           })
           yield* context.addInitScript(() => {
             ;((document as any).ran ??= []).push("second")
+            // An absolute URL, in a document that may have no URL of its own yet
+            try {
+              const socket = new WebSocket("ws://strider.invalid/socket")
+              Object.assign(document, { made: socket.url })
+            } catch (error) {
+              Object.assign(document, { made: String(error) })
+            }
           })
           const html = `<script>window.report = (async () => ({
             sum: typeof window.add === "function" ? await window.add(2, 3) : "no binding",
@@ -1572,7 +1561,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             }),
             date: new Date().toISOString(),
             ran: document.ran ?? [],
-            seen: document.seen ?? null
+            seen: document.seen ?? null,
+            made: document.made ?? null
           }))()</script>`
           const page = yield* context.newPage
           const report = page.evaluateInMainWorld(() => (window as any).report as Promise<Record<string, any>>)
@@ -1582,7 +1572,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               sum: 5,
               socket: "open",
               date: "2027-01-01T08:00:00.000Z",
-              ran: ["first", "second"]
+              ran: ["first", "second"],
+              made: "ws://strider.invalid/socket"
             })
             assert.deepStrictEqual(
               [

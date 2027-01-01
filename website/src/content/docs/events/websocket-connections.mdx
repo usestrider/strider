@@ -62,6 +62,11 @@ once it has checked the connections that arrived before, without waiting for its
 the document ends or the registration is removed. The limits are in the
 [Gotchas of `observeWebSockets`](/docs/api/browser/WebSocketObservation).
 
+A page restored from the back/forward cache, as `page.back()` can restore it, is watched as the registrations then
+say. Sockets open as it was left are reported no further. Its own `pageshow` runs first: a registration added while it
+was cached misses a socket opened there, and on Firefox so does one kept. A restore the page starts itself, such as by
+`history.back()`, goes unnoticed on Firefox and WebKit, and the page doesn't catch up.
+
 ## Which source reported it
 
 Where the browser reports sockets too, as on Chromium and stock WebKit, a watched socket is reported twice: once by
