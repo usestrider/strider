@@ -152,8 +152,15 @@ const originFromEdge = (
   // CSS pixels per pixel of the deprecated fields
   const scale = css.clientWidth / visualViewport.clientWidth
   // The deprecated layout viewport is measured from the edges, and the visual viewport less its offset from the origin.
-  // Chromium floors the former to whole device pixels, so the latter is floored too, allowing for float error.
-  const axis = (fromEdge: number, fromOrigin: number) => (fromEdge - Math.floor(fromOrigin / scale + 0.01)) * scale
+  // Chromium floors the former to whole device pixels, so their difference is the distance less a fraction of a pixel.
+  const axis = (fromEdge: number, fromOrigin: number) => {
+    const devicePixels = fromOrigin / scale
+    const estimate = fromEdge - devicePixels
+    // Under a pixel is no distance at all
+    if (estimate < 1) return 0
+    // The CSS values are 32-bit floats, so their error grows with the distance scrolled
+    return Math.ceil(estimate - Math.min(0.5, 0.01 + Math.abs(devicePixels) * 2 ** -22)) * scale
+  }
   return {
     x: axis(layoutViewport.pageX, css.pageX - css.offsetX),
     y: axis(layoutViewport.pageY, css.pageY - css.offsetY)
