@@ -8779,13 +8779,13 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
+                yield* frame.evaluate(() =>
+                  Reflect.get(window, "innerGlobal") ?? null
+                ),
                 null
               )
               assert.strictEqual(
-                yield* frame.evaluate(() =>
-                  document.querySelector("p")!.textContent
-                ),
+                yield* frame.evaluate(() => document.querySelector("p")!.textContent),
                 "inner"
               )
             }
