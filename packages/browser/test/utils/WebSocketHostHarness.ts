@@ -17,8 +17,11 @@ export const harness = Effect.fnUntraced(
     options?: {
       readonly capture?: boolean
       readonly onUnregister?: Effect.Effect<void>
+      /** Runs before a declaration is answered. */
+      readonly onDeclare?: (declaration: Adapter.Declaration) => Effect.Effect<void>
       readonly releaseHandles?: Adapter.AdapterConnection["releaseHandles"]
       readonly realm?: Adapter.AdapterConnection["realm"]
+      readonly settled?: Adapter.AdapterConnection["settled"]
     }
   ) {
     let bridge!: Adapter.HostBridge
@@ -34,9 +37,11 @@ export const harness = Effect.fnUntraced(
         ownership: "launched" as const,
         ...(evaluate === undefined ? {} : { evaluate }),
         ...(options?.realm === undefined ? {} : { realm: options.realm }),
+        ...(options?.settled === undefined ? {} : { settled: options.settled }),
         ...(options?.releaseHandles === undefined ? {} : { releaseHandles: options.releaseHandles }),
         declare: (scope, declaration) =>
           fake.declare(scope, declaration).pipe(
+            Effect.tap(() => options?.onDeclare?.(declaration) ?? Effect.void),
             Effect.tap(() => Effect.addFinalizer(() => options?.onUnregister ?? Effect.void)),
             Effect.tap(() =>
               Effect.sync(() => {
