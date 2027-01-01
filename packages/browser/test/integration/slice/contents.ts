@@ -3375,9 +3375,7 @@ register(function (self, n) {
               "x!"
             )
             assert.strictEqual(
-              yield* handle.evaluate((value) =>
-                value.element.textContent
-              ),
+              yield* handle.evaluate((value) => value.element.textContent),
               "hello"
             )
             const several = reasonOf(
