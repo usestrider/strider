@@ -28615,6 +28615,65 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         assert.deepStrictEqual(said(h), [["kept", true]])
       })
     ))
+
+  it.live("keeps waiting messages, with their arguments, through a resync during a traversal", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.adapter.declare({ _tag: "Browser" } as any, { _tag: "ConsoleArguments" })
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.emit("Runtime.consoleAPICalled", {
+          ...logged(2, "before"),
+          args: [{ type: "object", objectId: "object-before", description: "before" }]
+        })
+        yield* blocked(h)
+        yield* resync(h)
+        yield* say(h, 2, "after")
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [])
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [["before", true], ["entry", false], ["after", true]])
+        const fact = h.facts.find((fact) => fact._tag === "ConsoleMessage" && fact.message.text === "before")
+        assert.strictEqual(fact?._tag, "ConsoleMessage")
+        if (fact?._tag !== "ConsoleMessage") return
+        const argument = fact.args!.values[0]!
+        assert.isTrue("handle" in argument)
+        // The handle names the logged object, so releasing it releases that
+        yield* fact.args!.release([(argument as { readonly handle: Adapter.HandleId }).handle])
+        yield* h.settle
+        assert.deepStrictEqual(
+          h.sent.flatMap((command) => command.method === "Runtime.releaseObject" ? [command.params.objectId] : []),
+          ["object-before"]
+        )
+      })
+    ))
+
+  it.live("reports waiting messages as the page's session ends, ahead of the page's removal", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* say(h, 2, "before")
+        yield* blocked(h)
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [])
+        yield* h.browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "P", targetId: "T1" } })
+        yield* h.settle
+        // The pending realm is never reported, so nothing names it
+        assert.deepStrictEqual(said(h), [["before", false], ["entry", false]])
+        assert.deepStrictEqual(
+          h.facts.flatMap((fact) =>
+            fact._tag === "ConsoleMessage"
+              ? [fact.message.text]
+              : fact._tag === "NavigableRemoved"
+              ? ["removed"]
+              : []
+          ),
+          ["before", "entry", "removed"]
+        )
+      })
+    ))
 })
 
 describe("CDP records of requests with no reported end", () => {
