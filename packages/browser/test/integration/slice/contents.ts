@@ -8414,6 +8414,54 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
+        it.effect("reaches an iframe that moves to another site as its busy page is restored", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            const next = fixtureUrl(crossSite, "<p>next</p>")
+            const back = fixtureUrl(origin, "<p>back</p>")
+            const leaves = (script: string) =>
+              fixtureUrl(origin, `<script>onpageshow = (event) => { if (event.persisted) { ${script} } }</script>`)
+            // One changes its URL before it leaves, and the other comes straight back
+            const staying = leaves(`history.pushState(null, "", "#pushed"); location.replace(${JSON.stringify(next)})`)
+            const returning = leaves(
+              `location.replace(${
+                JSON.stringify(fixtureUrl(crossSite, `<script>location.replace(${JSON.stringify(back)})</script>`))
+              })`
+            )
+            // Busy, the page answers with its frames only once they have moved
+            const busy = `<script>onpageshow = (event) => {
+              if (event.persisted) setTimeout(() => { const end = performance.now() + 400; while (performance.now() < end); })
+            }</script>`
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              yield* page.goto(
+                fixtureUrl(origin, `<iframe src="${staying}"></iframe><iframe src="${returning}"></iframe>${busy}`),
+                { waitUntil: "load" }
+              )
+              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              yield* page.back({ waitUntil: "load" })
+              const tree = yield* page.frames.waitFor((tree) =>
+                tree.children.length === 2
+              )
+              const texts = yield* Effect.forEach(tree.children, (child) =>
+                Effect.flatMap(page.frameById(child.id), (frame) =>
+                  frame.evaluate(() => document.querySelector("p")?.textContent).pipe(
+                    Effect.repeat({
+                      until: (text) =>
+                        text !== undefined,
+                      schedule: Schedule.spaced("10 millis")
+                    })
+                  )))
+              assert.deepStrictEqual([...texts].sort(), ["back", "next"])
+              assert.deepStrictEqual(
+                (yield* page.frames).children.map((child) =>
+                  child.url
+                ).sort(),
+                [back, next].sort()
+              )
+            }))
+          }), timeout)
+
         it.effect("lists a restored page's frames, nested ones too, as back() and forward() return", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
@@ -8455,7 +8503,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
                   child.url === sameSite
                 )
                 assert.strictEqual(
-                  tree.children.find((child) => child.url === direct)?.children[0]?.url,
+                  tree.children.find((child) =>
+                    child.url === direct
+                  )?.children[0]?.url,
                   deep
                 )
                 const nested = same?.children[0]
