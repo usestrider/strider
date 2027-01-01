@@ -28451,6 +28451,170 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       assert.deepStrictEqual(urls, ["about:blank", `${url}same`])
       assert.isTrue(facts.some((fact) => fact._tag === "DocumentOpened"))
     }).pipe(Effect.scoped))
+
+  const say = (h: Harness, contextId: number, value: string, timestamp = 0) =>
+    h.emit("Runtime.consoleAPICalled", { ...logged(contextId, value), timestamp })
+  const blocked = (h: Harness) => h.emit(...entry("entry", 1))
+  const throwNowhere = (h: Harness) =>
+    h.emit("Runtime.exceptionThrown", {
+      timestamp: 2,
+      exceptionDetails: { exceptionId: 1, text: "Uncaught nowhere", lineNumber: 0, columnNumber: 0 }
+    })
+  /** The messages and exceptions reported, in order, each with whether it names a realm. */
+  const said = (h: Harness) =>
+    h.facts.flatMap((fact) =>
+      fact._tag === "ConsoleMessage"
+        ? [[fact.message.text, Option.isSome(fact.realm)]]
+        : fact._tag === "UncaughtException"
+        ? [[fact.exception.message, Option.isSome(fact.realm)]]
+        : []
+    )
+
+  it.live("reports what a restored page's session says in the order received, once the commit is heard", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.adapter.declare({ _tag: "Browser" } as any, { _tag: "ConsoleArguments" })
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* say(h, 2, "before")
+        yield* blocked(h)
+        yield* throwNowhere(h)
+        yield* h.emit("Page.frameAttached", { frameId: "added", parentFrameId: "T1" })
+        yield* h.emit("Runtime.executionContextCreated", context(3, "added"))
+        yield* h.emit("Runtime.consoleAPICalled", {
+          ...logged(3, "added"),
+          args: [{ type: "object", objectId: "object-added", description: "added" }]
+        })
+        yield* h.emit("Runtime.executionContextDestroyed", destroyed(3))
+        yield* h.emit("Page.frameDetached", { frameId: "added", reason: "remove" })
+        yield* say(h, 0, "gone")
+        yield* say(h, 2, "after")
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [])
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [
+          ["before", true],
+          ["entry", false],
+          ["nowhere", false],
+          ["added", true],
+          ["gone", false],
+          ["after", true]
+        ])
+        // The removed frame's argument has nothing to name, so releasing it releases nothing
+        const fact = h.facts.find((fact) => fact._tag === "ConsoleMessage" && fact.message.text === "added")
+        assert.strictEqual(fact?._tag, "ConsoleMessage")
+        if (fact?._tag !== "ConsoleMessage") return
+        const argument = fact.args!.values[0]!
+        assert.isTrue("handle" in argument)
+        yield* fact.args!.release([(argument as { readonly handle: Adapter.HandleId }).handle])
+        yield* h.settle
+        assert.deepStrictEqual(h.sent.filter((command) => command.method === "Runtime.releaseObject"), [])
+      })
+    ))
+
+  it.live("reports the kept messages in order where a traversal ends with no commit", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* say(h, 2, "before")
+        yield* blocked(h)
+        yield* say(h, 2, "after")
+        yield* h.emit("Network.requestWillBeSent", {
+          requestId: "traversal",
+          loaderId: "traversal",
+          frameId: "T1",
+          type: "Document",
+          documentURL: url,
+          request: {
+            url,
+            method: "GET",
+            headers: {},
+            initialPriority: "VeryHigh",
+            referrerPolicy: "no-referrer"
+          },
+          initiator: { type: "other" },
+          redirectHasExtraInfo: false,
+          timestamp: 0,
+          wallTime: 0
+        })
+        yield* h.emit("Network.loadingFailed", {
+          requestId: "traversal",
+          timestamp: 0,
+          type: "Document",
+          errorText: "net::ERR_ABORTED"
+        })
+        yield* h.emit("Page.frameStoppedLoading", { frameId: "T1" })
+        yield* h.settle
+        assert.lengthOf(h.ended(), 1)
+        assert.deepStrictEqual(said(h), [["before", true], ["entry", false], ["after", true]])
+      })
+    ))
+
+  it.live("reports the kept messages of listed frames as contexts are cleared again", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.emit("Runtime.executionContextCreated", context(3, "same"))
+        yield* say(h, 2, "before")
+        yield* say(h, 3, "unlisted")
+        yield* blocked(h)
+        yield* say(h, 2, "after")
+        yield* h.emit(...cleared)
+        yield* h.settle
+        // The pending realm is never reported, so nothing names it
+        assert.deepStrictEqual(said(h), [["before", false], ["entry", false], ["after", false]])
+      })
+    ))
+
+  it.live("doesn't hold a restored page's messages for a silent frame the tree has yet to list", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.held = true
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(1, "same"))
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* say(h, 2, "before")
+        yield* blocked(h)
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [["before", true], ["entry", false]])
+        yield* say(h, 2, "after")
+        yield* h.settle
+        assert.deepStrictEqual(said(h).at(-1), ["after", true])
+        yield* h.answerTree
+      })
+    ))
+
+  it.live("reports on a later restore a message dropped for a frame that wasn't listed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const restored = Effect.gen(function*() {
+          yield* h.leaveAndReturn
+          yield* h.emit("Runtime.executionContextCreated", context(3, "same"))
+          yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+          yield* say(h, 3, "kept", 5)
+          yield* h.restore
+          yield* h.settle
+        })
+        yield* restored
+        assert.deepStrictEqual(said(h), [])
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "L2",
+          url,
+          navigationType: "differentDocument"
+        })
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", url), type: "Navigation" })
+        yield* h.settle
+        h.trees.current = tree(node("same"))
+        yield* restored
+        assert.deepStrictEqual(said(h), [["kept", true]])
+      })
+    ))
 })
 
 describe("CDP records of requests with no reported end", () => {
