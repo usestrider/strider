@@ -944,6 +944,8 @@ export interface Deferrable {
   readonly restarts?: boolean | undefined
   /** Whether it attaches that frame. */
   readonly attaches?: boolean | undefined
+  /** The session of a cached iframe that heard it and ended before the iframe was listed. */
+  readonly ended?: TargetEntry | undefined
 }
 
 /**

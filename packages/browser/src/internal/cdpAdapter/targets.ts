@@ -1352,9 +1352,11 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   }
   if (target.kind === "iframe") {
     // One that goes while still cached, as by moving to its parent's renderer during a restore, is never adopted: what
-    // it said of its frames folds with the rest of what the restore kept
+    // it said of its frames is kept with the rest of what the restore kept, marked as this session's
     if (target.cached === true) {
-      const heard = target.heard?.splice(0).filter((event) => event.frame !== undefined) ?? []
+      const heard = (target.heard?.splice(0) ?? []).flatMap((event) =>
+        event.frame === undefined ? [] : [{ ...event, ended: target }]
+      )
       ;(target.page?.restoring ?? target.page?.incoming)?.unlisted.push(...heard)
       // So that they fold rather than being kept again
       target.cached = false
@@ -1636,8 +1638,10 @@ export const restoreWorkers = (
  * its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it. Those
  * attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
  * `unlisted` since the incoming document took over among them, contexts, and what the sessions kept for its cached
- * iframes heard are kept meanwhile, and folded in the order received once the tree's frames are listed. The effect
- * returned ends once the frames are listed, those attached inside them included.
+ * iframes heard are kept meanwhile, and folded in the order received once the tree's frames are listed. What an ended
+ * session of an iframe heard is dropped where the iframe has committed a document on another session since, as it was
+ * about the document that commit replaced. The effect returned ends once the frames are listed, those attached inside
+ * them included.
  */
 export const restoreFrames = (
   state: State,
@@ -1656,7 +1660,19 @@ export const restoreFrames = (
     }
   }
   const install = (tree: Page.FrameTree, received: number) => {
-    const events = [...restoring.unlisted.splice(0), ...(target.orphans?.splice(0) ?? [])]
+    const kept = [...restoring.unlisted.splice(0), ...(target.orphans?.splice(0) ?? [])]
+    // The sessions showing a document in each frame before the tree's are listed, which no commit is heard for
+    const showing = new Map(
+      Array.from(state.frames.values()).flatMap((each) =>
+        each.document === undefined ? [] : [[each.frameId, each.owner] as const]
+      )
+    )
+    // The new document's commit may have applied, or be kept too, as where its parent isn't listed yet
+    const movedOn = (ended: TargetEntry) =>
+      (showing.get(ended.targetId) ?? ended) !== ended ||
+      kept.some((event) => event.ended !== ended && event.frame === ended.targetId && event.commits !== undefined)
+    const events = kept
+      .filter((event) => event.ended === undefined || !movedOn(event.ended))
       .sort((a, b) => a.received - b.received)
     const dropped = new Set<Deferrable>()
     // The tree says where a frame is, not how it got there, which only the frame's own events do
