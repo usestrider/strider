@@ -9325,7 +9325,7 @@ describe("CDP iframes handed back to their page's session", () => {
           },
           type: "Navigation"
         }, { state, target: fixture.target, received: 1 })
-      const commits = (frame: string, parentId: string, on: State.TargetEntry, loaderId = `${frame}-2`) =>
+      const commits = (frame: string, parentId: string, on: State.TargetEntry, loaderId = `${frame}-2`, received = 1) =>
         navigation.apply("Page.frameNavigated", {
           frame: {
             id: frame,
@@ -9336,14 +9336,15 @@ describe("CDP iframes handed back to their page's session", () => {
             mimeType: "text/html"
           },
           type: "Navigation"
-        }, { state, target: on, received: 1 })
+        }, { state, target: on, received })
       /** A request pausing on a target's session, or on the browser's with no target. */
       const pauses = (
         id: string,
         url: string,
         frameId: string,
         target: State.TargetEntry | undefined,
-        resourceType = "Fetch"
+        resourceType = "Fetch",
+        received = 1
       ) =>
         obligations.apply("Fetch.requestPaused", {
           requestId: `${target === undefined ? "browser" : "own"}-${id}`,
@@ -9351,7 +9352,7 @@ describe("CDP iframes handed back to their page's session", () => {
           frameId,
           resourceType,
           request: { url, method: "GET", headers: {}, initialPriority: "High", referrerPolicy: "no-referrer" }
-        }, { state, target, received: 1 })
+        }, { state, target, received })
       const network = Network.register(Kit.handlers<State.Event>())
       /** A request the page's session reports the iframe's new document making. */
       const reports = (id: string, url: string, redirectResponse?: unknown) =>
@@ -9411,8 +9412,8 @@ describe("CDP iframes handed back to their page's session", () => {
           target: fixture.target,
           received: 1
         })
-      const loaded = (frameId: string, target: State.TargetEntry) =>
-        navigation.apply("Page.frameStoppedLoading", { frameId }, { state, target, received: 1 })
+      const loaded = (frameId: string, target: State.TargetEntry, received = 1) =>
+        navigation.apply("Page.frameStoppedLoading", { frameId }, { state, target, received })
       const gone = (frameId: string, target: State.TargetEntry) =>
         navigation.apply("Page.frameDetached", { frameId, reason: "remove" }, { state, target, received: 1 })
       const route = Declare.declare(state, { _tag: "Page", page: fixture.page.id }, {
@@ -9911,6 +9912,44 @@ describe("CDP iframes handed back to their page's session", () => {
       assert.deepStrictEqual(harness.browserSent(), ["browser Fetch.enable"])
       assert.isTrue(harness.state.handedBackUnlisted.has("child"))
     }).pipe(Effect.scoped))
+
+  /** Lists the page's restored iframes, reading a frame tree that names none. */
+  const lists = (harness: Harness) =>
+    Targets.restoreFrames(
+      harness.state,
+      {
+        ...harness.page,
+        session: {
+          ...harness.page.session,
+          sendSequenced: () =>
+            Effect.succeed({
+              received: 10,
+              result: { frameTree: { frame: { id: harness.page.page!.id, loaderId: "restored" } } }
+            })
+        } as unknown as ProtocolClient.Session
+      },
+      harness.state.navigables.get(harness.page.page!.id)!.document!,
+      []
+    )
+
+  for (const event of ["commit", "stop"] as const) {
+    it.effect(`keeps covering a later move as an earlier load's ${event} folds`, () =>
+      Effect.gen(function*() {
+        const harness = yield* setup()
+        const child = yield* restoredMoving(harness)
+        harness.pageCommits("restored")
+        if (event === "commit") harness.commits("child", "T1", child, "document", 2)
+        else harness.loaded("child", child, 2)
+        harness.pauses("second", "https://page.test/second", "child", child, "Document", 3)
+        yield* lists(harness)
+        yield* harness.delivered
+        assert.strictEqual(harness.state.frames.get("child")?.owner, child)
+        assert.strictEqual(harness.browserSent().at(-1), "browser Fetch.enable")
+        harness.commits("child", "T1", child, "second", 11)
+        yield* harness.delivered
+        assert.strictEqual(harness.browserSent().at(-1), "browser Fetch.disable")
+      }).pipe(Effect.scoped))
+  }
 
   it.effect("stops covering a restored iframe once the frame tree can't be read", () =>
     Effect.gen(function*() {
