@@ -13,18 +13,26 @@ export const install = (secret?: string) => {
   const microtask = global.queueMicrotask.bind(global)
   const wellFormed = global.String.prototype.toWellFormed
   const blobBytes = global.Blob.prototype.arrayBuffer
-  const getter = (prototype: any, name: string) => {
+  const findGetter = (prototype: any, name: string) => {
     for (let at = prototype; at !== null; at = Object.getPrototypeOf(at)) {
       const get = Object.getOwnPropertyDescriptor(at, name)?.get
       if (get !== undefined) return get
     }
-    throw new TypeError(`No ${name} getter`)
+    return undefined
+  }
+  const getter = (prototype: any, name: string) => {
+    const get = findGetter(prototype, name)
+    if (get === undefined) throw new TypeError(`No ${name} getter`)
+    return get
   }
   const bufferLength = getter(global.ArrayBuffer.prototype, "byteLength")
   const blobSize = getter(global.Blob.prototype, "size")
   const isView = global.ArrayBuffer.isView
-  // A worker has no `Node`. A page's `<form name="baseURI">` takes the place of `document.baseURI`.
-  const baseURI = global.Node === undefined ? undefined : getter(global.Node.prototype, "baseURI")
+  // From the document's own prototypes: a page can declare its own `Node`, and a `<form name="baseURI">` takes the
+  // place of `document.baseURI`. A worker has no document, or one its script made, which has no such getter.
+  const baseURI = global.document == null
+    ? undefined
+    : findGetter(Object.getPrototypeOf(global.document), "baseURI")
   // Brand checks, which hold for a buffer or Blob from another window, where `instanceof` doesn't.
   const isBuffer = (value: any) => {
     if (typeof value !== "object" || value === null) return false
