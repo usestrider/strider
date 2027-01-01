@@ -27808,7 +27808,11 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         const foreign = [
           "Runtime.executionContextCreated",
           {
-            context: { ...context(7, "child").context, name: "theirs", auxData: { frameId: "child", isDefault: false } }
+            context: {
+              ...context(7, "child").context,
+              name: "__strider_theirs",
+              auxData: { frameId: "child", isDefault: false }
+            }
           }
         ] as const
         h.attaching.replays["again-child Runtime.enable"] = [gone("theirs", 5)]
@@ -27835,9 +27839,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           yield* h.restore
           yield* h.settle
           assert.deepStrictEqual(h.messages(), ["before", "gone", "after"])
-          const committed = h.facts.findIndex((fact) =>
-            fact._tag === "NavigationEnded" && fact.outcome._tag === "Restored"
-          )
+          const started = h.facts.findIndex((fact) => fact._tag === "NavigationStarted")
+          const committed = h.facts.findIndex((fact, index) => index > started && fact._tag === "DocumentCommitted")
           assert.isBelow(committed, h.facts.findIndex((fact) => fact._tag === "ConsoleMessage"))
         })
       ))

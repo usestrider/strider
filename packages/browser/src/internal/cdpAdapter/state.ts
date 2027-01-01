@@ -110,10 +110,13 @@ const remembered = 10_000
 
 export type MessageKind = "console" | "exception" | "entry"
 
-/** How many times each message of a kind was reported or heard, the oldest first. */
-export type Tally = Partial<Record<MessageKind, Map<string, number>>>
+/**
+ * How many times each message of a kind was reported or heard, the oldest first. `instant` counts console calls by
+ * time alone, whatever context they name.
+ */
+export type Tally = Partial<Record<MessageKind | "instant", Map<string, number>>>
 
-const tallied = (tally: Tally, kind: MessageKind, key: string, count: number) => {
+const tallied = (tally: Tally, kind: keyof Tally, key: string, count: number) => {
   const counts = tally[kind] ??= new Map()
   counts.set(key, count)
   if (counts.size > remembered) counts.delete(counts.keys().next().value!)
@@ -145,6 +148,15 @@ export const reportedBefore = (
   const page = target.page
   if (page === undefined) return false
   const key = kind === "entry" ? `${at} ${id}` : `${target.targetId} ${at} ${id}`
+  const nth = heardAgain(target, kind, key, received)
+  const reported = page.reported ??= {}
+  if (nth <= (reported[kind]?.get(key) ?? 0)) return true
+  tallied(reported, kind, key, nth)
+  return false
+}
+
+/** How many copies of a message the session has now heard since its last replay began. */
+const heardAgain = (target: TargetEntry, kind: keyof Tally, key: string, received: number): number => {
   if (target.hearAfreshAfter !== undefined && received > target.hearAfreshAfter) {
     target.hearAfreshAfter = undefined
     replaying(target)
@@ -152,10 +164,44 @@ export const reportedBefore = (
   const hearing = target.hearing ??= {}
   const nth = (hearing[kind]?.get(key) ?? 0) + 1
   tallied(hearing, kind, key, nth)
+  return nth
+}
+
+/**
+ * {@link reportedBefore} for a console call. Chromium sends a call with context 0 once its context is destroyed,
+ * whatever id it had before, so calls are counted by time too: one with context 0 is new only where the page has
+ * reported fewer calls of its time than the session has now heard.
+ */
+export const callReportedBefore = (
+  target: TargetEntry,
+  at: number,
+  contextId: number,
+  received: number
+): boolean => {
+  const page = target.page
+  if ((target.kind !== "page" && target.kind !== "iframe") || page === undefined) return false
+  const key = `${target.targetId} ${at}`
+  const nth = heardAgain(target, "instant", key, received)
   const reported = page.reported ??= {}
-  if (nth <= (reported[kind]?.get(key) ?? 0)) return true
-  tallied(reported, kind, key, nth)
+  const count = reported.instant?.get(key) ?? 0
+  if (contextId === 0) {
+    if (nth <= count) return true
+    tallied(reported, "instant", key, nth)
+    return false
+  }
+  if (reportedBefore(target, "console", at, contextId, received)) return true
+  tallied(reported, "instant", key, count + 1)
   return false
+}
+
+/** Counts a console call that isn't reported, so that it isn't either once it comes with context 0. */
+export const leaveCallOut = (target: TargetEntry, at: number, received: number): void => {
+  const page = target.page
+  if ((target.kind !== "page" && target.kind !== "iframe") || page === undefined) return
+  const key = `${target.targetId} ${at}`
+  const nth = heardAgain(target, "instant", key, received)
+  const reported = page.reported ??= {}
+  tallied(reported, "instant", key, Math.max(nth, reported.instant?.get(key) ?? 0))
 }
 
 /** Chromium is about to send a session what it keeps from the start, so its copies are counted afresh. */
@@ -243,6 +289,8 @@ export interface TargetEntry {
    * cached moves to {@link heard}.
    */
   readonly contexts?: Map<string, Deferrable> | undefined
+  /** The ids of the contexts of worlds that aren't this connection's, whose console calls aren't reported. */
+  leftOut?: Set<number> | undefined
   /** For a page's or an iframe's session: the messages heard since Chromium last began sending what it keeps. */
   hearing?: Tally | undefined
   /** The receive sequence after which {@link hearing} starts over, at the first message counted past it. */

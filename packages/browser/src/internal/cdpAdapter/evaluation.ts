@@ -29,10 +29,12 @@ import * as Groups from "../objectGroups.ts"
 import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Urls from "../urls.ts"
+import { captureMarker } from "../webSocketShim.ts"
 import * as WorldNames from "../worldNames.ts"
 import * as HostBridge from "./hostBridge.ts"
 import * as Responses from "./responses.ts"
 import {
+  callReportedBefore,
   canRestore,
   closingOf,
   contentId,
@@ -44,6 +46,7 @@ import {
   frameById,
   type FrameEntry,
   frameOf,
+  leaveCallOut,
   placement,
   placementOf,
   realmEnd,
@@ -262,6 +265,12 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
     })
     return
   }
+  // Another connection's world is its own, not this one's
+  const name = auxData.isDefault === true ? undefined : WorldNames.logical(state.worlds, context.name)
+  if (auxData.isDefault !== true && name === undefined) {
+    ;(target.leftOut ??= new Set()).add(context.id as number)
+    return
+  }
   const frame = frameOf(state, auxData.frameId)
   const document = frame?.document
   if (frame === undefined && auxData.frameId !== undefined && target.page !== undefined) {
@@ -275,9 +284,6 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
     return
   }
   if (frame === undefined || document === undefined) return
-  // Another connection's world is its own, not this one's
-  const name = auxData.isDefault === true ? undefined : WorldNames.logical(state.worlds, context.name)
-  if (auxData.isDefault !== true && name === undefined) return
   const realm = addRealm(state, {
     ...base,
     frame,
@@ -373,6 +379,43 @@ function contextDestroyed(params: Runtime.ExecutionContextDestroyedParams, event
   if (realm !== undefined) removeRealm(state, realm, realmEnd(state, realm))
 }
 
+/**
+ * Reports a console call whose context is destroyed, which Chromium sends with context 0 and its arguments as one
+ * string. Nothing says which frame wrote it, so it is the page's, with no realm, frame, or arguments.
+ */
+const calledInGoneContext = (params: Runtime.ConsoleAPICalledParams, event: Event): void => {
+  const { state, target } = event
+  const page = target?.page
+  if (target === undefined || page === undefined) return
+  const first = params.args[0]?.value
+  // Strider's own call, which the host bridge can't take out of the string
+  if (typeof first === "string" && first.startsWith(captureMarker)) return
+  if (callReportedBefore(target, params.timestamp, 0, event.received)) return
+  const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
+  const fact: Adapter.Fact = {
+    _tag: "ConsoleMessage",
+    realm: Option.none(),
+    args: undefined,
+    message: new ConsoleMessage.ConsoleMessage({
+      level: Kit.consoleLevel(params.type),
+      text: params.args.length === 1 && typeof first === "string"
+        ? first
+        : ConsoleFormat.format(params.args.map(Kit.argumentOf("v8"))),
+      location: Kit.topLocation(stackTrace),
+      stackTrace,
+      origin: { _tag: "Page", page: page.id },
+      frame: Option.none(),
+      source: { _tag: "Page", method: Kit.consoleMethod(params.type) },
+      timestamp: EpochTime.fromMillis(params.timestamp),
+      at: Adapter.now()
+    })
+  }
+  // A realm not yet reported holds its calls, which this one was sent among
+  const pending = Array.from(state.realms.values()).findLast((realm) => realm.target === target && realm.pending)
+  if (pending === undefined) state.buffer.emit(fact)
+  else state.buffer.emitFrom(pending, fact)
+}
+
 const heardAfresh = (_params: unknown, { target }: Event) => {
   if (target !== undefined) replaying(target)
 }
@@ -392,7 +435,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         heldEnd(state, target!, uniqueId, deferred(destroyed, event, contextDestroyed))
       }
       target?.contexts?.clear()
-      if (target !== undefined) target.orphans = undefined
+      if (target !== undefined) {
+        target.orphans = undefined
+        target.leftOut = undefined
+      }
       // With a traversal in flight, what follows on the page's session is the incoming document's
       const page = target?.kind === "page" ? target.page : undefined
       if (page !== undefined && traversing(state, page)) page.incoming ??= { kept: [], unlisted: [] }
@@ -409,12 +455,22 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         ;(target.heard ??= []).push(deferred(params, event, called))
         return
       }
-      const realm = state.realmsByContext.get(contextKey(target, params.executionContextId as number))
-      if (realm === undefined) {
-        orphaned(target, params.executionContextId as number, deferred(params, event, called))
+      const contextId = params.executionContextId as number
+      // Chromium's id for a context destroyed since the call. A worker's is left to find no realm
+      if (contextId === 0 && (target.kind === "page" || target.kind === "iframe")) {
+        // Behind what is kept for frames not yet listed
+        if (target.orphans?.length) {
+          target.orphans.push({ ...deferred(params, event, called), contextId, uniqueId: undefined })
+        } else calledInGoneContext(params, event)
         return
       }
-      if (reportedBefore(target, "console", params.timestamp, params.executionContextId, event.received)) return
+      const realm = state.realmsByContext.get(contextKey(target, contextId))
+      if (realm === undefined) {
+        if (target.leftOut?.has(contextId)) leaveCallOut(target, params.timestamp, event.received)
+        else orphaned(target, contextId, deferred(params, event, called))
+        return
+      }
+      if (callReportedBefore(target, params.timestamp, contextId, event.received)) return
       const stackTrace = Kit.stackFrames(params.stackTrace?.callFrames, 0)
       // Only where a subscriber asked for them does a message keep its arguments, each object as a handle: a
       // service or shared worker's messages where its context's subscriber did
