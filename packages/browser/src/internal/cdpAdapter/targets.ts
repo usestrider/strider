@@ -107,6 +107,7 @@ import {
   endNavigation,
   endPage,
   newFrame,
+  ownSession,
   releaseAfterTraversal,
   removeRealm
 } from "./tree.ts"
@@ -1494,10 +1495,14 @@ const installTree = (
 ): void => {
   const visit = (node: Page.FrameTree, parent: FrameEntry | undefined) => {
     let frame = state.frames.get(node.frame.id)
-    // One added may be another session's already (`addFrame`), as where the tree is read as the frame moves to a
-    // renderer of its own, which is attached before the parent's tree leaves it out
-    if (frame !== undefined) frame.owner = target
-    else if (parent === undefined) return
+    if (frame !== undefined) {
+      // A tree read as a frame moves to a renderer of its own can still have it, once its session is attached. It is
+      // that session's, which also says what document it and the frames inside it show. One that moved back has
+      // detached by now, and one whose renderer is gone has left the frame to its parent's
+      const own = ownSession(state, node.frame.id)
+      if (own !== undefined && own !== target && !rendererGone(own)) return
+      frame.owner = target
+    } else if (parent === undefined) return
     else frame = addFrame(state, node.frame.id, parent, target)
     if (frame.document?.loaderId !== node.frame.loaderId) {
       const navigation = state.navigations.get(node.frame.loaderId)

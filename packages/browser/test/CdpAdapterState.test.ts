@@ -27334,6 +27334,73 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  /** The page lists the frame `late`, which then has a session of its own. */
+  const ownIframe = (h: Harness) =>
+    hear(h, "P", ["Page.frameAttached", { frameId: "late", parentFrameId: "T1" }]).pipe(
+      Effect.andThen(attachAdded(h, "late", "T1", "P"))
+    )
+  const lateNavigated = (loaderId: string, address: string) =>
+    ["Page.frameNavigated", {
+      frame: { ...frameInfo("late", loaderId, address), parentId: "T1" },
+      type: "Navigation"
+    }] as const
+  /** The URLs committed in the frame the page added. */
+  const committedInLate = (h: Harness) => {
+    const frame = h.facts.flatMap((fact) => fact._tag === "FrameAdded" ? [fact.frame] : []).at(-1)!
+    return h.facts.flatMap((fact) =>
+      fact._tag === "DocumentCommitted" && fact.navigable === frame ? [fact.url as string] : []
+    )
+  }
+
+  it.live("keeps the document an iframe's own session committed when the parent's older tree is read", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* ownIframe(h)
+        yield* hear(h, "late", lateNavigated("new-loader", "https://late.test/new"))
+        h.trees.current = tree(node("late"))
+        yield* resync(h)
+        assert.deepStrictEqual(committedInLate(h), ["about:blank", "https://late.test/", "https://late.test/new"])
+      })
+    ))
+
+  it.live("gives a frame back to its parent's tree read after lost messages once its own session has detached", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* ownIframe(h)
+        yield* hear(h, "late", lateNavigated("new-loader", "https://late.test/new"))
+        h.trees.held = true
+        h.trees.current = tree(node("late"))
+        yield* resync(h)
+        // Detached before the tree is answered, as a frame that moved into its parent's renderer is
+        yield* detach(h, "late")
+        yield* h.answerTree
+        assert.deepStrictEqual(committedInLate(h), [
+          "about:blank",
+          "https://late.test/",
+          "https://late.test/new",
+          `${url}late`
+        ])
+        const frame = h.facts.flatMap((fact) => fact._tag === "FrameAdded" ? [fact.frame] : []).at(-1)!
+        h.attaching.held = ["P Page.navigate"]
+        yield* h.adapter.navigate(frame, `${url}next`, { referrer: Option.none(), referrerPolicy: Option.none() }).pipe(
+          Effect.forkScoped
+        )
+        yield* h.pendingRead
+        assert.strictEqual(h.sent.find((command) => command.method === "Page.navigate")?.sessionId, "P")
+      })
+    ))
+
+  it.live("takes a crashed iframe's document from the parent's tree read after lost messages", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* ownIframe(h)
+        yield* hear(h, "late", lateNavigated("new-loader", "https://late.test/new"), ["Inspector.targetCrashed", {}])
+        h.trees.current = tree(node("late"))
+        yield* resync(h)
+        assert.strictEqual(committedInLate(h).at(-1), `${url}late`)
+      })
+    ))
+
   it.live("lists an added iframe whose setup was unanswered as the page was left", () =>
     run((h) =>
       Effect.gen(function*() {
