@@ -6220,6 +6220,57 @@ register(function (self, n) {
           }))
         }), timeout)
 
+      // Firefox alone has Strider complete an image past the document's edge, so these are its rules
+      if (name === "Firefox") {
+        it.effect("completes a JPEG past the document's edge, and rounds and refuses as Firefox does", () =>
+          Effect.gen(function*() {
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* Browser.newContext({
+                emulation: { viewport: { width: 500, height: 500, deviceScaleFactor: 1.5, mobile: false } }
+              })
+              const page = yield* context.newPage
+              yield* page.setContent(
+                `<!DOCTYPE html><style>html { scrollbar-width: none } body { margin: 0 }
+                  div { width: 100vw; height: 600px; background: rgb(20,70,180) }</style><div></div>`
+              )
+              const clip = (x: number, y: number, width: number, height: number) =>
+                page.screenshot({ area: { clip: cssRect({ x, y, width, height }) } })
+
+              const jpeg = yield* page.screenshot({
+                area: { clip: cssRect({ x: 450, y: 10, width: 100, height: 20 }) },
+                format: "jpeg",
+                quality: 90
+              })
+              assert.deepStrictEqual(Array.from(jpeg.subarray(0, 3)), [255, 216, 255])
+              const seen = yield* page.evaluateInMainWorld(async (data: string) => {
+                const image = await createImageBitmap(await (await fetch("data:image/jpeg;base64," + data)).blob())
+                const context = new OffscreenCanvas(image.width, image.height).getContext("2d")!
+                context.drawImage(image, 0, 0)
+                const at = (x: number) =>
+                  Array.from(context.getImageData(x, 15, 1, 1).data)
+                return { width: image.width, height: image.height, inside: at(30), outside: at(120) }
+              }, Buffer.from(jpeg).toString("base64"))
+              assert.deepStrictEqual([seen.width, seen.height], [150, 30])
+              // JPEG's loss moves each channel a little
+              assert.isBelow(Math.abs(seen.inside[2]! - 180), 8)
+              assert.isBelow(Math.max(...seen.outside.slice(0, 3)), 8)
+
+              assert.deepStrictEqual(
+                pngSize(yield* clip(495, 10, 10.75, 11.5)),
+                pngSize(yield* clip(10, 10, 10.75, 11.5)),
+                "rounded as a clip Firefox takes whole"
+              )
+
+              // Past the side Firefox takes, and within it but past what a canvas holds
+              for (const [width, height] of [[70_000, 10], [40_000, 40_000]] as const) {
+                const error = yield* Effect.flip(clip(-10, 0, width, height))
+                assert(error._tag === "PageError")
+                assert.deepInclude(error.reason, { _tag: "InvalidInput", input: "area" })
+              }
+            }))
+          }), timeout)
+      }
+
       // Stock WebKit doesn't take these sizes' rules: it captures device pixels alone
       if (name === "Chromium" || name === "Firefox") {
         it.effect("captures a subpixel clip at the viewport edge at device scale", () =>
@@ -6983,7 +7034,11 @@ register(function (self, n) {
             const hook = vi.spyOn(adapter, "screenshot").mockImplementation(() =>
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
-            yield* Effect.addFinalizer(() => Effect.sync(() => hook.mockRestore()))
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() =>
+                hook.mockRestore()
+              )
+            )
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
             yield* page.locator("#second").focus()
@@ -7065,9 +7120,7 @@ register(function (self, n) {
               Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never))
             )
             yield* Effect.addFinalizer(() =>
-              Effect.sync(() =>
-                hook.mockRestore()
-              )
+              Effect.sync(() => hook.mockRestore())
             )
             const pending = yield* page.screenshot().pipe(Effect.forkChild)
             yield* Deferred.await(ready)
@@ -7139,7 +7192,9 @@ register(function (self, n) {
               { waitUntil: "load" }
             )
             yield* page.locator("#field").focus()
-            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
+            const ratio = yield* page.evaluateInMainWorld(() =>
+              devicePixelRatio
+            )
             // Each capture of the field's box, a blink apart, so a caret that shows in any of them is seen
             for (let i = 0; i < 6; i++) {
               const png = yield* page.screenshot()
@@ -7934,9 +7989,7 @@ register(function (self, n) {
             // Where a context's list is the cookies its pages are sent (QUIRKS.md, Q225), this page is sent all four
             yield* page.goto(`${origin}/app/page`)
             const names = Effect.map(jar.list, (cookies) =>
-              cookies.map((cookie) =>
-                cookie.name
-              ).sort())
+              cookies.map((cookie) => cookie.name).sort())
             assert.deepStrictEqual(yield* names, ["keep", "pref_a", "pref_b", "scoped"])
             yield* jar.remove({ name: /^pref_/g })
             assert.deepStrictEqual(yield* names, ["keep", "scoped"])
@@ -7979,9 +8032,9 @@ register(function (self, n) {
               })
               yield* jar.remove({ name: "chip", partitionKey: news })
               const values = Effect.map(jar.list, (cookies) =>
-                cookies.filter((cookie) => cookie.name !== "keep").map((cookie) =>
-                  Redacted.value(cookie.value)
-                )
+                cookies.filter((cookie) =>
+                  cookie.name !== "keep"
+                ).map((cookie) => Redacted.value(cookie.value))
                   .sort())
               assert.deepStrictEqual(yield* values, ["1", "unpartitioned"])
               // With no partition, a remove reaches every one
@@ -8502,7 +8555,9 @@ document.getElementById("form").addEventListener("submit", (event) => {
                   schedule: Schedule.spaced("10 millis")
                 })
               )
-              const tree = yield* page.frames.waitFor((tree) => tree.children.length === 1)
+              const tree = yield* page.frames.waitFor((tree) =>
+                tree.children.length === 1
+              )
               const frame = yield* page.frameById(tree.children[0]!.id)
               yield* frame.evaluate(() =>
                 (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming).type
@@ -9477,9 +9532,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() =>
-                  Reflect.get(window, "innerGlobal") ?? null
-                ),
+                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
                 null
               )
               assert.strictEqual(
