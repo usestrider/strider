@@ -7991,96 +7991,183 @@ describe("CDP WebSocket bridge", () => {
       )
   )
 
+  const socketPage = Effect.gen(function*() {
+    const browser = yield* makeBrowser
+    const retired = yield* Deferred.make<void>()
+    const ready = yield* Deferred.make<void>()
+    const send = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
+    let bindingName: string | undefined
+    let bridgeToken: string | undefined
+    yield* Effect.gen(function*() {
+      while (true) {
+        const command = yield* browser.next
+        if (command.method === "Runtime.enable" && command.sessionId === "S1") {
+          yield* send("Runtime.executionContextCreated", {
+            context: {
+              id: 1,
+              uniqueId: "main-1",
+              origin: "http://127.0.0.1",
+              name: "",
+              auxData: { frameId: "T1", isDefault: true, type: "default" }
+            }
+          })
+        }
+        if (command.method === "Runtime.addBinding") {
+          bindingName = (command.params as { name?: string } | undefined)?.name
+        }
+        if (command.method === "Page.addScriptToEvaluateOnNewDocument") {
+          const source = (command.params as { source?: string } | undefined)?.source ?? ""
+          const match = /__striderWebSocketCapture:([^"]+)/.exec(source)
+          if (match !== null) bridgeToken = match[1]
+        }
+        const result = command.method === "Browser.getVersion"
+          ? {
+            protocolVersion: "1.3",
+            product: "Chrome/155.0.8059.79",
+            revision: "test",
+            userAgent: "HeadlessChrome",
+            jsVersion: "test"
+          }
+          : command.method === "Target.getBrowserContexts"
+          ? { browserContextIds: [] }
+          : command.method === "Page.getFrameTree"
+          ? {
+            frameTree: {
+              frame: {
+                id: "T1",
+                loaderId: "initial",
+                url: "http://127.0.0.1/initial",
+                securityOrigin: "http://127.0.0.1",
+                mimeType: "text/html"
+              }
+            }
+          }
+          : command.method === "Page.addScriptToEvaluateOnNewDocument"
+          ? { identifier: `script-${command.id}` }
+          : command.method === "Runtime.callFunctionOn" || command.method === "Runtime.evaluate"
+          ? { result: { type: "object", objectId: "initial-holder" } }
+          : {}
+        yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+      }
+    }).pipe(Effect.forkScoped)
+    const services = yield* Layer.build(BrowserImpl.layer((sink) =>
+      CdpAdapter.connect(browser.transport, {
+        ownership: "launched",
+        sink: Effect.fnUntraced(function*(fact) {
+          yield* sink(fact)
+          if (fact._tag === "RealmRemoved") yield* Deferred.succeed(retired, undefined)
+          if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
+        })
+      })
+    ))
+    yield* browser.receive({
+      method: "Target.attachedToTarget",
+      params: {
+        sessionId: "S1",
+        targetInfo: {
+          targetId: "T1",
+          type: "page",
+          title: "",
+          url: "http://127.0.0.1/initial",
+          attached: true
+        },
+        waitingForDebugger: false
+      }
+    })
+    yield* Deferred.await(ready)
+    const service = Context.get(services, Browser.Browser)
+    const observed = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
+    const page = yield* observed.control
+    return { page, browser, send, retired, binding: () => ({ bindingName, bridgeToken }) }
+  })
+
+  for (const kind of ["route", "observation"] as const) {
+    it.effect(`delivers the last WebSocket message to the ${kind} before the execution context is destroyed`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const { page, browser, send, retired, binding } = yield* socketPage
+          const messages: Array<string> = []
+          const opened = yield* Deferred.make<void>()
+          if (kind === "route") {
+            yield* page.routeWebSocket("**", (socket) =>
+              Effect.gen(function*() {
+                yield* (yield* socket.events).pipe(
+                  Stream.runForEach((event) =>
+                    Effect.sync(() => {
+                      if (event._tag === "Message" && event.message._tag === "Text") messages.push(event.message.data)
+                    })
+                  ),
+                  Effect.forkScoped
+                )
+                const decision = yield* socket.open({})
+                yield* Deferred.succeed(opened, undefined)
+                return decision
+              }), { implementation: "script" })
+          } else {
+            yield* page.observeWebSockets({ implementation: "script" })
+          }
+          const { bindingName, bridgeToken } = binding()
+          assert.isDefined(bindingName)
+          assert.isDefined(bridgeToken)
+          const notify = (payload: object) =>
+            send("Runtime.bindingCalled", {
+              name: bindingName,
+              executionContextId: 1,
+              payload: JSON.stringify({ token: bridgeToken, id: "1", ...payload })
+            })
+          const url = "ws://127.0.0.1/ws"
+          if (kind === "route") {
+            yield* notify({ type: "create", url, protocols: [] })
+            yield* Deferred.await(opened)
+          } else {
+            const watched = yield* NetworkConnection.next(page, { kind: "webSocket", observedBy: "script" })
+            yield* notify({ type: "socketCreated", url })
+            const socket = yield* watched
+            yield* (yield* socket.frames).pipe(
+              Stream.runForEach((frame) =>
+                Effect.sync(() => {
+                  if (frame.payload._tag === "Text") messages.push(frame.payload.text)
+                })
+              ),
+              Effect.forkScoped
+            )
+          }
+          yield* drain
+          const message = (sequence: number, data: string) =>
+            notify({
+              type: kind === "route" ? "message" : "socketMessage",
+              direction: "page",
+              sequence,
+              bytes: data.length,
+              message: { _tag: "Text", data }
+            })
+          yield* message(1, "before")
+          yield* browser.delivered
+          yield* drain
+          assert.deepStrictEqual(messages, ["before"])
+          // No checkpoint between the last binding call and destruction of its execution context.
+          yield* message(2, "last")
+          yield* send("Runtime.executionContextDestroyed", {
+            executionContextId: 1,
+            executionContextUniqueId: "main-1"
+          })
+          yield* browser.delivered
+          yield* drain
+          assert.isTrue(Deferred.isDoneUnsafe(retired))
+          assert.deepStrictEqual(messages, ["before", "last"])
+          yield* browser.lose("test complete")
+        }).pipe(Effect.scoped)
+      ))
+  }
+
   it.effect(
     "does not drop a script-observed WebSocket connection opened inline while a document response waits for ExtraInfo",
     () =>
       withProtocolScheduler((drain) =>
         Effect.gen(function*() {
-          const browser = yield* makeBrowser
-          const ready = yield* Deferred.make<void>()
-          const send = (method: string, params: object) => browser.receive({ sessionId: "S1", method, params })
-          let bindingName: string | undefined
-          let bridgeToken: string | undefined
-          yield* Effect.gen(function*() {
-            while (true) {
-              const command = yield* browser.next
-              if (command.method === "Runtime.enable" && command.sessionId === "S1") {
-                yield* send("Runtime.executionContextCreated", {
-                  context: {
-                    id: 1,
-                    uniqueId: "main-1",
-                    origin: "http://127.0.0.1",
-                    name: "",
-                    auxData: { frameId: "T1", isDefault: true, type: "default" }
-                  }
-                })
-              }
-              if (command.method === "Runtime.addBinding") {
-                bindingName = (command.params as { name?: string } | undefined)?.name
-              }
-              if (command.method === "Page.addScriptToEvaluateOnNewDocument") {
-                const source = (command.params as { source?: string } | undefined)?.source ?? ""
-                const match = /__striderWebSocketCapture:([^"]+)/.exec(source)
-                if (match !== null) bridgeToken = match[1]
-              }
-              const result = command.method === "Browser.getVersion"
-                ? {
-                  protocolVersion: "1.3",
-                  product: "Chrome/155.0.8059.79",
-                  revision: "test",
-                  userAgent: "HeadlessChrome",
-                  jsVersion: "test"
-                }
-                : command.method === "Target.getBrowserContexts"
-                ? { browserContextIds: [] }
-                : command.method === "Page.getFrameTree"
-                ? {
-                  frameTree: {
-                    frame: {
-                      id: "T1",
-                      loaderId: "initial",
-                      url: "http://127.0.0.1/initial",
-                      securityOrigin: "http://127.0.0.1",
-                      mimeType: "text/html"
-                    }
-                  }
-                }
-                : command.method === "Page.addScriptToEvaluateOnNewDocument"
-                ? { identifier: `script-${command.id}` }
-                : command.method === "Runtime.callFunctionOn" || command.method === "Runtime.evaluate"
-                ? { result: { type: "object", objectId: "initial-holder" } }
-                : {}
-              yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
-            }
-          }).pipe(Effect.forkScoped)
-          const services = yield* Layer.build(BrowserImpl.layer((sink) =>
-            CdpAdapter.connect(browser.transport, {
-              ownership: "launched",
-              sink: Effect.fnUntraced(function*(fact) {
-                yield* sink(fact)
-                if (fact._tag === "PageReady") yield* Deferred.succeed(ready, undefined)
-              })
-            })
-          ))
-          yield* browser.receive({
-            method: "Target.attachedToTarget",
-            params: {
-              sessionId: "S1",
-              targetInfo: {
-                targetId: "T1",
-                type: "page",
-                title: "",
-                url: "http://127.0.0.1/initial",
-                attached: true
-              },
-              waitingForDebugger: false
-            }
-          })
-          yield* Deferred.await(ready)
-          const service = Context.get(services, Browser.Browser)
-          const observed = (yield* service.pages.waitFor((pages) => pages.length > 0))[0]!
-          const page = yield* observed.control
+          const { browser, page, send, binding } = yield* socketPage
           yield* page.observeWebSockets({ implementation: "script" })
+          const { bindingName, bridgeToken } = binding()
           assert.isDefined(bindingName, "observeWebSockets must add its CDP binding")
           assert.isDefined(bridgeToken, "observeWebSockets must install its preload script")
 
