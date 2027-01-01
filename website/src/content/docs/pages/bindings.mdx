@@ -33,7 +33,7 @@ arguments the page passes cross as an evaluation's result does, so functions and
 [`JSHandle.Serialized`](/docs/api/browser/JSHandle#Serialized) says. The answer crosses as an evaluation's
 [arguments](/docs/api/browser/Page#ReadonlyPage.evaluate) do, so a function, symbol, or invalid `Date` inside it, or
 another value that can't cross, rejects the page's promise with an `Error` whose message names its path, such as
-`Not serializable at result.cb`.
+`Not serializable at result.cb`. So does an answer whose arrays, objects, maps, and sets nest more than 296 levels.
 When the arguments don't match the schema, or the handler fails, the promise rejects with an `Error` that carries the
 message. A defect in the handler rejects it with a fixed message and is logged.
 
