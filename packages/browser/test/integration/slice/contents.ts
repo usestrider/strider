@@ -2657,7 +2657,10 @@ export const contents = (
                 throw Object.assign(new Error(), { name: "My Error" })
               },
               emptyName: () => {
-                throw Object.assign(new Error("boom"), { name: "" })
+                throw Object.assign(new TypeError("boom"), { name: "" })
+              },
+              repeatedStack: () => {
+                throw Object.assign(new TypeError("boom"), { stack: "TypeError: boom\n    at foo\n    at foo" })
               },
               prototypeName: () => {
                 class Failed extends Error {}
@@ -2682,8 +2685,14 @@ export const contents = (
               string: () => {
                 throw "TypeError"
               },
-              // Chromium's description is cut at its first `: `
+              // Chromium's description omits non-string values and splits names at the first `: `
               ...(name === "Chromium" ? {} : {
+                numericMessage: () => {
+                  throw Object.assign(new Error(), { message: 404 })
+                },
+                numericName: () => {
+                  throw Object.assign(new Error("boom"), { name: 404 })
+                },
                 nameWithColon: () => {
                   throw Object.assign(new Error("boom"), { name: "A: B" })
                 }
@@ -2709,6 +2718,7 @@ export const contents = (
               nameNotIdentifier: ["My Error", "boom"],
               nameNotIdentifierNoMessage: ["My Error", ""],
               emptyName: ["Error", "boom"],
+              repeatedStack: ["TypeError", "boom"],
               prototypeName: ["FailedError", "boom"],
               aggregate: ["AggregateError", aggregateMessage],
               domException: ["AbortError", ""],
@@ -2716,7 +2726,11 @@ export const contents = (
               // Stock WebKit answers with the getter's error as a string, and the thrown Error is gone
               throwingName: ["Error", name === "WebKit" ? "Error: no name" : "boom"],
               string: ["Error", "TypeError"],
-              ...(name === "Chromium" ? {} : { nameWithColon: ["A: B", "boom"] })
+              ...(name === "Chromium" ? {} : {
+                numericMessage: ["Error", "404"],
+                numericName: ["404", "boom"],
+                nameWithColon: ["A: B", "boom"]
+              })
             })
             assert.isTrue(Option.isSome(stacks["prototypeName"]!))
             assert.isTrue(Option.isSome(stacks["aggregate"]!))
