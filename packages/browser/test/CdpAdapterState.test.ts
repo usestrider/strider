@@ -21,6 +21,7 @@ import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { TestClock } from "effect/testing"
 import { runInNewContext } from "node:vm"
+import { vi } from "vitest"
 import type * as CdpRuntime from "../src/cdp/Runtime.ts"
 import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
@@ -26981,6 +26982,34 @@ describe("CDP frames of a page the back/forward cache restores", () => {
   const destroyTarget = (h: Harness, targetId = "W") =>
     h.browser.receive({ method: "Target.targetDestroyed", params: { targetId } }).pipe(Effect.andThen(h.settle))
   const logged3 = (text: string) => [consoled(text, 5), threw(`Uncaught ${text}`, 6), entry(`${text} load`, 7)] as const
+
+  it.live("forgets a destroyed worker whose attach was held during iframe setup", () =>
+    Effect.gen(function*() {
+      const make = vi.spyOn(State, "make")
+      try {
+        yield* run((h) =>
+          Effect.gen(function*() {
+            const result = make.mock.results[0]!
+            assert.strictEqual(result.type, "return")
+            const state = result.value
+            // The iframe holds its events until setup finishes. The browser session is already listening.
+            h.attaching.holdAutoAttach = "child"
+            yield* h.attachIframe("child", "T1")
+            const id = yield* h.pendingRead
+            yield* attachWorker(h, "W", "W1", "child")
+            yield* h.emit("Target.detachedFromTarget", { sessionId: "W1", targetId: "W" }, "child")
+            yield* destroyTarget(h)
+            assert.isFalse(state.workerReports.has("W"))
+            yield* h.browser.receive({ id, sessionId: "child", result: {} })
+            yield* hear(h, "child", created, consoled("ready", 5))
+            assert.deepStrictEqual(h.messages(), ["ready"])
+            assert.isFalse(state.workerReports.has("W"))
+          })
+        )
+      } finally {
+        make.mockRestore()
+      }
+    }))
 
   it.live("reports once what a worker's session before reported", () =>
     run((h) =>
