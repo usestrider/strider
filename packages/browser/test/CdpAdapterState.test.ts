@@ -26896,6 +26896,333 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  const destroyed7 = [
+    "Runtime.executionContextDestroyed",
+    { executionContextId: 7, executionContextUniqueId: "unique-7" }
+  ] as const
+  /** The console messages and exceptions reported, each with whether it names a realm that was added and then ended. */
+  const ofEndedRealms = (h: Harness) =>
+    h.facts.flatMap((fact, index) => {
+      if (fact._tag !== "ConsoleMessage" && fact._tag !== "UncaughtException") return []
+      const realm = Option.getOrUndefined(fact.realm)
+      const added = h.facts.slice(0, index).some((each) => each._tag === "RealmAdded" && each.realm === realm)
+      const ended = h.facts.slice(index).some((each) => each._tag === "RealmRemoved" && each.realm === realm)
+      return [[fact._tag === "ConsoleMessage" ? fact.message.text : fact.exception.message, added && ended]]
+    })
+
+  it.live("reports what was said in a context that ended while its iframe was cached", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* reportedThenLeft(h, true)
+        yield* hear(h, "kept-child", created, consoled("gone", 8), threw("Uncaught gone", 9), destroyed7)
+        yield* goBack(h)
+        assert.deepStrictEqual(ofEndedRealms(h), [["gone", true], ["gone", true]])
+      })
+    ))
+
+  it.live("reports what was said before a cached iframe's contexts were cleared", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* reportedThenLeft(h, true)
+        yield* hear(
+          h,
+          "kept-child",
+          created,
+          consoled("gone", 8),
+          threw("Uncaught gone", 9),
+          cleared,
+          ["Runtime.executionContextCreated", context(9, "child")],
+          [consoled("", 0)[0], { ...consoled("next", 10)[1], executionContextId: 9 }]
+        )
+        yield* goBack(h)
+        assert.deepStrictEqual(ofEndedRealms(h), [["gone", true], ["gone", true], ["next", false]])
+      })
+    ))
+
+  it.live("doesn't add again a context that ended while its iframe was cached", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* reportedThenLeft(h, true)
+        yield* hear(
+          h,
+          "kept-child",
+          created,
+          consoled("gone", 8),
+          destroyed7,
+          ["Runtime.executionContextCreated", context(9, "child")]
+        )
+        yield* goBack(h)
+        yield* leave(h, "again-child")
+        const realms = h.realms()
+        yield* goBack(h, "third-child")
+        // The page's realm and the iframe's remaining one
+        assert.strictEqual(h.realms(), realms + 2)
+        assert.deepStrictEqual(h.messages(), ["gone"])
+      })
+    ))
+
+  it.live("reports what a kept iframe logs from a frame it removes in pagehide before the second tree reply", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.held = ["kept-child Page.getFrameTree"]
+        yield* reportedThenLeft(h, true)
+        yield* h.browser.receive({
+          id: yield* h.pendingRead,
+          sessionId: "kept-child",
+          result: { frameTree: node("child", child, node("inner", "about:srcdoc")) }
+        })
+        yield* hear(h, "kept-child", ["Runtime.executionContextCreated", context(7, "inner")])
+        yield* goBack(h)
+        assert.include(h.frames(), "about:srcdoc")
+        yield* leave(h, "again-child")
+        yield* hear(
+          h,
+          "kept-child",
+          consoled("hidden", 8),
+          ["Page.frameDetached", { frameId: "inner", reason: "remove" }],
+          destroyed7
+        )
+        // The kept session heard the call, but by the time Chromium answered the frame was gone.
+        yield* h.browser.receive({
+          id: yield* h.pendingRead,
+          sessionId: "kept-child",
+          result: { frameTree: node("child", child) }
+        })
+        yield* h.settle
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual(h.messages(), ["hidden"])
+        assert.deepStrictEqual(h.frames(), [child])
+      })
+    ))
+
+  /** Answers a `Page.getFrameTree` the harness holds on the kept session. */
+  const answerTree = (h: Harness, frameTree: Tree) =>
+    h.pendingRead.pipe(
+      Effect.flatMap((id) => h.browser.receive({ id, sessionId: "kept-child", result: { frameTree } })),
+      Effect.andThen(h.settle)
+    )
+  /** The iframe, with the frames `frameTree` has, is cached, restored and left again, its new tree not yet read. */
+  const leftAgain = Effect.fnUntraced(function*(h: Harness, frameTree: Tree) {
+    h.attaching.held = ["kept-child Page.getFrameTree"]
+    yield* reportedThenLeft(h, true)
+    yield* answerTree(h, frameTree)
+    yield* goBack(h)
+    yield* leave(h, "again-child")
+  })
+  /** The URL and name of each document committed from the `from`th fact on, the page's own aside. */
+  const committedSince = (h: Harness, from: number) =>
+    h.facts.slice(from).flatMap((fact) =>
+      fact._tag === "DocumentCommitted" && fact.url !== url
+        ? [[fact.url as string, Option.getOrUndefined(fact.name)] as const]
+        : []
+    ).sort()
+
+  it.live("lists a kept iframe below a same-site frame of another kept iframe on the second restore", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const middle = "https://child.test/middle"
+        const sameSite = node("middle", middle)
+        const inside = node("child", child, sameSite)
+        h.attaching.held = ["kept-child Page.getFrameTree"]
+        yield* route(h)
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* hear(
+          h,
+          "child",
+          ["Page.frameAttached", { frameId: "middle", parentFrameId: "child" }],
+          ["Page.frameNavigated", { frame: { ...sameSite.frame, parentId: "child" }, type: "Navigation" }]
+        )
+        yield* h.attachIframe("inner", "middle", "child")
+        yield* h.settle
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "L2",
+          url,
+          navigationType: "differentDocument"
+        })
+        yield* detach(h, "inner", "child")
+        yield* detach(h, "child")
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", url), type: "Navigation" })
+        yield* answerTree(h, inside)
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "again-inner",
+          waitingForDebugger: false,
+          targetInfo: {
+            targetId: "inner",
+            type: "iframe",
+            title: "",
+            url: "https://inner.test/",
+            attached: true,
+            parentFrameId: "middle"
+          }
+        }, "kept-child")
+        yield* hear(h, "kept-inner", ["Runtime.executionContextCreated", context(7, "inner")])
+        yield* goBack(h)
+        const all = [child, middle, "https://inner.test/"]
+        assert.deepStrictEqual(h.frames(), all)
+        // Chromium detaches only the idle session on the page. The inner one's parent session stays attached.
+        yield* leave(h, "again-child")
+        yield* answerTree(h, inside)
+        yield* hear(h, "kept-inner", consoled("after 2", 8))
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual({ frames: h.frames(), messages: h.messages() }, { frames: all, messages: ["after 2"] })
+      })
+    ))
+
+  it.live("lists a kept iframe below a same-site frame of another where the page commits before the detach", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const middle = "https://child.test/middle"
+        const sameSite = node("middle", middle)
+        const inside = node("child", child, sameSite)
+        h.attaching.held = ["kept-child Page.getFrameTree"]
+        yield* route(h)
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* hear(
+          h,
+          "child",
+          ["Page.frameAttached", { frameId: "middle", parentFrameId: "child" }],
+          ["Page.frameNavigated", { frame: { ...sameSite.frame, parentId: "child" }, type: "Navigation" }]
+        )
+        yield* h.attachIframe("inner", "middle", "child")
+        yield* h.settle
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "L2",
+          url,
+          navigationType: "differentDocument"
+        })
+        yield* detach(h, "inner", "child")
+        yield* detach(h, "child")
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", url), type: "Navigation" })
+        yield* answerTree(h, inside)
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "again-inner",
+          waitingForDebugger: false,
+          targetInfo: {
+            targetId: "inner",
+            type: "iframe",
+            title: "",
+            url: "https://inner.test/",
+            attached: true,
+            parentFrameId: "middle"
+          }
+        }, "kept-child")
+        yield* hear(h, "kept-inner", ["Runtime.executionContextCreated", context(7, "inner")])
+        yield* goBack(h)
+        const all = [child, middle, "https://inner.test/"]
+        assert.deepStrictEqual(h.frames(), all)
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "L2",
+          url,
+          navigationType: "differentDocument"
+        })
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", url), type: "Navigation" })
+        yield* h.settle
+        // The frames are gone from the model by the time the idle session detaches
+        assert.deepStrictEqual(h.frames(), [])
+        yield* detach(h, "again-child")
+        yield* answerTree(h, inside)
+        yield* hear(h, "kept-inner", consoled("after 2", 8))
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual({ frames: h.frames(), messages: h.messages() }, { frames: all, messages: ["after 2"] })
+      })
+    ))
+
+  it.live("lists a restored iframe with its document where the tree read after a second leave isn't answered", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftAgain(h, node("child", child))
+        const from = h.facts.length
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual(h.frames(), [child])
+        assert.deepStrictEqual(committedSince(h, from), [[child, undefined]])
+        yield* answerTree(h, node("child", child))
+        assert.deepStrictEqual(committedSince(h, from), [[child, undefined]])
+      })
+    ))
+
+  it.live("reports once a frame added and one navigated after the iframe is left again", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftAgain(h, node("child", child, node("inner", "https://child.test/first")))
+        const added = { ...frameInfo("added", "loader-added", "https://child.test/added"), parentId: "child" }
+        const navigated = { ...frameInfo("inner", "loader-second", "https://child.test/second"), parentId: "child" }
+        yield* hear(
+          h,
+          "kept-child",
+          ["Page.frameAttached", { frameId: "added", parentFrameId: "child" }],
+          ["Page.frameNavigated", { frame: added, type: "Navigation" }],
+          ["Page.frameNavigated", { frame: navigated, type: "Navigation" }]
+        )
+        yield* answerTree(h, { ...node("child", child), childFrames: [{ frame: navigated }, { frame: added }] })
+        const from = h.facts.length
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual(h.frames(), [child, "https://child.test/added", "https://child.test/second"])
+        // As the frames were left, then what was held: the added one's initial blank and commit, and the other's commit
+        assert.deepStrictEqual(committedSince(h, from).map(([url]) => url), [
+          "about:blank",
+          child,
+          "https://child.test/added",
+          "https://child.test/first",
+          "https://child.test/second"
+        ])
+      })
+    ))
+
+  it.live("reports the name a kept iframe's frame has as it is restored again", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const named = (name: string): Tree => ({ frame: { ...frameInfo("child", "loader-child", child), name } })
+        yield* leftAgain(h, named("first"))
+        yield* answerTree(h, named("second"))
+        const from = h.facts.length
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual(committedSince(h, from), [[child, "second"]])
+      })
+    ))
+
+  it.live("reports what a context logs as it ends between a kept iframe's detach and the page's commit", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* reportedThenLeft(h, true)
+        yield* hear(h, "kept-child", created)
+        yield* goBack(h)
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "L2",
+          url,
+          navigationType: "differentDocument"
+        })
+        yield* detach(h, "again-child")
+        const ended = () => h.facts.filter((fact) => fact._tag === "RealmRemoved").length
+        const before = ended()
+        yield* hear(h, "kept-child", consoled("gone", 8), destroyed7)
+        assert.strictEqual(ended(), before + 1)
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", url), type: "Navigation" })
+        yield* h.settle
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual(ofEndedRealms(h), [["gone", true]])
+      })
+    ))
+
+  it.live("ends at once a listed realm whose context is destroyed as its iframe is cached again", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* reportedThenLeft(h, true)
+        yield* hear(h, "kept-child", created)
+        yield* goBack(h)
+        yield* detach(h, "again-child")
+        const ended = () => h.facts.filter((fact) => fact._tag === "RealmRemoved").length
+        const before = ended()
+        yield* hear(h, "kept-child", destroyed7)
+        assert.strictEqual(ended(), before + 1)
+      })
+    ))
+
   it.live("holds a browser message a cached iframe's session hears until the restore", () =>
     run((h) =>
       Effect.gen(function*() {
@@ -27180,8 +27507,10 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* left
         yield* h.settle
         yield* attach("third-outer", "outer", "T1", "P")
+        const from = h.facts.length
         yield* back
         assert.deepStrictEqual(h.frames(), both)
+        assert.strictEqual(h.facts.slice(from).filter((fact) => fact._tag === "FrameAdded").length, 2)
       })
     ))
 
