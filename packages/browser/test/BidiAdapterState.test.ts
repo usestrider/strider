@@ -217,7 +217,9 @@ const restoring = Effect.fnUntraced(function*(options?: {
   /** What an iframe, F1, logged before the page was left; the restore announces its realm late. */
   readonly loggedInFrame?: ReadonlyArray<Logged>
   /** Delays a context's script.getRealms reply until the test releases it. */
-  readonly beforeRealms?: (context: string) => Effect.Effect<void>
+  readonly beforeRealms?: (context: string) => Effect.Effect<void, Protocol.ProtocolError>
+  /** A second traversal of C1, restoring R3 with a worker in F1. */
+  readonly nextTraversal?: Effect.Effect<void>
   /** The dedicated workers the page left running, by the realm that started each: the page's or its iframe F1's. */
   readonly workers?: Readonly<Record<string, "R2" | "realm-of-F1">>
 }) {
@@ -236,8 +238,14 @@ const restoring = Effect.fnUntraced(function*(options?: {
     origin: `http://past.example/${realm}.js`,
     owners
   })
+  let traversals = 0
   /** The realms `script.getRealms` lists for a context: its window's, and the workers that window started. */
   const realmsIn = (context: string) => {
+    if (traversals === 2) {
+      return context === "C1"
+        ? [{ ...realmOf(context), realm: "R3" }]
+        : [realmOf(context), workerInfo("W2", ["realm-of-F1"])]
+    }
     const window = context === "C1" ? { ...realmOf(context), realm: "R2" } : realmOf(context)
     return [
       window,
@@ -253,11 +261,15 @@ const restoring = Effect.fnUntraced(function*(options?: {
       if (command.method === "browsingContext.traverseHistory" && command.params.context === "C2") {
         return options?.otherTraversal ?? Effect.void
       }
+      if (command.method === "browsingContext.traverseHistory" && options?.nextTraversal !== undefined) {
+        traversals++
+        if (traversals === 2) return options.nextTraversal
+      }
       return Effect.succeed(
         command.method === "script.evaluate"
           ? {
             type: "success",
-            realm: "R2",
+            realm: traversals === 2 ? "R3" : "R2",
             result: {
               type: "string",
               value: command.params.expression !== "location.href"
@@ -274,6 +286,11 @@ const restoring = Effect.fnUntraced(function*(options?: {
       command.method === "browsingContext.getTree"
         ? (command.params as { root?: string }).root === "C2" && options?.otherTree !== undefined
           ? options.otherTree
+          : traversals === 2
+          ? Effect.succeed({
+            result: { contexts: [{ ...info("C1", "", [info("F1", "C1")]), parent: null }] },
+            received: 16
+          })
           : Effect.andThen(Deferred.succeed(asked, undefined), Deferred.await(tree))
         : Effect.map(options?.beforeRealms?.(command.params.context!) ?? Effect.void, () => {
           realmsAsked.push(command.params.context!)
@@ -684,6 +701,87 @@ describe("BidiAdapter state", () => {
         url: "http://past.example/W1.js",
         owner: Option.some(state.realms.get("realm-of-F1" as Script.Realm)!.id),
         page: Option.some(restore.page.id)
+      }])
+    }))
+
+  it.effect("keeps a later restore's iframe worker when an earlier realm read on the same page finishes", () =>
+    Effect.gen(function*() {
+      const reading = yield* Deferred.make<void>()
+      const previous = yield* Deferred.make<void>()
+      const frame = yield* Deferred.make<void>()
+      const reply = yield* Deferred.make<void>()
+      let reads = 0
+      const refused = Effect.fail(
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "script.getRealms",
+            reason: "Unrecognized",
+            code: "unknown error",
+            description: "realm unavailable"
+          })
+        })
+      )
+      const restore = yield* restoring({
+        workers: { W1: "R2" },
+        nextTraversal: Deferred.await(reply),
+        beforeRealms: (context) => {
+          if (context === "F1") return Deferred.await(frame)
+          switch (++reads) {
+            case 1:
+              return refused
+            case 2:
+              return Effect.andThen(
+                Deferred.succeed(reading, undefined),
+                Effect.andThen(Deferred.await(previous), refused)
+              )
+            default:
+              return Effect.void
+          }
+        }
+      })
+      const { event, state, page } = restore
+      yield* restore.asked
+      yield* restore.answer([])
+      yield* restore.restored
+      // The first restore's follow-up read is still pending when its worker ends.
+      yield* Deferred.await(reading)
+      yield* event("script.realmDestroyed", { realm: "W1" }, 11)
+      const traversal = yield* Effect.forkChild(Navigation.traverse(state, page.id, -1))
+      yield* Effect.yieldNow
+      yield* event("browsingContext.navigationStarted", {
+        context: page.bidi,
+        navigation: "again",
+        url: "http://past.example/",
+        timestamp: 12
+      }, 12)
+      yield* event("script.realmDestroyed", { realm: "R2" }, 13)
+      yield* event("script.realmCreated", {
+        realm: "W2",
+        type: "dedicated-worker",
+        origin: "http://past.example/W2.js",
+        owners: []
+      }, 14)
+      yield* event("script.realmCreated", {
+        realm: "R3",
+        type: "window",
+        context: page.bidi,
+        origin: "http://past.example"
+      }, 15)
+      yield* Deferred.succeed(reply, undefined)
+      yield* Fiber.join(traversal)
+      yield* state.buffer.flush
+      assert.isDefined(state.navigables.get("F1"))
+      // The next restore has committed. Its iframe has yet to answer when the earlier read fails.
+      yield* Deferred.succeed(previous, undefined)
+      yield* Effect.yieldNow
+      yield* state.buffer.flush
+      yield* Deferred.succeed(frame, undefined)
+      yield* Preloads.awaitRealms(state, { _tag: "Browser" })
+      yield* state.buffer.flush
+      assert.deepStrictEqual(reportedWorkers(restore.facts), [{
+        url: "http://past.example/W2.js",
+        owner: Option.some(state.realms.get("realm-of-F1" as Script.Realm)!.id),
+        page: Option.some(page.id)
       }])
     }))
 
