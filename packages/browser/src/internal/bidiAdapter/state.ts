@@ -9,6 +9,7 @@
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import type * as FileSystem from "effect/FileSystem"
+import * as Hash from "effect/Hash"
 import type * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
@@ -85,6 +86,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   /** The commands' navigations still to start as the first of those closes was requested. */
   closeAfter?: ReadonlySet<PageNavigation.Id> | undefined
   document: DocumentEntry | undefined
+  /** What the page has reported of its and its frames' messages, across their documents: on a page's own entry. */
+  messages?: Partial<Record<MessageKind, MessageTally>> | undefined
   /**
    * Realms held off `document.realms`: replacement main realms and their sandboxes awaiting the next commit,
    * same-name sandboxes waiting on an existing live sandbox, and mismatched-origin realms (such as a late
@@ -248,12 +251,12 @@ export interface DisplacedRealm {
   readonly workers: Set<RealmEntry>
 }
 
-export type EmittedLogKind = "console" | "javascript"
+export type MessageKind = "console" | "javascript"
 
-export interface EmittedLogEntry {
-  readonly origin: string
-  readonly world: Adapter.World
-  count: number
+/** How many times each message of one kind was reported, and heard by each realm that took a window over. */
+export interface MessageTally {
+  readonly reported: Map<string, number>
+  readonly heard: Map<string, number>
 }
 
 /** A document a navigable had: what one restoring it takes over. */
@@ -284,20 +287,11 @@ export interface DocumentEntry {
   /** Realms retired by `NoSuchFrame` while a same-origin replacement main realm was pending. */
   readonly displaced: Set<DisplacedRealm>
   /**
-   * Independent bounded FIFO counts of console and javascript log entries actually emitted by live realms of this
-   * document, keyed by `logPairKey`, mirroring Firefox 158's separate `ConsoleAPIStorage` (1,000-entry, shared across
-   * the page and its dedicated workers) and `nsConsoleService` (250-entry) replay caches. Captures both pre-download
-   * entries (which Firefox 158 replays from each cache independently when a download gives the same window a new realm
-   * id) and subsequent live emissions while a replacement realm is pending. Snapshotted and reconciled by
-   * `regainWindow` and `reclaimPendingSandboxes` against held copies (with any leftover count transferred to matching
-   * recovered realms' `regainedLogDedupe`), retained across `regainWindow`, `reclaimPendingSandboxes`, and transient
-   * pending-realm removals, cleared only on `commit` and `removeNavigable`, and never consulted on a new document
-   * `commit`.
+   * Whether a restore from the back/forward cache brought it back, so that a realm joining it may be sent messages the
+   * page has reported: the restored page's own document, or that of a frame not yet held when the restored page's tree
+   * was added, which can be one a restored frame has just added.
    */
-  readonly emittedLogs: {
-    readonly console: Map<string, EmittedLogEntry>
-    readonly javascript: Map<string, EmittedLogEntry>
-  }
+  restored?: boolean | undefined
   /** Whether a main realm of this document was displaced (replacement evidence on commit). */
   displacedMain: boolean
   hadMainRealm: boolean
@@ -327,22 +321,16 @@ export interface RealmEntry extends Kit.RealmNode {
   hadWorker?: boolean | undefined
   /** Whether a commit replaced its document: it stays until Firefox ends it, but takes no more workers. */
   replaced?: boolean | undefined
-  /**
-   * Per-held-fact regain metadata recorded while this realm is pending, applied only when `regainWindow` or
-   * `reclaimPendingSandboxes` adopts it into the current document (never on a new document `commit`), and cleared on
-   * announcement or removal.
-   */
-  readonly heldRegain: Map<
+  /** The messages held while it is pending, checked or recorded as it joins a document (`addWindowRealm`). */
+  readonly heldMessages: Map<
     Adapter.Fact,
-    { readonly kind: EmittedLogKind; readonly key: string; readonly suppressFrame: boolean }
+    { readonly kind: MessageKind; readonly key: string; readonly suppressFrame: boolean }
   >
   /**
-   * Counts of log and exception entries already emitted for the document before `regainWindow` or
-   * `reclaimPendingSandboxes` whose replayed or paired copy on this recovered realm had not yet arrived, keyed by
-   * `logPairKey`. Checked on live emission so late post-recovery replays or paired copies are dropped once, and
-   * cleared on displacement or removal.
+   * How it took over a window the page already had, as a restore's new realm or one Firefox gave the same window, so
+   * that Firefox sends it messages the page has reported.
    */
-  readonly regainedLogDedupe: Map<string, number>
+  takenOver?: "restored" | "regained" | undefined
   readonly world: Adapter.World
   readonly origin: string
   /** Whether this realm's `RealmAdded` fact has been delivered to the sink (`FactBuffer.onDelivered`). */
@@ -968,41 +956,48 @@ export interface Event {
 
 // ── Keys ──────────────────────────────────────────────────────────────────────────────────────────────────
 
-export const sameWorld = (a: Adapter.World, b: Adapter.World): boolean =>
-  a._tag === b._tag && (a._tag === "Main" || (b._tag === "Isolated" && a.name === b.name))
+/**
+ * How many messages of one kind a page remembers, past which the oldest go, to be reported again if Firefox sends
+ * them again. Firefox 158 keeps 1,000 console calls and 250 errors.
+ */
+export const rememberedMessages = 10_000
+
+/** A message's content as its identity, hashed so that a large one isn't kept. */
+export const messageId = (content: ReadonlyArray<unknown>): string => {
+  const text = JSON.stringify(content)
+  return `${text.length} ${Hash.string(text)}`
+}
+
+const tallied = (counts: Map<string, number>, key: string, count: number) => {
+  counts.delete(key)
+  counts.set(key, count)
+  if (counts.size > rememberedMessages) counts.delete(counts.keys().next().value!)
+}
 
 /**
- * Maximum distinct keys retained per cache in `document.emittedLogs` (FIFO): each cache (`console` and `javascript`)
- * is bounded independently and strictly larger than Firefox 158's observed replay caches (1,000 console entries in
- * `ConsoleAPIStorage`, shared across the page and its dedicated workers, and 250 javascript errors in
- * `nsConsoleService`).
+ * Records a message the page's `log.entryAdded` is about to report, and says whether to report it. Firefox sends what
+ * it keeps for a window again to a realm that takes that window over, `takenOver`, with what the page logged since
+ * the window was left mixed in. Messages can share an identity, so the nth copy such a realm hears is new only where
+ * the page has reported fewer than n. A new document's own realm, which is not given, is sent nothing it has reported.
  */
-export const maxEmittedLogs = 2048
-
-/**
- * Records that an entry of `kind` with `key` was actually emitted for `document` under `(origin, world)`, refreshing
- * recency order on repeated keys and bounding distinct keys FIFO per cache to `maxEmittedLogs`.
- */
-export const recordEmittedLog = (
-  document: DocumentEntry,
-  kind: EmittedLogKind,
-  origin: string,
-  world: Adapter.World,
-  key: string
-): void => {
-  const bucket = document.emittedLogs[kind]
-  const existing = bucket.get(key)
-  if (existing !== undefined) {
-    existing.count++
-    bucket.delete(key)
-    bucket.set(key, existing)
-    return
+export const reportMessage = (
+  page: NavigableEntry,
+  kind: MessageKind,
+  key: string,
+  takenOver: Script.Realm | undefined
+): boolean => {
+  const tally = (page.messages ??= {})[kind] ??= { reported: new Map(), heard: new Map() }
+  const known = tally.reported.get(key) ?? 0
+  if (takenOver === undefined) {
+    tallied(tally.reported, key, known + 1)
+    return true
   }
-  bucket.set(key, { origin, world, count: 1 })
-  if (bucket.size > maxEmittedLogs) {
-    const oldest = bucket.keys().next().value
-    if (oldest !== undefined) bucket.delete(oldest)
-  }
+  const heardKey = `${takenOver} ${key}`
+  const nth = (tally.heard.get(heardKey) ?? 0) + 1
+  tallied(tally.heard, heardKey, nth)
+  if (nth <= known) return false
+  tallied(tally.reported, key, nth)
+  return true
 }
 
 export const navigableOf = (state: State, context: string | null | undefined) =>
