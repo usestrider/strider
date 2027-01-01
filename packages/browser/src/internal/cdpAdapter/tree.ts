@@ -401,6 +401,8 @@ export const commit = (
     frame,
     loaderId: snapshot.loaderId,
     url: snapshot.url,
+    origin: snapshot.origin,
+    name: snapshot.name,
     unreachableUrl: snapshot.unreachableUrl,
     generation: 0,
     readiness: undefined,

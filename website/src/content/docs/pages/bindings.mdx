@@ -104,7 +104,8 @@ On WebKit, a context binding reaches a new popup as soon as it can, which may be
 ## Removing a binding
 
 A binding lasts as long as its scope. `remove` ends it early: it deletes the function from open documents, and
-calls still waiting for their answer reject. A document can have at most 4096 calls waiting on one binding; the next
+calls still waiting for their answer reject. A page that doesn't answer, as one with a dialog open, is waited for one
+command timeout (`Protocol.CommandTimeout`, 30 seconds by default) at most, and loses the function once it answers. A document can have at most 4096 calls waiting on one binding; the next
 one rejects.
 
 `remove` also interrupts the handlers still running, and returns once they have ended. Called in the handler of a

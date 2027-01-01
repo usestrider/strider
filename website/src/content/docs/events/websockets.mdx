@@ -156,7 +156,9 @@ const hideAdmin = Effect.fn("hideAdmin")(function*(page: Page.Page) {
 
 A route lasts as long as the scope it was registered in. `remove` ends it sooner: it closes the sockets that route
 owns with code 1000 and leaves other routes in force. It takes the route out of every document, including one opened
-while it was being removed. If a document is still installing the route when `remove` returns, Strider removes it when
+while it was being removed. A page that doesn't answer, as one with a dialog open, is the exception: `remove` waits one
+command timeout (`Protocol.CommandTimeout`, 30 seconds by default) at most, and the page loses the route once it
+answers. If a document is still installing the route when `remove` returns, Strider removes it when
 the installation finishes. Navigation, a closed page, and the end of a frame or worker close the sockets they own as
 well.
 

@@ -203,7 +203,14 @@ export interface KeptFrame {
   arrived?: ProtocolClient.Session | undefined
   /** Whether the iframe attached anew, held for the debugger, before the session asked for did. */
   superseded?: boolean | undefined
-  /** The frame tree read while cached. */
+  /**
+   * The iframe's frames and their documents as the model had them when it was cached again, which `adopt` lists.
+   * Unknown before a first restore, and where the model no longer had the iframe's frame.
+   */
+  frames?: Page.FrameTree | undefined
+  /**
+   * The frame tree read while cached. With {@link frames} known, it only says what the frames are now named.
+   */
   tree?: { readonly frameTree: Page.FrameTree; readonly received: number } | undefined
   /**
    * Whether the document was restored before the iframe could be listed: before its session attached, or with its parent
@@ -231,13 +238,19 @@ export interface TargetEntry {
   cached?: boolean | undefined
   /** For a session kept through the cache. */
   readonly kept?: KeptFrame | undefined
-  /** The contexts a kept session reported, which `Runtime.enable` reports only once. */
+  /**
+   * The contexts a kept session reported, which `Runtime.enable` reports only once. One that ends while the iframe is
+   * cached moves to {@link heard}.
+   */
   readonly contexts?: Map<string, Deferrable> | undefined
   /** For a page's or an iframe's session: the messages heard since Chromium last began sending what it keeps. */
   hearing?: Tally | undefined
   /** The receive sequence after which {@link hearing} starts over, at the first message counted past it. */
   hearAfreshAfter?: number | undefined
-  /** Console calls, exceptions, `Log` entries, and frame events of a cached document, to fold once it is restored. */
+  /**
+   * Console calls, exceptions, `Log` entries, and frame events of a cached document, and the creation and end of each
+   * context that ended meanwhile, to fold once it is restored, in the order received.
+   */
   heard?: Array<Deferrable> | undefined
   /**
    * For an out-of-process frame: the loader of the page's document it attached under. For a worker attached while
@@ -611,6 +624,9 @@ export interface DocumentEntry {
   readonly frame: FrameEntry
   loaderId: string | undefined
   url: string
+  /** The origin and the frame's name as the document committed. A page can rename its window with no event. */
+  readonly origin: string
+  readonly name: string | undefined
   /** The URL Chromium retries when reloading this error document. */
   readonly unreachableUrl: string | undefined
   generation: number

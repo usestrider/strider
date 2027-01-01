@@ -207,6 +207,7 @@ const check = (
         }
         serviced.add(entry)
         invoked = true
+        record.handlerRuns++
         state.busy = true
         const done = yield* Deferred.make<void>()
         entry.done = done

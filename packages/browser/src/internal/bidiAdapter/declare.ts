@@ -777,7 +777,7 @@ const pagesIn = (state: State, scope: Adapter.DeclarationScope) =>
 
 /**
  * A release that the scope's pages may hold, as a looping script does: where they are all closing, only waited for
- * while they answer, since their close comes after it.
+ * while they answer, since their close comes after it. Pages that stay open are waited for one command timeout.
  */
 const whileAnswering = (state: State, scope: Adapter.DeclarationScope, release: Effect.Effect<void>) =>
   Effect.suspend(() =>

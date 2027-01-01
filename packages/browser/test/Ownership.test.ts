@@ -5,7 +5,7 @@
  * waited for.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Deadline, type Reason } from "@usestrider/browser"
+import { Deadline, type Reason, WebSocketRoute } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
@@ -19,7 +19,9 @@ import * as SubscriptionRef from "effect/SubscriptionRef"
 import { TestClock } from "effect/testing"
 import * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
+import * as Cleanup from "../src/internal/declarationCleanup.ts"
 import type * as Model from "../src/internal/model.ts"
+import * as Operation from "../src/internal/operation.ts"
 import * as Ownership from "../src/internal/ownership.ts"
 import * as Readable from "../src/internal/readable.ts"
 import * as Protocol from "../src/protocol/Protocol.ts"
@@ -715,6 +717,130 @@ describe("a closing page's cleanup", () => {
       assert.deepStrictEqual(sent, ["page", "context"])
       assert.isDefined(context.pollUnsafe(), "the context's release waited")
       yield* Deferred.succeed(reply, undefined)
+    }).pipe(Effect.scoped))
+
+  it.effect("waits for a release that has to be confirmed, on a page that hasn't answered another", () =>
+    Effect.gen(function*() {
+      const ownership = yield* withClock(Ownership.make())
+      const { command } = commands()
+      const page = yield* pageOf(true)
+      const reply = yield* Deferred.make<void>()
+      const first = yield* ownership.inPage(page, command("first", reply), "removal").pipe(
+        Protocol.withCommandTimeout("1 second"),
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* TestClock.adjust("1 second")
+      assert.isTrue(yield* Fiber.join(first))
+      // As an adapter's release is waited for, on any backend
+      const confirming = yield* Effect.forEach(
+        [Cleanup.Confirm, Cleanup.Handoff],
+        (flag) =>
+          ownership.whileAnswering([page], command("release", reply), Effect.never).pipe(
+            Effect.provideService(flag, true),
+            Effect.forkChild({ startImmediately: true })
+          )
+      )
+      yield* TestClock.adjust("1 minute")
+      yield* settle
+      assert.deepStrictEqual(confirming.map((each) => each.pollUnsafe()), [undefined, undefined])
+      yield* Deferred.succeed(reply, undefined)
+      for (const each of confirming) assert.isTrue(Option.isSome(yield* Fiber.join(each)))
+    }).pipe(Effect.scoped))
+
+  it.effect("reports late refusals and operation timeouts once, but skips ended targets and unanswered commands", () =>
+    Effect.gen(function*() {
+      const ownership = yield* withClock(Ownership.make())
+      const page = yield* pageOf()
+      const gone = new Adapter.AdapterError({
+        reason: { _tag: "Gone", target: { _tag: "Page", id }, reason: new Target.PageClosed({ by: "command" }) }
+      })
+      const route = (error: Adapter.AdapterError) => {
+        const failure = Operation.fromAdapter(error, Operation.idNow(), "cdp")
+        return failure._tag === "Reason"
+          ? new WebSocketRoute.WebSocketRouteError({ reason: failure.reason, diagnostics: Operation.diagnosticsNow() })
+          : failure.error
+      }
+      const timeout = new Deadline.Timeout({
+        operation: "remove",
+        phase: "dispatchedUnconfirmed",
+        budget: Duration.seconds(1),
+        last: Option.none(),
+        history: [],
+        hint: Option.none(),
+        diagnostics: Operation.diagnosticsNow()
+      })
+      const logs: Array<string> = []
+      const logger = Logger.make(({ message }) => {
+        logs.push(String(message))
+      })
+      // Keep the first removal overdue so the others start without waiting for their replies.
+      const reply = yield* Deferred.make<void>()
+      const remove = (error: unknown, message: string) =>
+        ownership.inPage(page, Deferred.await(reply).pipe(Effect.andThen(Effect.fail(error))), "removal", message)
+          .pipe(Effect.provideService(Logger.CurrentLoggers, new Set([logger])))
+      const first = yield* remove(refusal, "binding").pipe(Effect.forkChild({ startImmediately: true }))
+      yield* TestClock.adjust("2 seconds")
+      assert.isTrue(yield* Fiber.join(first))
+      for (const error of [gone, lost, noReply, route(gone), route(lost), route(noReply)]) {
+        assert.isTrue(yield* remove(error, "expected failure"))
+      }
+      assert.isTrue(yield* remove(route(refusal), "route"))
+      assert.isTrue(yield* remove(timeout, "timeout"))
+      yield* Deferred.succeed(reply, undefined)
+      yield* settle
+      assert.deepStrictEqual(logs.sort(), ["binding", "route", "timeout"])
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a document removal failure after the caller stopped waiting", () =>
+    Effect.gen(function*() {
+      const ownership = yield* withClock(Ownership.make())
+      const page = yield* pageOf(true)
+      const reply = yield* Deferred.make<void, Error>()
+      const logs: Array<string> = []
+      const logger = Logger.make(({ cause, message }) => {
+        logs.push(`${String(message)} ${String(cause)}`)
+      })
+      const removing = yield* ownership.inPage(page, Deferred.await(reply), "removal").pipe(
+        Protocol.withCommandTimeout("1 second"),
+        Effect.provideService(Logger.CurrentLoggers, new Set([logger])),
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* TestClock.adjust("1 second")
+      assert.isTrue(yield* Fiber.join(removing))
+      yield* Deferred.fail(reply, new Error("document removal rejected"))
+      yield* settle
+      assert.include(logs.join("\n"), "document removal rejected")
+    }).pipe(Effect.scoped))
+
+  it.effect("waits one command timeout for a removal on a page that stays open, then not at all", () =>
+    Effect.gen(function*() {
+      const ownership = yield* withClock(Ownership.make())
+      const { command, sent } = commands()
+      const page = yield* pageOf(true)
+      const reply = yield* Deferred.make<void>()
+      const first = yield* ownership.inPage(page, command("first", reply), "removal").pipe(
+        Protocol.withCommandTimeout("3 seconds"),
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* TestClock.adjust("2999 millis")
+      yield* settle
+      assert.isUndefined(first.pollUnsafe())
+      yield* TestClock.adjust("1 millis")
+      yield* settle
+      assert.isTrue(first.pollUnsafe() !== undefined)
+      assert.isTrue(yield* Fiber.join(first))
+      assert.isTrue(yield* ownership.inPage(page, command("second", reply), "removal"))
+      // What isn't a removal, such as an installation, is still waited for
+      const installing = yield* ownership.inPage(page, command("third", reply)).pipe(
+        Effect.forkChild({ startImmediately: true })
+      )
+      yield* TestClock.adjust("1 minute")
+      yield* settle
+      assert.isUndefined(installing.pollUnsafe())
+      assert.deepStrictEqual(sent, ["first", "second", "third"])
+      yield* Deferred.succeed(reply, undefined)
+      assert.isFalse(yield* Fiber.join(installing))
+      assert.isFalse(yield* ownership.inPage(page, command("fourth", reply), "removal"))
     }).pipe(Effect.scoped))
 
   it.effect("waits again once the first is answered", () =>
