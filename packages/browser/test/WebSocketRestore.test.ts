@@ -20,12 +20,14 @@ const restoring = (held: string) => {
   const log: Array<string> = []
   const sent = Deferred.makeUnsafe<void>()
   const answer = Deferred.makeUnsafe<"there" | "gone">()
+  const second = Deferred.makeUnsafe<void>()
   const evaluate: Adapter.AdapterConnection["evaluate"] = Effect.fnUntraced(function*(realm, call) {
     const source = call.functionDeclaration
     const what = source.includes(".retain(") ? "sweep" : source.includes("\"remove\"") &&
         !source.includes("old ??")
       ? "remove"
       : "install"
+    if (what === "install" && realm === "second") yield* Deferred.await(second)
     log.push(`${what} ${realm}`)
     if (what === "install" && realm === held && !Deferred.isDoneUnsafe(sent)) {
       yield* Deferred.succeed(sent, undefined)
@@ -52,7 +54,7 @@ const restoring = (held: string) => {
     })
     yield* settle
   })
-  return { log, sent, answer, evaluate, realm, restore }
+  return { log, second, sent, answer, evaluate, realm, restore }
 }
 
 const register = (
@@ -64,6 +66,31 @@ const register = (
     : page.observeWebSockets({ implementation: "script" })
 
 for (const kind of ["route", "observation"] as const) {
+  it.effect(`removing a WebSocket ${kind} waits for both installations already in progress`, () => {
+    const page = restoring("first")
+    return harness(
+      (_, emit) =>
+        Effect.gen(function*() {
+          const registration = yield* register(yield* Browser.newPage(), kind)
+          yield* page.restore(emit, "first")
+          yield* Deferred.await(page.sent)
+          yield* page.restore(emit, "second")
+          const removing = yield* registration.remove.pipe(Effect.forkChild)
+          yield* settle
+          yield* Deferred.succeed(page.second, undefined)
+          yield* settle
+          assert.include(page.log, "install second")
+          assert.isUndefined(removing.pollUnsafe())
+          yield* Deferred.succeed(page.answer, "there")
+          yield* Fiber.join(removing)
+          assert.include(page.log, "remove first")
+          assert.include(page.log, "remove second")
+        }),
+      page.evaluate,
+      { realm: page.realm }
+    )
+  })
+
   it.effect(`a WebSocket ${kind} removed while a restored page installs it is taken out of that document`, () => {
     const page = restoring("restored")
     return harness(

@@ -336,6 +336,16 @@ describe("WebSocket shim admission and conversion", () => {
     ])
   })
 
+  it("removes a route even with all its credit spent and no acknowledgement coming", async () => {
+    const { context, dispatch, waitFor } = setup()
+    await dispatch({ type: "grant", direction: "page", bytes: 1 })
+    await dispatch({ type: "open" })
+    vm.runInContext(`ws.send("x")`, context)
+    await waitFor(1)
+    await dispatch({ type: "remove" })
+    assert.strictEqual(vm.runInContext("ws.readyState", context), 3)
+  })
+
   it("spends credit before Blob conversion and waits for its cancellation drain", async () => {
     let release!: () => void
     const gate = new Promise<void>((resolve) => {
