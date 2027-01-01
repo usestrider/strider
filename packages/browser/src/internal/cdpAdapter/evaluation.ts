@@ -331,18 +331,22 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
   })
 }
 
-/** {@link contextCreated} of a context that was kept for a frame the model didn't have. */
+/**
+ * {@link contextCreated} of a context that was kept for a frame the model didn't have. Only another session's document
+ * rules it out: an earlier document of the same session still gets a realm, which its held end removes in the same fold.
+ */
 function heldContextCreated(params: Runtime.ExecutionContextCreatedParams, event: Event): void {
   const auxData = params.context.auxData as { readonly frameId?: string } | undefined
   const document = frameOf(event.state, auxData?.frameId)?.document
   // The frame shows another session's document, so the context's own, which it replaced, is never listed
-  if (document !== undefined && document.reportedBy !== event.target) return
+  if (document?.reportedBy !== undefined && document.reportedBy !== event.target) return
   contextCreated(params, event)
 }
 
 /** The frame of a context the model didn't have the frame of, while its creation is kept. */
 const unlistedFrame = (target: TargetEntry, contextId: number): string | undefined =>
-  target.orphans?.find((orphan) => orphan.context?.id === contextId)?.context?.frame
+  // The last, as an id can be used again once its context has ended
+  target.orphans?.findLast((orphan) => orphan.context?.id === contextId)?.context?.frame
 
 /**
  * Reports a console call, exception, or `Log` entry, or keeps it. One of a context whose frame isn't listed is kept on

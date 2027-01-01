@@ -27565,7 +27565,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         })
       ))
 
-    it.live(`reports the old ${method} without a realm when an iframe moves out and back before the tree arrives`, () =>
+    it.live(`reports each ${method} once of an iframe that moves out and back before the tree arrives`, () =>
       run((h) =>
         Effect.gen(function*() {
           h.trees.held = true
@@ -27592,11 +27592,20 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           yield* say(h, "back", 2, 2)
           yield* h.settle
           yield* h.answerTree
-          assert.deepStrictEqual(saidByFrame(h), [
-            ["old", of(child, next), false],
-            ["back", of(child, next), true]
+          assert.deepStrictEqual(saidByFrame(h).map(([text, urls]) => [text, urls]), [
+            ["old", of(child, next)],
+            ["back", of(child, next)]
           ])
-          assert.strictEqual(h.realms(), 1)
+          // The old context's realm has ended, and only the new document's is left
+          const live = new Set<unknown>()
+          for (const fact of h.facts) {
+            if (fact._tag === "RealmAdded") live.add(fact.realm)
+            else if (fact._tag === "RealmRemoved") live.delete(fact.realm)
+          }
+          const back = h.facts.findLast((fact) =>
+            fact._tag === "ConsoleMessage" || fact._tag === "UncaughtException"
+          ) as Extract<Adapter.Fact, { readonly _tag: "ConsoleMessage" | "UncaughtException" }>
+          assert.deepStrictEqual(Array.from(live), [Option.getOrUndefined(back.realm)])
         })
       ))
 
