@@ -28616,6 +28616,52 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("releases the page's messages when a frame waiting for a traversal is removed", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "L2", `${url}away`), parentId: "T1" }
+        })
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "child",
+          loaderId: "L3",
+          url,
+          navigationType: "historyDifferentDocument"
+        })
+        yield* h.emit("Runtime.executionContextCreated", context(3, "child"))
+        yield* say(h, 3, "inside")
+        yield* blocked(h)
+        yield* h.emit("Runtime.executionContextDestroyed", destroyed(3))
+        yield* h.emit("Page.frameDetached", { frameId: "child", reason: "remove" })
+        yield* say(h, 2, "after")
+        yield* h.settle
+        assert.deepStrictEqual(h.frames(), [])
+        assert.deepStrictEqual(said(h), [["inside", false], ["entry", false], ["after", true]])
+      })
+    ))
+
+  it.live("keeps the messages of a frame listed by a resync whose context then ends", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.current = tree(node("same"))
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(7, "same"))
+        yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+        yield* say(h, 2, "before")
+        yield* say(h, 7, "inside")
+        yield* h.emit(...threw("Uncaught error", 3))
+        yield* resync(h)
+        assert.deepStrictEqual(h.frames(), [`${url}same`])
+        yield* h.emit("Runtime.executionContextDestroyed", destroyed(7))
+        yield* say(h, 2, "after")
+        yield* h.restore
+        yield* h.settle
+        assert.deepStrictEqual(said(h), [["before", true], ["inside", true], ["error", true], ["after", true]])
+      })
+    ))
+
   it.live("keeps waiting messages, with their arguments, through a resync during a traversal", () =>
     run((h) =>
       Effect.gen(function*() {
