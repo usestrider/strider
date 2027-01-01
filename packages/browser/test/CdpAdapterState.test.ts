@@ -26807,6 +26807,92 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("drops a document an iframe inside a moved kept iframe loaded before the move", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* route(h)
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* h.attachIframe("inner", "child", "child")
+        yield* h.settle
+        yield* leave(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("inner", "inner-loaded", `${child}inner`), parentId: "child" },
+          type: "Navigation"
+        }, "kept-inner")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-inner", targetId: "inner" })
+        yield* movedDuringRestore(h, moved, "T1")
+        h.trees.current = tree(node("child", moved))
+        yield* h.answerTree
+        yield* assertOnlyMoved(h, since, moved)
+      })
+    ))
+
+  it.live("lists no document of an ended kept session where the tree is answered before the iframe attaches again", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${url}moved`
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "earlier", `${child}earlier`), parentId: "T1" },
+          type: "Navigation"
+        }, "kept-child")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-child", targetId: "child" })
+        h.trees.current = tree()
+        yield* h.answerTree
+        yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "moved", moved), parentId: "T1" },
+          type: "Navigation"
+        })
+        yield* h.settle
+        yield* assertOnlyMoved(h, since, moved)
+      })
+    ))
+
+  it.live("drops a document an ended kept session loaded where its iframe joined its parent iframe's renderer", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* route(h)
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* h.attachIframe("inner", "child", "child")
+        yield* h.settle
+        yield* leave(h)
+        h.trees.held = true
+        yield* goBack(h)
+        const since = h.facts.length
+        const moved = `${child}moved`
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("inner", "inner-loaded", `${child}inner`), parentId: "child" },
+          type: "Navigation"
+        }, "kept-inner")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-inner", targetId: "inner" })
+        yield* h.emit("Page.frameAttached", { frameId: "inner", parentFrameId: "child" }, "kept-child")
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("inner", "moved", moved), parentId: "child" },
+          type: "Navigation"
+        }, "kept-child")
+        yield* h.answerTree
+        const facts = h.facts.slice(since)
+        const commits = facts.filter((fact) => fact._tag === "DocumentCommitted")
+        const last = commits.findLast((fact) => fact._tag === "DocumentCommitted" && fact.url === moved)
+        if (last?._tag !== "DocumentCommitted") return assert.fail("no commit of the moved document")
+        const options = { referrer: Option.none(), referrerPolicy: Option.none() }
+        yield* Effect.forkChild(Effect.ignore(h.adapter.navigate(last.navigable, `${url}on`, options)))
+        yield* h.settle
+        assert.strictEqual(h.sent.findLast((each) => each.method === "Page.navigate")?.sessionId, "kept-child")
+        assert.isFalse(commits.some((fact) => fact._tag === "DocumentCommitted" && fact.url === `${child}inner`))
+      })
+    ))
+
   it.live("gives a frame added by a kept iframe during pageshow its realm, and its message once", () =>
     run((h) =>
       Effect.gen(function*() {
