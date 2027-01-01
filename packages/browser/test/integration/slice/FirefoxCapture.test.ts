@@ -198,13 +198,16 @@ describe("Firefox capture during document replacement", () => {
                 end: number,
                 height: number,
                 format: "png" | "jpeg" | "webp",
-                y = 550
+                y = 550,
+                scale: "css" | "device" = "device"
               ) {
                 yield* page.setContent(square)
                 const command = yield* holdNext("browsingContext.captureScreenshot")
                 const area = { clip: rect(10, y, 10, height) }
                 const capture = yield* Effect.forkChild(
-                  format === "png" ? page.screenshot({ area }) : page.screenshot({ area, format, quality: 90 })
+                  format === "png"
+                    ? page.screenshot({ area, scale })
+                    : page.screenshot({ area, scale, format, quality: 90 })
                 )
                 yield* command.held
                 yield* resize(end)
@@ -220,6 +223,7 @@ describe("Firefox capture during document replacement", () => {
               assert.deepStrictEqual(painted(yield* resized(700, 100, "png")), { rows: 100, painted: 100 })
               // Shrinking leaves half a pixel on the page, which the image keeps as one row.
               assert.deepStrictEqual(painted(yield* resized(570, 20, "png", 569.5)), { rows: 20, painted: 1 })
+              assert.deepStrictEqual(painted(yield* resized(570, 20, "png", 569.5, "css")), { rows: 20, painted: 1 })
               // Only half a pixel was on the page when measured, but Firefox can now capture all 40 rows.
               assert.deepStrictEqual(painted(yield* resized(700, 40, "png", 599.5)), { rows: 40, painted: 40 })
               // Shrunk to above the clip, Firefox refuses it, as it misses the document
