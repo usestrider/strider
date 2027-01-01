@@ -5,7 +5,7 @@
  * up once and briefly, and one that ends first, or is another context's, not at all. Played over a fake transport.
  */
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, type UserContext } from "@usestrider/browser"
+import { Browser, Deadline, type UserContext } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
@@ -440,5 +440,28 @@ it.live("unregisters an observation interrupted waiting for a tab while its scop
       yield* fake.listedLate
       yield* Fiber.interrupt(observing)
       assert.strictEqual(fake.registeredCount(), before)
+    }).pipe(Effect.scoped, Effect.provide(fake.layer))
+  }).pipe(Effect.scoped))
+
+it.live("still reaches an announced tab held past an earlier operation's deadline", () =>
+  Effect.gen(function*() {
+    const fake = yield* firefox
+    yield* Effect.gen(function*() {
+      const browser = yield* Browser.Browser
+      const context = yield* browser.defaultContext.control
+      yield* context.newPage
+      const other = yield* browser.newContext()
+      const closing = yield* other.newPage
+      yield* fake.slowBlankTabs(600)
+      yield* Effect.forkScoped(closing.close())
+      yield* Effect.sleep("50 millis")
+      yield* fake.openLateTab({ userContext: "default" })
+      yield* fake.announceLate
+      const expose = (name: string) =>
+        context.exposeBinding(name, { arguments: Schema.Tuple([]), result: Schema.Void }, () => Effect.void)
+      const error = yield* expose("early").pipe(Deadline.within("150 millis"), Effect.flip)
+      assert.isTrue(Deadline.isTimeout(error))
+      yield* expose("late")
+      assert.isTrue(fake.sentToLateTab().some((source) => source.includes("\"late\"")))
     }).pipe(Effect.scoped, Effect.provide(fake.layer))
   }).pipe(Effect.scoped))
