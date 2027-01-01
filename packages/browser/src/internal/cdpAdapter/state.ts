@@ -988,7 +988,7 @@ export interface Deferrable {
   readonly context?: HeardContext | undefined
   /**
    * Of a console call, exception, or `Log` entry a cached iframe's session heard: reports it once that session has ended
-   * before the iframe was listed, with neither its realm nor its arguments, given the contexts the session reported. Of
+   * before the iframe was listed, with neither its realm nor its arguments, given the contexts by id as it was heard. Of
    * the start of a replay: starts it among them (`afresh`).
    */
   readonly outlived?: ((contexts: ReadonlyMap<number, HeardContext>) => void) | undefined

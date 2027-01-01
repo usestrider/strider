@@ -1391,11 +1391,13 @@ const keepOutlived = (state: State, target: TargetEntry, heard: ReadonlyArray<De
   if (page === undefined || under === undefined) return
   // Nothing is held back where it said nothing
   if (!heard.some((event) => event.outlived !== undefined && event.afresh !== true)) return
-  const contexts = new Map(
-    [...target.contexts?.values() ?? [], ...heard].flatMap((event) =>
-      event.context === undefined ? [] : [[event.context.id, event.context] as const]
-    )
-  )
+  // Ids start over where the iframe changes process on the session, so a message's context is the last one created
+  // with its id before the message was received
+  const created = [...target.contexts?.values() ?? [], ...heard]
+    .flatMap(({ context, received }) => context === undefined ? [] : [{ context, received }])
+    .sort((a, b) => a.received - b.received)
+  const contextsAt = (received: number) =>
+    new Map(created.flatMap((each) => each.received < received ? [[each.context.id, each.context] as const] : []))
   const waits = () => page.restoring?.listed !== true && restorePending(state, page)
   const messages = heard.flatMap(({ outlived, received }): Array<Orphan> =>
     outlived === undefined ? [] : [{
@@ -1405,7 +1407,7 @@ const keepOutlived = (state: State, target: TargetEntry, heard: ReadonlyArray<De
       waits,
       left: true,
       fold: () => {
-        if (state.navigables.get(page.id)?.document?.loaderId === under) outlived(contexts)
+        if (state.navigables.get(page.id)?.document?.loaderId === under) outlived(contextsAt(received))
       }
     }]
   )

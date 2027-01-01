@@ -509,7 +509,7 @@ const calledBeforeEnd = (params: Runtime.ConsoleAPICalledParams, event: Event) =
     if (target === undefined || page === undefined || isCapture(params)) return
     const contextId = params.executionContextId as number
     const context = contexts.get(contextId)
-    const leftOut = context?.leftOut === true || target.leftOut?.has(contextId) === true
+    const leftOut = context?.leftOut === true
     // A context the session never reported names nothing, as in a live session
     if (contextId !== 0 && context === undefined && !leftOut) return
     // One of another connection's world counts as reported, so that it isn't once it comes with context 0

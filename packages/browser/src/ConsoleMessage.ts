@@ -374,7 +374,8 @@ export type Source = typeof Source.Type
  * `[object Object]` and format specifiers such as `%s` can be left in place. It has no arguments. What a
  * cross-site iframe logged while `page.back()` or `page.forward()` restored its page has no arguments either, where the
  * iframe then moved to its parent's process or was removed before the restore finished: it names the iframe's frame
- * where that is still there, and otherwise `none`.
+ * where that is still there, and otherwise `none`. Strider hears such a message where the page had a route, a binding,
+ * an init script, or an override in force (a viewport aside), or one of its cached iframes had a request in flight.
  *
  * `timestamp` is when the browser logged the message, by the browser's wall clock, to the millisecond: the time a
  * message logged again was logged again, on every browser. It is the clock of the machine the browser runs on, so it
