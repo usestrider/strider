@@ -1996,6 +1996,14 @@ export interface Page extends ReadonlyPage {
    * hands its sockets back to the context's routes. Since it reaches no popup, every backend arms the page's later
    * documents before their own scripts, so the default timing works on WebKit and attached Chromium too.
    *
+   * A page restored from the back/forward cache catches up: a route added while it was cached takes its new sockets,
+   * and one removed no longer does. Restored by a history traversal of Strider's, it catches up before that returns,
+   * or before it while a dialog is open. After a restore the page starts itself, such as by `history.back()`, it
+   * happens soon after, except on Firefox and WebKit, where such a restore goes unnoticed and the page doesn't catch
+   * up. The restored page's own `pageshow` runs first, so a route added meanwhile doesn't take a socket it opens there.
+   * A socket still waiting for a handler is offered again, and one already decided fails, with `error` and `close`
+   * 1006.
+   *
    * **Gotchas**
    *
    * Sockets already open, and constructors a script saved before the route was registered, stay native.
@@ -2036,6 +2044,13 @@ export interface Page extends ReadonlyPage {
    * the page's open documents, from now on, and its later ones, not its popups or the context's other pages. While
    * it is in place, a `NetworkConnection` subscription on this page is accepted on Firefox. Since it reaches no
    * popup, the default timing works on every backend.
+   *
+   * A page restored from the back/forward cache catches up: an observation added while it was cached watches its new
+   * sockets, and one removed no longer does. Restored by a history traversal of Strider's, it catches up before that
+   * returns, or before it while a dialog is open. After a restore the page starts itself, such as by `history.back()`,
+   * it happens soon after, except on Firefox and WebKit, where such a restore goes unnoticed and the page doesn't
+   * catch up. Sockets open as the page was left are reported no further. The restored page's own `pageshow` runs
+   * first: an observation added meanwhile misses a socket it opens there, and so does a kept one on Firefox.
    *
    * **Gotchas**
    *
