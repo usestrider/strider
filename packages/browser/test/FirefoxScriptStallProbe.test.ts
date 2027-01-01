@@ -296,6 +296,7 @@ describe("tracePlugin instrumentation of bidiAdapter/evaluation.ts", () => {
       "ownFrames",
       "valueDepth",
       "settle",
+      "refusedException",
       "__failureConnection",
       "__firefoxScriptStallWatch",
       `${evalCode}\nreturn evaluate`
@@ -333,6 +334,7 @@ describe("tracePlugin instrumentation of bidiAdapter/evaluation.ts", () => {
       () => [],
       64,
       "() => {}",
+      () => Option.none(),
       () => {
         connectionCalls++
         return () => {}

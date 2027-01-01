@@ -2269,6 +2269,81 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("fails with what was thrown when a promise rejects, with or without a stack for it", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const url = fixtureUrl(origin, `<script>window.early = Promise.reject(new Error("early"))</script>`)
+            const isolated = yield* supports("isolatedWorlds")
+            const thrown = Effect.fnUntraced(function*(
+              read: Effect.Effect<unknown, Page.PageError | Target.TargetGone | Deadline.Timeout, Scope.Scope>
+            ) {
+              const error = yield* Effect.scoped(Effect.flip(read))
+              // Any other failure reads as itself, so that it shows where it differs
+              return error._tag === "PageError" && error.reason._tag === "EvaluationThrown"
+                ? error.reason.exception
+                : { name: error._tag, message: error.message, stack: Option.none<string>() }
+            })
+            const named = (thrown: { readonly name: string; readonly message: string }) => ({
+              name: thrown.name,
+              message: thrown.message
+            })
+
+            // Firefox has no stack for these two: one the page made, and a browser API's, before anything was evaluated
+            yield* page.goto(url, { waitUntil: "load" })
+            const decode = isolated
+              ? yield* thrown(page.evaluate(() =>
+                document.createElement("img").decode()
+              ))
+              : undefined
+            const early = yield* thrown(page.evaluateInMainWorld(() =>
+              (window as any).early
+            ))
+            // Both are read before either is checked, so a failure shows each that differs
+            assert.deepStrictEqual({
+              // Each browser words its message its own way. A stack on Firefox means it reports these itself
+              decode: decode === undefined
+                ? undefined
+                : { name: decode.name, stack: name === "Firefox" && Option.isSome(decode.stack) },
+              early: { ...named(early), stack: name === "Firefox" && Option.isSome(early.stack) }
+            }, {
+              decode: isolated ? { name: "EncodingError", stack: false } : undefined,
+              early: { name: "Error", message: "early", stack: false }
+            })
+
+            // Whether Firefox has a stack for these depends on when it ends the replaced document's realm
+            yield* page.addInitScript({ source: "window.initialized = true" })
+            yield* page.goto(url, { waitUntil: "load" })
+            const typeError = async () => {
+              throw new TypeError("async")
+            }
+            const results = {
+              value: named(yield* thrown(page.evaluateInMainWorld(typeError))),
+              handle: named(yield* thrown(page.evaluateHandleInMainWorld(typeError))),
+              string: named(
+                yield* thrown(page.evaluateInMainWorld(() =>
+                  Promise.reject("text")
+                ))
+              ),
+              thenable: named(
+                yield* thrown(page.evaluateInMainWorld(() => ({
+                  // oxlint-disable-next-line unicorn/no-thenable -- a thenable is the case
+                  then: (_: unknown, reject: (error: Error) => void) =>
+                    reject(new RangeError("thenable"))
+                })))
+              )
+            }
+            const asyncError = { name: "TypeError", message: "async" }
+            assert.deepStrictEqual(results, {
+              value: asyncError,
+              handle: asyncError,
+              string: { name: "Error", message: "text" },
+              thenable: { name: "RangeError", message: "thenable" }
+            })
+          }))
+        }), timeout)
+
       it.effect("fails with what was thrown, and with the path to what can't cross", () =>
         Effect.gen(function*() {
           const { origin } = yield* site
@@ -3702,7 +3777,9 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
+                : page.evaluateInMainWorld(() =>
+                  (window as { flag?: boolean }).flag === true
+                )
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3775,8 +3852,7 @@ register(function (self, n) {
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
             yield* Expect.that(
               ready,
-              Condition.make("ready", (value: boolean) =>
-                value)
+              Condition.make("ready", (value: boolean) => value)
             ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),
@@ -8198,7 +8274,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               yield* visit(page, shown)
-              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+              yield* leaveFromPage(page, fixtureUrl(origin, "away"))
               yield* restore(page, "show")
               yield* page.forward({ waitUntil: "load" })
               yield* restore(page, "show")
@@ -8212,16 +8288,21 @@ document.getElementById("form").addEventListener("submit", (event) => {
         it.effect("reports nothing again restoring the older of two entries at one URL", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
+            // Asked to, the document takes the URL `as` names, which makes two entries at one URL next to each other.
+            // Only one page back is safe to expect restored: Firefox keeps at most eight pages in the whole browser,
+            // and may drop one further back than the page just left
             const shown = fixtureUrl(
               origin,
-              `<body><script>console.log("load"); setTimeout(() => { throw new Error("thrown") }, 0)</script>`
+              `<body><script>const as = new URLSearchParams(location.search).get("as"); if (as) history.replaceState(null, "", as)</script>` +
+                `<script>console.log("load"); setTimeout(() => { throw new Error("thrown") }, 0)</script>`
             )
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               yield* visit(page, shown)
-              yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
-              yield* visit(page, shown)
-              yield* page.back({ waitUntil: "load" })
+              const thrown = yield* UncaughtException.next(page)
+              yield* leaveFromPage(page, `${shown}&as=${encodeURIComponent(shown)}`)
+              yield* thrown
+              assert.strictEqual(yield* page.url, shown)
               yield* restore(page)
 
               assert.deepStrictEqual(yield* reported(page), {
