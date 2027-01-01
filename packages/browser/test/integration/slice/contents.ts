@@ -8579,6 +8579,64 @@ document.getElementById("form").addEventListener("submit", (event) => {
             }))
           }), timeout)
 
+        it.effect("reports once what a restored page's workers logged and threw", () =>
+          Effect.gen(function*() {
+            const { crossSite, origin } = yield* site
+            // Rejections, which stay with their worker, where a throw also reaches whatever started it
+            const says = (name: string) =>
+              `let n = 0; const say = () => { n++; console.log("${name} " + n); ` +
+              `Promise.reject(new Error("${name} thrown " + n)) };`
+            const blob = (source: string) =>
+              `URL.createObjectURL(new Blob([${JSON.stringify(source)}]))`
+            // The page's worker starts one of its own
+            const outer = says("outer") +
+              `const inner = new Worker(${blob(says("inner") + "onmessage = say")});` +
+              `onmessage = () => { say(); inner.postMessage("") }`
+            const starts = (source: string) =>
+              `<script>const worker = new Worker(${blob(source)});` +
+              `onpageshow = () => worker.postMessage("")</script>`
+            const child = fixtureUrl(crossSite, starts(says("framed") + "onmessage = say"))
+            const names = ["framed", "inner", "outer"]
+            const through = (nth: number, suffix: string) =>
+              names.flatMap((name) =>
+                Array.from({ length: nth }, (_, i) =>
+                  `${name}${suffix} ${i + 1}`)
+              ).sort()
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              for (const nth of [1, 2, 3]) {
+                if (nth > 1) {
+                  yield* page.goto(fixtureUrl(origin, `away ${nth}`), { waitUntil: "load" })
+                }
+                const logged = yield* Effect.forEach(names, (name) =>
+                  ConsoleMessage.next(page, { text: `${name} ${nth}` }).pipe(Deadline.within("5 seconds")))
+                const threw = yield* Effect.forEach(names, (name) =>
+                  UncaughtException.next(page, { message: `${name} thrown ${nth}` }).pipe(Deadline.within("5 seconds")))
+                if (nth === 1) {
+                  yield* page.goto(fixtureUrl(origin, `${starts(outer)}<iframe src="${child}"></iframe>`), {
+                    waitUntil: "load"
+                  })
+                } else {
+                  assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+                }
+                yield* Effect.all(logged)
+                yield* Effect.all(threw)
+                assert.deepStrictEqual(
+                  (yield* ConsoleMessage.history(page)).entries.map((message) =>
+                    message.text
+                  ).sort(),
+                  through(nth, "")
+                )
+                assert.deepStrictEqual(
+                  (yield* UncaughtException.history(page)).entries.map((entry) =>
+                    entry.message
+                  ).sort(),
+                  through(nth, " thrown")
+                )
+              }
+            }))
+          }), timeout)
+
         it.effect("reports once what a frame a cross-site frame removed in pagehide logged, with a route", () =>
           Effect.gen(function*() {
             const { crossSite, origin } = yield* site
@@ -8864,9 +8922,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               status._tag === "Detached"
             )
             const after = reasonOf(
-              yield* Effect.exit(frame.evaluateInMainWorld(() =>
-                1
-              ))
+              yield* Effect.exit(frame.evaluateInMainWorld(() => 1))
             )
             assert.strictEqual(after?._tag, "TargetGone")
             assert.strictEqual(after?.reason?._tag, "FrameDetached")
@@ -8966,9 +9022,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
             )
             if (yield* supports("isolatedWorlds")) {
               assert.strictEqual(
-                yield* frame.evaluate(() =>
-                  Reflect.get(window, "innerGlobal") ?? null
-                ),
+                yield* frame.evaluate(() => Reflect.get(window, "innerGlobal") ?? null),
                 null
               )
               assert.strictEqual(

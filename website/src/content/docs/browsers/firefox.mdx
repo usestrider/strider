@@ -223,10 +223,11 @@ Measured on Firefox 158.0, a session that opens and closes many pages grew by ab
 **[Init scripts](/docs/events/init-scripts) given as `{ source }` or `{ path }` run inside a function,** so their
 top-level `var` and function declarations aren't globals. Assign to `window` to share something.
 
-**An init script misses a same-origin frame's first document.** A same-origin iframe's or popup's first document
-keeps the window of its blank `about:blank` start, and Firefox runs a script only in a new window, so the script runs
-in the blank document alone: what it put on `window` carries over, but the loaded document gets no run of its own.
-The capability `initScripts.reusedWindow` is `partial` here.
+**[Init scripts](/docs/events/init-scripts) miss some same-origin first documents.** An iframe, and a popup that keeps
+its opener, as one from `window.open(url)` or a link with `rel="opener"` does, keep the window of their blank
+`about:blank` start. Firefox runs a script only in a new window, so the script runs in the blank document alone: what
+it put on `window` carries over, but the loaded document gets no run of its own. A `noopener` popup, as a
+`target="_blank"` link opens by default, gets a run. The capability `initScripts.reusedWindow` is `partial` here.
 
 **A `goto` can lose to a popup's first load.** One sent before that load starts can be dropped for it, and fail with
 `NavigationSuperseded`. Before navigating a popup that loads a page of its own,

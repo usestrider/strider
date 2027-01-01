@@ -611,6 +611,11 @@ export interface UserContext extends ObservedUserContext {
   /**
    * Runs a script in every new document of every page while the registration lives.
    *
+   * **Gotchas**
+   *
+   * On Chromium and Firefox, some same-origin iframes and popups load their first document without a run of its own.
+   * See `InitScript` for which.
+   *
    * **Example** (Turning on a feature flag in every page)
    *
    * ```ts import.meta.vitest

@@ -2201,7 +2201,9 @@ export interface Page extends ReadonlyPage {
    * run it after scripts it would normally run before; once `addInitScript` returns, the order holds. A script added
    * to a page that has already loaded runs from the next document. On Chromium, an init script added or removed while
    * a cross-site (out-of-process) iframe's renderer is crashed takes effect from the next document after that frame
-   * recovers (pre-crash scripts remain in force on the first recovery document). See `InitScript` for the rest.
+   * recovers (pre-crash scripts remain in force on the first recovery document). On Chromium and Firefox, some
+   * same-origin iframes and popups load their first document without a run of its own. See `InitScript` for which,
+   * and for the rest.
    *
    * **Example** (Ordering setup scripts)
    *

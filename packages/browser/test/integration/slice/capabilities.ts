@@ -37,6 +37,17 @@ export const consoleMethodReads: Readonly<
 }
 
 /**
+ * Which same-origin iframes' loaded documents each backend runs an init script in, where it isn't all of them; a
+ * backend with an entry here has `initScripts.reusedWindow` partial, and one without has it supported. A `plain`
+ * iframe's window is left alone until it loads, and an `early` one's `contentWindow` is read before then.
+ */
+export const iframesWithOwnRun: Readonly<Record<string, ReadonlyArray<"plain" | "early">>> = {
+  Chromium: ["plain"],
+  "Chromium attached": ["plain"],
+  Firefox: []
+}
+
+/**
  * Whether a backend reports a request the browser blocks itself before sending it, such as a script the page's
  * content security policy forbids or an HTTPS page's script over plain HTTP: Chromium reports it as failed, with the
  * block's reason, while Firefox and stock WebKit send no network event for it, only a console message.
