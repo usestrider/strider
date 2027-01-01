@@ -27401,6 +27401,29 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("reports what a kept iframe logged before it ended ahead of what its parent iframe's session says after", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* route(h)
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* h.attachIframe("inner", "child", "child")
+        yield* h.settle
+        yield* leave(h)
+        h.trees.held = true
+        yield* goBack(h)
+        yield* h.emit("Runtime.executionContextCreated", context(5, "inner"), "kept-inner")
+        yield* h.emit("Runtime.consoleAPICalled", consoleCall("leaving", 5, 1), "kept-inner")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "kept-inner", targetId: "inner" })
+        // The iframe joins its parent iframe's renderer, whose session hears its new document
+        yield* h.emit("Runtime.executionContextCreated", context(7, "child"), "kept-child")
+        yield* h.emit("Runtime.consoleAPICalled", consoleCall("after", 7, 2), "kept-child")
+        h.trees.current = tree()
+        yield* h.answerTree
+        assert.deepStrictEqual(saidSoFar(h).map(([text]) => text), ["leaving", "after"])
+      })
+    ))
+
   it.live("lists no document of an ended kept session where the tree is answered before the iframe attaches again", () =>
     run((h) =>
       Effect.gen(function*() {
