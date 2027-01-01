@@ -1384,7 +1384,8 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   }
   if (target.kind === "iframe") {
     // One that goes while still cached, as by moving to its parent's renderer during a restore, is never adopted: what
-    // it said of its frames is kept with the rest of what the restore kept, marked as this session's, which has ended
+    // it said of its frames is kept with the rest of what the restore kept, marked as this session's. The session has
+    // ended, so of that only the start of a load that hasn't committed anywhere still counts (`restoreFrames`)
     if (target.cached === true) {
       const heard = (target.heard?.splice(0) ?? []).flatMap((event) =>
         event.frame === undefined ? [] : [{ ...event, ended: target }]
@@ -1675,10 +1676,10 @@ export const restoreWorkers = (
  * attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
  * `unlisted` since the incoming document took over among them, contexts, and what the sessions kept for its cached
  * iframes heard are kept meanwhile, and folded in the order received once the tree's frames are listed. Of what an
- * ended session of an iframe heard, its commits and attaches are always dropped, as each adds a frame that isn't listed,
- * owned by the session that said it. The rest is dropped where the iframe has committed a document on another session since, as
- * it was about the document that commit replaced. The effect returned ends once the frames are listed, those attached
- * inside them included.
+ * ended session of an iframe heard, only the start of the iframe's load of another document is folded, and only where
+ * that document hasn't committed on that session, nor the iframe any document on another since. The rest was about
+ * documents that went with the session. The effect returned ends once the frames are listed, those attached inside them
+ * included.
  */
 export const restoreFrames = (
   state: State,
@@ -1698,20 +1699,24 @@ export const restoreFrames = (
   }
   const install = (tree: Page.FrameTree, received: number) => {
     const kept = [...restoring.unlisted.splice(0), ...(target.orphans?.splice(0) ?? [])]
-    // The sessions showing a document in each frame before the tree's are listed, which no commit is heard for
+    // The sessions showing a document in each frame before the tree's are listed, which no commit is heard for. The
+    // blank one a frame is attached with is none: its session may have committed nothing yet
     const showing = new Map(
       Array.from(state.frames.values()).flatMap((each) =>
-        each.document === undefined ? [] : [[each.frameId, each.owner] as const]
+        each.document === undefined || each.document.initialBlank ? [] : [[each.frameId, each.owner] as const]
       )
     )
-    // The new document's commit may have applied, or be kept too, as where its parent isn't listed yet
-    const movedOn = (ended: TargetEntry) =>
-      (showing.get(ended.targetId) ?? ended) !== ended ||
-      kept.some((event) => event.ended !== ended && event.frame === ended.targetId && event.commits !== undefined)
+    // Whether the load an ended session started on its iframe is still under way. A commit of it on that session, or of
+    // any document on another, may have applied, or be kept too, as where the iframe's parent isn't listed yet
+    const underWay = (ended: TargetEntry, loaderId: string) =>
+      (showing.get(ended.targetId) ?? ended) === ended &&
+      !kept.some((event) =>
+        event.frame === ended.targetId && event.commits !== undefined &&
+        (event.ended !== ended || event.commits === loaderId)
+      )
     const events = kept
-      .filter((event) =>
-        event.ended === undefined ||
-        (event.commits === undefined && event.attaches !== true && !movedOn(event.ended))
+      .filter(({ ended, frame, starts }) =>
+        ended === undefined || (starts !== undefined && frame === ended.targetId && underWay(ended, starts))
       )
       .sort((a, b) => a.received - b.received)
     const dropped = new Set<Deferrable>()
