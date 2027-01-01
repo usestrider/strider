@@ -236,36 +236,47 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
 
       // Only Chromium runs an init script in workers
       if (name === "Chromium") {
-        it.effect("a restored page's dedicated worker loses a route removed while the page was cached", () =>
+        it.effect("a restored dedicated worker loses its old sockets and a route removed while cached", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
             const page = yield* newPage
+            yield* page.routeWebSocket("**/ws-kept", answering("kept"), { ...consent, workers: true })
             const registration = yield* page.routeWebSocket("**/ws", answering("routed"), {
               ...consent,
               workers: true
             })
             yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
             yield* page.evaluateInMainWorld(() => {
-              const code = `onmessage = () => {
-                const socket = new WebSocket("ws://${location.host}/ws")
+              const code = `let kept
+              const events = []
+              onmessage = ({ data }) => {
+                if (data === "status") return postMessage([kept.readyState, ...events])
+                const socket = new WebSocket("ws://${location.host}" + data)
+                if (data === "/ws-kept") {
+                  kept = socket
+                  socket.onerror = () => events.push("error")
+                  socket.onclose = event => events.push("close " + event.code)
+                }
                 socket.onopen = () => socket.send("ping")
                 socket.onmessage = (event) => postMessage("got " + event.data)
-                setTimeout(postMessage, 2000, "no answer")
               }`
               ;(window as any).worker = new Worker(URL.createObjectURL(new Blob([code])))
             })
-            const asked = page.evaluateInMainWorld(() =>
-              new Promise<string>((resolve) => {
-                const { worker } = window as any
-                worker.onmessage = (event: MessageEvent) => resolve(event.data)
-                worker.postMessage("ask")
-              })
-            )
-            assert.strictEqual(yield* asked, "got routed")
+            const askWorker = (path: string) =>
+              page.evaluateInMainWorld((path) =>
+                new Promise<string | Array<string | number>>((resolve) => {
+                  const { worker } = window as any
+                  worker.onmessage = (event: MessageEvent) => resolve(event.data)
+                  worker.postMessage(path)
+                  setTimeout(resolve, 2000, "no answer")
+                }), path)
+            assert.strictEqual(yield* askWorker("/ws-kept"), "got kept")
+            assert.strictEqual(yield* askWorker("/ws"), "got routed")
             yield* leaveFromPage(page, fixtureUrl(origin, "other"))
             yield* registration.remove
             yield* back(page)
-            assert.strictEqual(yield* asked, "got ping")
+            assert.strictEqual(yield* askWorker("/ws"), "got ping")
+            assert.deepStrictEqual(yield* askWorker("status"), [3, "error", "close 1006"])
           }).pipe(Effect.scoped))
       }
     })
