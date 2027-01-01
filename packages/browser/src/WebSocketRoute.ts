@@ -621,7 +621,12 @@ export interface Connection {
  * **Details**
  *
  * Once it is removed, no document has the route, one opened while it was being removed included, except one that
- * couldn't answer while the route was being installed, as with a dialog open: it loses the route when it answers.
+ * couldn't answer while the route was being installed, as with a dialog open, or a page that hasn't answered the
+ * removal yet: either loses the route when it answers.
+ *
+ * A page that doesn't answer, as one with a dialog open on it, is waited for one command timeout
+ * (`Protocol.CommandTimeout`, 30 seconds by default) at most, and `remove` returns. The page loses the route once it
+ * answers.
  *
  * `remove` interrupts the handlers still running. Called in the handler of a WebSocket route, this one or another,
  * or of a binding, it returns once the route is gone, without waiting for them; a fiber such a handler starts counts

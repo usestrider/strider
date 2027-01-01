@@ -7460,6 +7460,74 @@ describe("Chromium WebUI navigation diagnostics", () => {
 })
 
 describe("Chromium init-script writes cut short by a deadline", () => {
+  for (const mode of ["rollback", "handoff"] as const) {
+    it.effect(`does not confirm a ${mode} while the release is still waiting for Chromium`, () =>
+      Effect.gen(function*() {
+        const h = yield* initScriptPage()
+        const script = yield* h.page.addInitScript({ source: "self.first = true" }).pipe(
+          Protocol.withCommandTimeout("500 millis")
+        )
+        const remove = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+        let unconfirmed = false
+        const releasing = yield* script.remove.pipe(
+          Effect.provideService(Cleanup.Confirm, mode === "rollback"),
+          Effect.provideService(Cleanup.Handoff, mode === "handoff"),
+          Effect.provideService(Cleanup.Unconfirmed, () => {
+            unconfirmed = true
+          }),
+          Effect.forkScoped
+        )
+        const reply = yield* remove
+        yield* TestClock.adjust("600 millis")
+        const returned = releasing.pollUnsafe() !== undefined
+        const confirmed = returned && !unconfirmed
+        yield* reply
+        yield* Fiber.join(releasing)
+        if (mode === "rollback") assert.isFalse(returned)
+        else assert.isFalse(confirmed)
+      }).pipe(onTestClock))
+  }
+
+  it.effect("removes both worlds' scripts even when Chromium holds the first removal and its repeat", () =>
+    Effect.gen(function*() {
+      const h = yield* initScriptPage()
+      const first = yield* h.page.addInitScript({ source: "self.first = true" })
+      const second = yield* h.page.addInitScript({ source: "self.second = true" }, { world: "isolated" })
+      assert.strictEqual(h.live.size, 2)
+      const held = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      const repeated = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      // Leave the caller's test clock still so both writes reach their real protocol timeout.
+      yield* first.remove
+      yield* second.remove
+      yield* (yield* held)
+      yield* (yield* repeated)
+      yield* TestClock.adjust("0 millis")
+      assert.deepStrictEqual([...h.live.keys()], [])
+    }).pipe(Protocol.withCommandTimeout("50 millis"), onTestClock))
+
+  it.effect("replaces a shared script while Chromium holds the removal of another world's", () =>
+    Effect.gen(function*() {
+      const h = yield* initScriptPage()
+      const alone = yield* h.page.addInitScript({ source: "self.alone = true" }, { world: "isolated" })
+      const shared = yield* h.page.addInitScript({ source: "self.removed = true" })
+      yield* h.page.addInitScript({ source: "self.kept = true" })
+      // The removal of the one alone, its repeat, and the removal of the shared script that was replaced
+      const held = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      const repeated = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      const replaced = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
+      // Leave the caller's test clock still so the writes reach their real protocol timeouts.
+      yield* alone.remove
+      yield* shared.remove
+      yield* (yield* held)
+      yield* (yield* repeated)
+      yield* (yield* replaced)
+      yield* TestClock.adjust("0 millis")
+      const live = [...h.live.values()]
+      assert.strictEqual(live.length, 1)
+      assert.include(live[0], "self.kept")
+      assert.notInclude(live[0], "self.removed")
+    }).pipe(Protocol.withCommandTimeout("50 millis"), onTestClock))
+
   it.effect("keeps the next declaration working after a remove whose reply came after the deadline", () =>
     Effect.gen(function*() {
       const h = yield* initScriptPage()

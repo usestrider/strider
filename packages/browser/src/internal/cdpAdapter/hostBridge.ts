@@ -20,7 +20,8 @@ import type * as Adapter from "../adapter.ts"
 import type * as Kit from "../adapterKit.ts"
 import * as Declarations from "../declarations.ts"
 import * as Operation from "../operation.ts"
-import { dialogOpen, releaseOn } from "./release.ts"
+import { captureMarker } from "../webSocketShim.ts"
+import { releaseOn } from "./release.ts"
 import {
   closingReason,
   contextKey,
@@ -156,8 +157,6 @@ export const unbind = (state: State, target: TargetEntry, bridge: Adapter.HostBr
       ?.hostBridges
     if (bridges?.some((each) => each.name === bridge.name)) return Effect.void
     const removal = Runtime.removeBinding({ name: bridge.name }).pipe(Protocol.on(target.session), Effect.ignore)
-    // A dialog holds the reply until it closes, and the command takes effect without its being waited for
-    if (dialogOpen(state, target)) return Effect.sync(() => state.buffer.start(removal))
     return releaseOn(state, target, removal)
   })
 
@@ -190,7 +189,7 @@ export const prepare = Effect.fnUntraced(
               const message = params as Runtime.ConsoleAPICalledParams
               const marker = message.args[0]?.value
               const holder = [...(awaiting.get(target)?.values() ?? [])].find((h) =>
-                "__striderWebSocketCapture:" + h.bridge.token === marker
+                captureMarker + h.bridge.token === marker
               )
               if (holder !== undefined && message.args[1]?.objectId !== undefined) {
                 return
@@ -228,7 +227,7 @@ export const prepare = Effect.fnUntraced(
         Stream.runForEach((message) =>
           Effect.sync(() => {
             if (
-              message.args[0]?.value !== "__striderWebSocketCapture:" + bridge.token ||
+              message.args[0]?.value !== captureMarker + bridge.token ||
               message.args[1]?.objectId === undefined
             ) return
             if (holder.closed) {

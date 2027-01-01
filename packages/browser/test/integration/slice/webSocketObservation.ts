@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect"
 import * as Zip from "effect/encoding/Zip"
 import * as Fiber from "effect/Fiber"
 import type * as Layer from "effect/Layer"
+import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as fs from "node:fs"
 import * as os from "node:os"
@@ -215,7 +216,22 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             const page = yield* context.newPage
             const other = yield* context.newPage
             yield* other.goto(`${origin}/fixture?html=<title>socket</title>`, { waitUntil: "load" })
+            yield* page.goto(`${origin}/fixture`, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() =>
+              new Promise<void>((resolve) => {
+                const frame = document.createElement("iframe")
+                frame.onload = () => resolve()
+                frame.src = "/fixture"
+                document.body.append(frame)
+              })
+            )
             const registration = yield* context.observeWebSockets({ implementation: "script", timing: "bestEffort" })
+            // A binding rather than a second observation, which would keep WebSocket replaced
+            yield* context.exposeBinding(
+              "kept",
+              { arguments: Schema.Tuple([Schema.Number]), result: Schema.Number },
+              ([value]) => Effect.succeed(value)
+            )
             const shown = yield* Deferred.make<void>()
             const decide = yield* Deferred.make<void>()
             yield* Dialog.handle(page, (dialog) =>
@@ -236,10 +252,29 @@ export const webSocketObservation = (name: string, backend: Layer.Layer<Browser.
             )
             const elapsed = performance.now() - start
             yield* Fiber.join(removing)
+            const removed = performance.now() - start
             yield* Deferred.succeed(decide, undefined)
             yield* Fiber.join(alerting)
             // Well before the one command timeout that unregistering waits for the page with the dialog
             assert.isBelow(elapsed, 500)
+            assert.isBelow(removed, 2000)
+            // The page with the dialog and its iframe take what was sent them once it has closed
+            const native = yield* page.evaluateInMainWorld(() =>
+              new Promise<Array<boolean>>((resolve) => {
+                const frame = document.querySelector("iframe")!.contentWindow as any
+                const end = Date.now() + 3000
+                const check = () => {
+                  const found = [window, frame].map((each) => String(each.WebSocket).includes("[native code]"))
+                  if (found.every(Boolean) || Date.now() > end) resolve(found)
+                  else setTimeout(check, 5)
+                }
+                check()
+              })
+            )
+            assert.deepStrictEqual(native, [true, true])
+            yield* page.reload({ waitUntil: "load" })
+            assert.isTrue(yield* page.evaluateInMainWorld(() => String(window.WebSocket).includes("[native code]")))
+            assert.strictEqual(yield* page.evaluateInMainWorld(() => (window as any).kept(3) as Promise<number>), 3)
           }).pipe(Effect.scoped, Protocol.withCommandTimeout("1 second")),
         timeout
       )

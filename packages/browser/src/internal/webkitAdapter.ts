@@ -221,6 +221,8 @@ export const connect = Effect.fnUntraced(
       worldHeld: () => false,
       realm: (document, world) => Evaluation.realmFor(state, document, world),
       settled: (id) => Evaluation.settled(state, id),
+      // A page is listed as its target is created, before it is sent any script, so no unlisted page has one
+      announced: () => Effect.void,
       evaluate: (realm, call) => Evaluation.evaluate(state, realm, call),
       releaseHandles: (list) => Evaluation.releaseHandles(state, list),
       textInsertion: "native",

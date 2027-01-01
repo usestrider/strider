@@ -136,6 +136,47 @@ describe("Serialization.fromRemote", () => {
   })
 })
 
+describe("Serialization.fromRemote of a __proto__ key", () => {
+  const object = (entries: ReadonlyArray<readonly [string, Adapter.RemoteValue]>): Adapter.RemoteValue => ({
+    type: "object",
+    value: entries
+  })
+  const admin = object([["isAdmin", { type: "boolean", value: true }]])
+
+  const isData = (given: any) => {
+    assert.deepStrictEqual(Object.keys(given), ["__proto__"])
+    assert.strictEqual(Object.getPrototypeOf(given), Object.prototype)
+    assert.isUndefined(given.isAdmin)
+  }
+
+  it("keeps a __proto__ key of a result as data", () => {
+    const given = Serialization.fromRemote(object([["__proto__", admin]])) as any
+    isData(given)
+    assert.deepStrictEqual(Object.getOwnPropertyDescriptor(given, "__proto__"), {
+      value: { isAdmin: true },
+      enumerable: true,
+      writable: true,
+      configurable: true
+    })
+  })
+
+  it("keeps a __proto__ key of an object nested in an array and a Map", () => {
+    const value = object([["__proto__", admin]])
+    const given = Serialization.fromRemote({
+      type: "array",
+      value: [value, { type: "map", value: [["entry", value]] }]
+    }) as [unknown, Map<string, unknown>]
+    isData(given[0])
+    isData(given[1].get("entry"))
+  })
+
+  it("keeps a primitive value under a __proto__ key", () => {
+    const given = Serialization.fromRemote(object([["__proto__", { type: "string", value: "data" }]])) as any
+    assert.deepStrictEqual(Object.entries(given), [["__proto__", "data"]])
+    assert.strictEqual(Object.getPrototypeOf(given), Object.prototype)
+  })
+})
+
 describe("Serialization.fromRemote of an object in several places", () => {
   const one: Adapter.RemoteValue = { type: "number", value: 1 }
   const full: Adapter.RemoteValue = { type: "object", ref: 1, value: [["a", one]] }

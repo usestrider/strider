@@ -207,7 +207,9 @@ export const capturer = () => {
         // The text is a node of its own, counted before the element
         return settle(real, [text], true, ["STYLE", {}, text], 1)
       }
-      const attributes: Record<string, string> = {}
+      // No prototype, so an attribute named `__proto__` is kept like any other. Written as a literal, which the page
+      // can't replace
+      const attributes = { __proto__: null } as unknown as Record<string, string>
       const written: Array<unknown> = [name, attributes]
       const values: Array<unknown> = []
       let same = true

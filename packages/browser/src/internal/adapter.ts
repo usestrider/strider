@@ -1352,7 +1352,8 @@ export interface FrameEnded {
 
 /**
  * The model's wait for a release that `pages` answer (`ownership.ts`, `whileAnswering`): `None` where the wait ended
- * before the release did, which it does only where those pages are closing.
+ * before the release did: where those pages are closing, once they may hold it, and otherwise after one command
+ * timeout.
  */
 export type ClosingWait = <A, E, R>(
   pages: ReadonlyArray<Target.NavigableId>,
@@ -1515,6 +1516,14 @@ export interface AdapterConnection {
     navigable: Target.NavigableId,
     lost: Option.Option<Target.DocumentId>
   ) => Effect.Effect<void>
+  /**
+   * Waits until every tab the browser had in a context when this was called is in the model or gone: a change to
+   * the context's scripts, once answered, then reaches each of its pages by the model's list. A tab the browser
+   * never announces is waited for briefly, then logged, and not waited for again; one announced and still held back,
+   * until the command timeout or the operation's deadline, and again by the next change. A no-op on Chromium and WebKit, which list a page before
+   * sending it any script.
+   */
+  readonly announced: (context: UserContext.Id) => Effect.Effect<void>
   /**
    * Calls a function in a realm. `Gone` when the realm had ended, in which case nothing is sent, or when it ends
    * under the call. An answer to a call by value stands though its page closed before the adapter read it, whichever

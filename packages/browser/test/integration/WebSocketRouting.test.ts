@@ -1107,10 +1107,23 @@ for (const [name, backend] of backends) {
             const page = yield* context.newPage
             const other = yield* context.newPage
             yield* other.goto(`${origin}/fixture`, { waitUntil: "load" })
-            const route = yield* context.routeWebSocket("**/ws-echo", (connection) => connection.open({}), {
-              implementation: "script",
-              timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
-            })
+            yield* page.goto(`${origin}/fixture`, { waitUntil: "load" })
+            yield* page.evaluateInMainWorld(() =>
+              new Promise<void>((resolve) => {
+                const frame = document.createElement("iframe")
+                frame.onload = () => resolve()
+                frame.src = "/fixture"
+                document.body.append(frame)
+              })
+            )
+            const answer = (data: string) => (connection: WebSocketRoute.Connection) =>
+              connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data }) })
+            const options = {
+              implementation: "script" as const,
+              timing: name === "WebKit" ? "bestEffort" as const : "beforeAuthorScript" as const
+            }
+            const route = yield* context.routeWebSocket("**/ws-echo", answer("removed"), options)
+            yield* context.routeWebSocket("**/ws-kept", answer("kept"), options)
             yield* other.evaluateInMainWorld(() =>
               new Promise<void>((resolve) => {
                 const socket = new WebSocket("ws://" + location.host + "/ws-echo")
@@ -1132,10 +1145,41 @@ for (const [name, backend] of backends) {
             yield* other.evaluateInMainWorld(() => (window as any).socketClosed)
             const elapsed = performance.now() - start
             yield* Fiber.join(removing)
+            const removed = performance.now() - start
             yield* Deferred.succeed(decide, undefined)
             yield* Fiber.join(alerting)
             // Well before the one command timeout that unregistering waits for the page with the dialog
             assert.isBelow(elapsed, 500)
+            assert.isBelow(removed, 2000)
+            // What a socket to each path gets back for "ping", in the document and its iframe, once the first is what
+            // the server echoes or 3 s have passed
+            const replies = (path: string, expected: string) =>
+              page.evaluateInMainWorld(({ expected, path }) =>
+                new Promise<Array<string>>((resolve) => {
+                  const ask = (target: any) =>
+                    new Promise<string>((done) => {
+                      const socket = new target.WebSocket("ws://" + location.host + path)
+                      socket.onopen = () => socket.send("ping")
+                      socket.onmessage = (event: MessageEvent) => {
+                        socket.close()
+                        done(event.data)
+                      }
+                      setTimeout(done, 2000, "no reply")
+                    })
+                  const frame = document.querySelector("iframe")?.contentWindow
+                  const end = Date.now() + 3000
+                  const check = async () => {
+                    const found = await Promise.all((frame ? [window, frame] : [window]).map(ask))
+                    if (found.every((each) => each === expected) || Date.now() > end) resolve(found)
+                    else setTimeout(check, 5)
+                  }
+                  void check()
+                }), { expected, path })
+            // The page with the dialog and its iframe take what was sent them once it has closed
+            assert.deepStrictEqual(yield* replies("/ws-echo", "ping"), ["ping", "ping"])
+            yield* page.reload({ waitUntil: "load" })
+            assert.deepStrictEqual(yield* replies("/ws-echo", "ping"), ["ping"])
+            assert.deepStrictEqual(yield* replies("/ws-kept", "kept"), ["kept"])
           }).pipe(Effect.scoped, Protocol.withCommandTimeout("1 second")),
         60_000
       )

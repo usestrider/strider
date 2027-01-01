@@ -357,7 +357,25 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               received.push(args)
               return [NaN, -0, undefined] as const
             }))
+          const kept: Array<unknown> = []
+          yield* page.exposeBinding(
+            "keep",
+            { arguments: Schema.Tuple([Schema.Unknown]), result: Schema.Undefined },
+            ([value]) =>
+              Effect.sync(() => {
+                kept.push(value)
+                return undefined
+              })
+          )
           yield* page.goto(fixtureUrl(served.origin, "<p>ready</p>"), { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() =>
+            (window as any).keep(JSON.parse(`{"__proto__": {"isAdmin": true}}`)) as Promise<void>
+          )
+          // An own `__proto__` key arrives as data, and the object inherits nothing of it
+          const parsed = kept[0] as Record<string, unknown>
+          assert.deepStrictEqual(Object.keys(parsed), ["__proto__"])
+          assert.strictEqual(Object.getPrototypeOf(parsed), Object.prototype)
+          assert.isUndefined(parsed["isAdmin"])
           const back = yield* page.evaluateInMainWorld(() =>
             (window as any).echo(NaN, -0, undefined).then((result: ReadonlyArray<unknown>) => [
               Number.isNaN(result[0]),
@@ -1413,10 +1431,21 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
 
       it.effect("removing a context binding waits once for a page with a dialog and takes it from the other pages", () =>
         Effect.gen(function*() {
+          const { origin } = yield* site
           const context = yield* Browser.newContext()
           const page = yield* context.newPage
           const other = yield* context.newPage
+          yield* page.goto(`${origin}/fixture`, { waitUntil: "load" })
+          yield* page.evaluateInMainWorld(() =>
+            new Promise<void>((resolve) => {
+              const frame = document.createElement("iframe")
+              frame.onload = () => resolve()
+              frame.src = "/fixture"
+              document.body.append(frame)
+            })
+          )
           const binding = yield* context.exposeBinding("sum", numbers, ([a, b]) => Effect.succeed(a + b))
+          yield* context.exposeBinding("kept", numbers, ([a, b]) => Effect.succeed(a + b))
           const shown = yield* Deferred.make<void>()
           const decide = yield* Deferred.make<void>()
           yield* Dialog.handle(page, (dialog) =>
@@ -1432,12 +1461,26 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           yield* Deferred.succeed(decide, undefined)
           yield* Fiber.join(alerting)
           const remaining = yield* other.evaluateInMainWorld(() => typeof (window as any).sum)
-          const blocked = yield* page.evaluateInMainWorld(() => typeof (window as any).sum)
-          // Chromium can wait for two commands to unregister the declaration, WebKit one, then one to delete
-          // the function. Listing the page's documents must not spend another command timeout.
-          assert.isBelow(elapsed, name === "Chromium" ? 3500 : 2500, `other page still has ${remaining}`)
+          // The page with the dialog and its iframe take what was sent them once it has closed
+          const blocked = yield* page.evaluateInMainWorld(() =>
+            new Promise<Array<string>>((resolve) => {
+              const frame = document.querySelector("iframe")!.contentWindow as any
+              const end = Date.now() + 3000
+              const check = () => {
+                const found = [typeof (window as any).sum, typeof frame.sum]
+                if (found.every((each) => each === "undefined") || Date.now() > end) resolve(found)
+                else setTimeout(check, 5)
+              }
+              check()
+            })
+          )
+          // One command timeout in all, whatever the number of commands the page holds
+          assert.isBelow(elapsed, 2000, `other page still has ${remaining}`)
           assert.strictEqual(remaining, "undefined")
-          assert.strictEqual(blocked, "undefined")
+          assert.deepStrictEqual(blocked, ["undefined", "undefined"])
+          yield* page.reload({ waitUntil: "load" })
+          assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof (window as any).sum), "undefined")
+          assert.strictEqual(yield* outcome(page, "kept", [2, 3]), "resolved 5")
         }).pipe(Effect.scoped, Protocol.withCommandTimeout("1 second")))
 
       it.effect("a context binding is there before the page's scripts, in popups and in cross-site frames", () =>

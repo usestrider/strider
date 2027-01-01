@@ -432,11 +432,14 @@ const toAdapter = (
       case "ContinueResponse": {
         let headers: Record<string, string> | undefined
         if (data.headers !== undefined) {
-          headers = {}
-          for (const [name, value] of Object.entries(plain(data.headers))) {
-            // Several cookies in one record, a line each, as a fulfilled response's are
-            headers[name] = name === "set-cookie" ? HeaderFields.splitCookies(value).join("\n") : value
-          }
+          // Object.fromEntries defines each name as the record's own, `__proto__` too
+          headers = Object.fromEntries(
+            Object.entries(plain(data.headers)).map(([name, value]) => [
+              name,
+              // Several cookies in one record, a line each, as a fulfilled response's are
+              name === "set-cookie" ? HeaderFields.splitCookies(value).join("\n") : value
+            ])
+          )
         }
         return {
           _tag: "ContinueResponse",
@@ -456,10 +459,19 @@ const toAdapter = (
         )
         const status = informational ? data.response.status : web.status
         const statusText = informational ? data.response.statusText : web.statusText
-        const headers: Record<string, string> = {}
+        // Object.fromEntries defines each name as the record's own, `__proto__` too
+        const fields: Array<[string, string]> = []
         web.headers.forEach((value, name) => {
-          if (name !== "set-cookie") headers[name] = value
+          if (name !== "set-cookie") fields.push([name, value])
         })
+        // Node's `Headers` drops the name `__proto__` from a record, which is how the response is converted. It keeps
+        // it from a pair, and trims and checks the value as it does the others'. `web` may be the caller's own raw
+        // response, so it isn't changed
+        if (Object.hasOwn(data.response.headers, "__proto__")) {
+          const own = new globalThis.Headers([["__proto__", data.response.headers["__proto__"]!]])
+          fields.push(["__proto__", own.get("__proto__")!])
+        }
+        const headers: Record<string, string> = Object.fromEntries(fields)
         // Several cookies in one record, a line each, which the adapters send as separate headers
         const cookies = web.headers.getSetCookie()
         if (cookies.length > 0) headers["set-cookie"] = cookies.join("\n")
