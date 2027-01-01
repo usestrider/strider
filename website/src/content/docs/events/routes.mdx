@@ -80,6 +80,9 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 - On stock WebKit, a route doesn't see a synchronous XHR: the request goes to the network unrouted. A route whose
   pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no request, response,
   or failure is reported for it.
+- A route registered on a [popup](/docs/events/kinds#popups) once it is reported can miss its first request; put
+  one meant for it on the context. On a Chromium you attached to, a `noopener` popup, as a `target="_blank"` link
+  opens by default, and a tab that opens by itself can send their first requests past a context's route.
 - The page's routes are asked before its context's, the newest first; `fallthrough` passes to the next.
 - A route's handle counts the requests it was asked about in [`hits`](/docs/pages/attaching#access-levels), a
   watchable number.

@@ -44,6 +44,7 @@ import * as Targets from "../src/internal/cdpAdapter/targets.ts"
 import * as Tree from "../src/internal/cdpAdapter/tree.ts"
 import * as CdpWire from "../src/internal/cdpWire.ts"
 import * as Cleanup from "../src/internal/declarationCleanup.ts"
+import * as Argument from "../src/internal/evaluationArgument.ts"
 import * as Fold from "../src/internal/fold.ts"
 import * as Handles from "../src/internal/handles.ts"
 import * as Handoff from "../src/internal/handoff.ts"
@@ -19101,24 +19102,34 @@ describe("CdpAdapter evaluation argument transport", () => {
       ])
     }).pipe(Effect.scoped))
 
-  it.effect("reconstructs own __proto__ keys through objects and arrays", () =>
+  /** What Chromium passes the function for an argument sent by value: its JSON, or what its expression gives. */
+  const passed = (argument: CdpRuntime.CallArgument) =>
+    argument.unserializableValue === undefined
+      ? argument.value
+      : runInNewContext(`(${argument.unserializableValue})`)
+
+  it.effect("decodes own __proto__ keys before the call, through objects and arrays", () =>
     Effect.gen(function*() {
       const data = Object.fromEntries([["__proto__", { polluted: true }]])
       for (const value of [data, { nested: data }, [{ nested: data }]]) {
         const sent = yield* capture([value], "value => value")
-        assert.notStrictEqual(sent.functionDeclaration, "value => value")
+        assert.strictEqual(sent.functionDeclaration, "value => value")
+        const result = passed(sent.arguments![0]!)
+        const object = Array.isArray(result) ? result[0].nested : result.nested ?? result
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(object, "__proto__"), true)
+        assert.strictEqual(object["__proto__"].polluted, true)
       }
     }).pipe(Effect.scoped))
 
-  it.effect("reconstructs nested special values and undefined while preserving bindings and callback scope", () =>
+  it.effect("decodes nested special values and undefined, and leaves the function and its bindings as they are", () =>
     Effect.gen(function*() {
-      const fn = `(value, handle, node) => {
+      const fn = `(value) => {
         const map = value.items[0]; const key = Array.from(map.keys())[0]; const set = map.get(key);
-        return [map instanceof Map, key.id === 1, set instanceof Set, set.has(undefined), set.has(42n),
-          set.has(NaN), set.has(Infinity), Object.is(value.zero, -0), value.date instanceof Date,
-          value.regexp instanceof RegExp, value.absent === undefined,
-          Object.prototype.hasOwnProperty.call(value.data, "__proto__"), value.data["__proto__"] === "data",
-          handle.id === "handle", node.id === "node", args, kinds, decode, fn, arguments];
+        return [map.constructor.name === "Map", key.id === 1, set.constructor.name === "Set", set.has(undefined),
+          set.has(42n), set.has(NaN), set.has(Infinity), Object.is(value.zero, -0),
+          value.date.constructor.name === "Date", value.regexp.constructor.name === "RegExp",
+          value.absent === undefined, Object.prototype.hasOwnProperty.call(value.data, "__proto__"),
+          value.data["__proto__"] === "data"];
       }`
       const sent = yield* capture(
         [{
@@ -19132,36 +19143,97 @@ describe("CdpAdapter evaluation argument transport", () => {
         fn,
         true
       )
-      assert.notStrictEqual(sent.functionDeclaration, fn)
+      assert.strictEqual(sent.functionDeclaration, fn)
       assert.deepStrictEqual(sent.arguments!.slice(-2), [{ objectId: "handle" as CdpRuntime.RemoteObjectId }, {
         objectId: "node" as CdpRuntime.RemoteObjectId
       }])
-      const wire = JSON.parse(JSON.stringify(sent.arguments)) as Array<{ value?: unknown; objectId?: string }>
-      const call = runInNewContext(`(${sent.functionDeclaration})`, {
-        args: "page:args",
-        kinds: "page:kinds",
-        decode: "page:decode",
-        fn: "page:fn",
-        arguments: "page:arguments"
-      })
-      const result = call(...wire.map((arg) => arg.objectId === undefined ? arg.value : { id: arg.objectId }))
-      assert.deepStrictEqual(Array.from(result), [
-        ...Array.from({ length: 15 }, () => true),
-        "page:args",
-        "page:kinds",
-        "page:decode",
-        "page:fn",
-        "page:arguments"
-      ])
-      const nested = yield* capture(
-        [{ absent: undefined }],
-        "value => Object.hasOwn(value, 'absent') && value.absent === undefined"
-      )
-      assert.strictEqual(
-        runInNewContext(`(${nested.functionDeclaration})`)(...nested.arguments!.map((arg) => arg.value)),
-        true
-      )
+      const result = runInNewContext(`(${sent.functionDeclaration})`)(passed(sent.arguments![0]!))
+      assert.deepStrictEqual(Array.from(result), Array.from({ length: 13 }, () => true))
     }).pipe(Effect.scoped))
+
+  for (const outcome of ["success", "failure", "interruption"] as const) {
+    it.effect(`makes arguments that hold a handle in calls of their own, and releases them on ${outcome}`, () =>
+      Effect.gen(function*() {
+        const calls: Array<CdpRuntime.CallFunctionOnParams> = []
+        const released: Array<string> = []
+        const called = yield* Deferred.make<void>()
+        let release: Effect.Effect<void> = Effect.void
+        const mock = {
+          ...session,
+          send(command: Protocol.Command<string, unknown, unknown>) {
+            if (command.method === "Runtime.releaseObject") {
+              released.push((command.params as CdpRuntime.ReleaseObjectParams).objectId)
+              return Effect.succeed({})
+            }
+            const params = command.params as CdpRuntime.CallFunctionOnParams
+            calls.push(params)
+            if (params.functionDeclaration === Argument.make) {
+              // The handle is released while the first argument is made, before the second is sent
+              return release.pipe(
+                Effect.as({ result: { type: "object", objectId: `made-${calls.length}` } })
+              )
+            }
+            if (outcome === "success") return Effect.succeed({ result: { type: "undefined" } })
+            return Deferred.succeed(called, undefined).pipe(
+              Effect.andThen(
+                outcome === "interruption" ? Effect.never : Effect.fail(
+                  new Protocol.ProtocolError({
+                    reason: new Protocol.Rejected({
+                      method: command.method,
+                      code: -32000,
+                      description: "refused in the test",
+                      reason: "Unrecognized"
+                    })
+                  })
+                )
+              )
+            )
+          }
+        } as unknown as ProtocolClient.Session
+        const { state, target } = yield* withPage(mock)
+        const realm = Tree.addRealm(state, {
+          uniqueId: "argument-transport",
+          contextId: 1,
+          target,
+          frame: undefined,
+          world: { _tag: "Main" },
+          origin: "http://127.0.0.1"
+        })
+        const handle = state.ids.handle()
+        state.handles.set(handle, { target, realm, objectId: "held", group: undefined })
+        release = Effect.suspend(() => Evaluation.releaseHandles(state, [handle])).pipe(Effect.ignore)
+        const argument: Adapter.LocalValue = {
+          _tag: "Value",
+          value: { type: "object", value: [["nested", { type: "object", handle }]] }
+        }
+        const fn = "(first, second) => [first, second]"
+        const evaluation = yield* Evaluation.evaluate(state, realm.id, {
+          functionDeclaration: fn,
+          arguments: [argument, argument],
+          awaitPromise: true,
+          result: "value",
+          userActivation: true
+        }).pipe(Effect.exit, Effect.forkChild)
+        if (outcome === "interruption") {
+          yield* Deferred.await(called)
+          yield* Fiber.interrupt(evaluation)
+        } else {
+          assert.strictEqual(Exit.isSuccess(yield* Fiber.join(evaluation)), outcome === "success")
+        }
+        assert.deepStrictEqual(
+          calls.map((call) => [call.functionDeclaration, call.awaitPromise, call.userGesture]),
+          [[Argument.make, false, false], [Argument.make, false, false], [fn, true, true]]
+        )
+        for (const call of calls.slice(0, 2)) {
+          assert.deepStrictEqual(call.arguments![1], { objectId: "held" as CdpRuntime.RemoteObjectId })
+        }
+        assert.deepStrictEqual(calls[2]!.arguments, [
+          { objectId: "made-1" as CdpRuntime.RemoteObjectId },
+          { objectId: "made-2" as CdpRuntime.RemoteObjectId }
+        ])
+        assert.includeMembers(released, ["made-1", "made-2"])
+      }).pipe(Effect.scoped))
+  }
 })
 
 describe("CDP request sizes opt-in", () => {

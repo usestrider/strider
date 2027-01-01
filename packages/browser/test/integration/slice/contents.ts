@@ -2754,6 +2754,62 @@ export const contents = (
       )
 
       it.effect(
+        "gives a thrown Error and a console call the same stack whatever argument the function is passed",
+        () =>
+          Effect.gen(function*() {
+            const { origin } = yield* site
+            yield* Effect.scoped(Effect.gen(function*() {
+              const page = yield* SharedContext.newPage
+              const url = fixtureUrl(
+                origin,
+                `<script>\nfunction pageThrows() {\n  throw new Error("page")\n}\n</script>`
+              )
+              yield* page.goto(url, { waitUntil: "load" })
+              // Built from fixed text, so its lines and columns are the same whatever compiles this file
+              const built = (source: string) =>
+                new Function(`return ${source}`)() as (argument?: unknown) => unknown
+              const functions = {
+                thrown: built("(_) => { throw new Error(\"top\") }"),
+                awaited: built("async (_) => { await 0; throw new Error(\"later\") }"),
+                page: built("(_) => pageThrows()")
+              }
+              const log = built("(_) => console.log(\"logged\")")
+              const stacks = Effect.fnUntraced(function*(passed: ReadonlyArray<unknown>) {
+                const evaluate = (fn: (argument?: unknown) => unknown) =>
+                  page.evaluateInMainWorld(fn, ...(passed as [unknown?]))
+                const stackOf = Effect.fnUntraced(function*(fn: (argument?: unknown) => unknown) {
+                  const reason = (reasonOf(yield* Effect.exit(evaluate(fn))) as unknown as Page.PageError).reason
+                  return reason._tag === "EvaluationThrown" ? reason.exception.stack : Option.none()
+                })
+                const logged = yield* ConsoleMessage.next(page, { text: "logged" })
+                yield* evaluate(log)
+                return {
+                  thrown: yield* stackOf(functions.thrown),
+                  awaited: yield* stackOf(functions.awaited),
+                  page: yield* stackOf(functions.page),
+                  // A script's id is its own in each call
+                  logged: (yield* logged).stackTrace.map(({ scriptId: _, ...frame }) =>
+                    frame
+                  )
+                }
+              })
+              const handle = yield* page.evaluateHandleInMainWorld(() => ({}))
+              const without = yield* stacks([])
+              assert.isTrue(Option.isSome(without.thrown) && without.logged.length > 0)
+              assert.deepStrictEqual(
+                {
+                  map: yield* stacks([new Map()]),
+                  undefinedField: yield* stacks([{ a: undefined }]),
+                  nestedHandle: yield* stacks([{ nested: handle }])
+                },
+                { map: without, undefinedField: without, nestedHandle: without }
+              )
+            }))
+          }),
+        timeout
+      )
+
+      it.effect(
         "keeps the URL an evaluated function's own sourceURL comment names, in a stack and a console frame",
         () =>
           Effect.gen(function*() {
@@ -3370,9 +3426,7 @@ register(function (self, n) {
               "!"
             )
             assert.strictEqual(
-              yield* handle.evaluate((value) =>
-                value.id
-              ),
+              yield* handle.evaluate((value) => value.id),
               "x!"
             )
             assert.strictEqual(
@@ -3524,9 +3578,7 @@ register(function (self, n) {
                     (window as { flag?: boolean }).flag = true, 300)
                   return false
                 })
-                : page.evaluateInMainWorld(() =>
-                  (window as { flag?: boolean }).flag === true
-                )
+                : page.evaluateInMainWorld(() => (window as { flag?: boolean }).flag === true)
             )
             yield* Expect.that(flag, Condition.make("set", (set: boolean) => set)).pipe(
               Expect.withChecks(Expect.Checks.animationFrame(page)),
@@ -3599,7 +3651,8 @@ register(function (self, n) {
             // The watches it armed can't be released behind the dialog, and the expectation doesn't wait for them
             yield* Expect.that(
               ready,
-              Condition.make("ready", (value: boolean) => value)
+              Condition.make("ready", (value: boolean) =>
+                value)
             ).pipe(
               Expect.withChecks(Expect.Checks.mutation(page)),
               Deadline.within("1 second"),

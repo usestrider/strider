@@ -186,7 +186,8 @@ An entry with no marker is open.
 - *Seen:* probe 22.
 - *We:* pause browser-wide only when the browser was launched.
 - *Reconsider:* attached browsers' popups, when attaching is built.
-- **Kept**: the *We* line is the decision.
+- **Resolved**: Chromium also holds a popup that can access its opener for a client that attached without asking
+  it to wait, and reports it not waiting. Strider now resumes those on an attached browser too.
 
 **Q21. User activation from evaluation lasts differently** (Browser). Firefox's `userActivation: true` grants activation only during the call; Chromium's `userGesture` and WebKit's `emulateUserGesture` leave it active after.
 - *Seen:* probe 20.

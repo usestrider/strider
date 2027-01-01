@@ -61,8 +61,13 @@ import { onTestClock, withProtocolScheduler } from "./utils/ProtocolScheduler.ts
 describe("CDP page resynchronization", () => {
   it.effect.each([
     { title: "installs a fresh frame tree when an already-ready page loses event integrity", dialog: false },
-    { title: "cancels a reload refused by a beforeunload dialog during resync", dialog: true }
-  ])("$title", ({ dialog }) =>
+    { title: "cancels a reload refused by a beforeunload dialog during resync", dialog: true },
+    {
+      title: "does not report an attached page ready on resync after its init script write failed",
+      dialog: false,
+      rejectScript: true
+    }
+  ])("$title", ({ dialog, rejectScript }) =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
         const browser = yield* makeBrowser
@@ -72,6 +77,18 @@ describe("CDP page resynchronization", () => {
         yield* Effect.gen(function*() {
           while (true) {
             const command = yield* browser.next
+            if (command.method === "Page.addScriptToEvaluateOnNewDocument") {
+              // The folder watch is a separate script installed before the tree.
+              const refused = rejectScript && command.params?.runImmediately === true
+              yield* browser.receive({
+                id: command.id,
+                sessionId: command.sessionId,
+                ...(refused
+                  ? { error: { code: -32000, message: "Script refused" } }
+                  : { result: { identifier: String(command.id) } })
+              })
+              continue
+            }
             const result = command.method === "Browser.getVersion"
               ? {
                 protocolVersion: "1.3",
@@ -124,13 +141,24 @@ describe("CDP page resynchronization", () => {
             }
           }
         }).pipe(Effect.forkScoped)
-        yield* CdpAdapter.connect(browser.transport, {
+        const adapter = yield* CdpAdapter.connect(browser.transport, {
           ownership: "attached",
           sink: (fact) =>
             Effect.sync(() => {
               facts.push(fact)
             })
         })
+        if (rejectScript) {
+          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
+            _tag: "InitScript",
+            source: "self.initialized = true",
+            world: { _tag: "Main" },
+            phase: "user",
+            workers: false,
+            timing: "bestEffort",
+            after: []
+          })
+        }
         yield* browser.receive({
           method: "Target.attachedToTarget",
           params: {
@@ -146,12 +174,16 @@ describe("CDP page resynchronization", () => {
           }
         })
         yield* drain
-        assert.isTrue(facts.some((fact) => fact._tag === "PageReady"))
+        const outcomes = () =>
+          facts.map((fact) => fact._tag).filter((tag) => tag === "PageReady" || tag === "PageInitializationFailed")
+        const expected = rejectScript ? ["PageInitializationFailed"] : ["PageReady"]
+        assert.deepStrictEqual(outcomes(), expected)
         resync = true
         if (!dialog) loader = "replacement"
         // An undecodable frame event invalidates the fold; the fresh tree is the only evidence of the new document.
         yield* browser.receive({ sessionId: "S1", method: "Page.frameNavigated", params: { frame: {} } })
         yield* drain
+        assert.deepStrictEqual(outcomes(), expected)
         if (dialog) {
           assert.isTrue(facts.some((fact) => fact._tag === "PromptClosed"))
           assert.isTrue(facts.some((fact) => fact._tag === "NavigationStarted"))
@@ -163,6 +195,114 @@ describe("CDP page resynchronization", () => {
         const commits = facts.filter((fact) => fact._tag === "DocumentCommitted")
         assert.lengthOf(commits, 2)
         assert.strictEqual(commits[1]!.url, "https://example.test/replacement")
+      }).pipe(Effect.scoped)
+    ))
+})
+
+describe("CDP attached popup", () => {
+  // Chromium holds a popup that can access its opener for any client that auto-attaches, and reports it not waiting
+  // when that client didn't ask it to wait
+  it.effect.each([
+    { title: "resumes one that can access its opener", canAccessOpener: true, when: "connected", resumes: 1 },
+    { title: "leaves one that can't access its opener", canAccessOpener: false, when: "connected", resumes: 0 },
+    { title: "leaves one that existed before the connection", canAccessOpener: true, when: "before reply", resumes: 0 },
+    {
+      title: "resumes one attached after the reply while connecting",
+      canAccessOpener: true,
+      when: "after reply",
+      resumes: 1
+    }
+  ])("$title", ({ canAccessOpener, when, resumes }) =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const browser = yield* makeBrowser
+        const origins: Array<string> = []
+        const commands: Array<Sent> = []
+        const attach = browser.receive({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: "S1",
+            targetInfo: {
+              targetId: "T1",
+              type: "page",
+              title: "",
+              url: "",
+              attached: true,
+              openerId: "T0",
+              canAccessOpener
+            },
+            waitingForDebugger: false
+          }
+        })
+        yield* Effect.gen(function*() {
+          while (true) {
+            const command = yield* browser.next
+            if (command.sessionId === "S1") {
+              commands.push(command)
+              // A held popup's renderer answers nothing until it's resumed
+              if (resumes > 0 && command.method !== "Inspector.enable") continue
+            }
+            if (command.method === "Target.setAutoAttach" && command.sessionId === undefined) {
+              if (when === "before reply") yield* attach
+              if (when === "after reply") {
+                yield* browser.receive({
+                  method: "Target.attachedToTarget",
+                  params: {
+                    sessionId: "S0",
+                    targetInfo: { targetId: "T0", type: "page", title: "", url: "", attached: true },
+                    waitingForDebugger: false
+                  }
+                })
+              }
+            }
+            // Connect still awaits the existing tab's crash check after the browser's auto-attach reply.
+            if (command.sessionId === "S0" && command.method === "Inspector.enable") yield* attach
+            const result = command.method === "Browser.getVersion"
+              ? {
+                protocolVersion: "1.3",
+                product: "Chrome/155.0.8059.79",
+                revision: "test",
+                userAgent: "HeadlessChrome",
+                jsVersion: "test"
+              }
+              : command.method === "Target.getBrowserContexts"
+              ? { browserContextIds: [] }
+              : command.method === "Page.getFrameTree"
+              ? {
+                frameTree: {
+                  frame: {
+                    id: command.sessionId === "S0" ? "T0" : "T1",
+                    loaderId: "L1",
+                    url: "",
+                    securityOrigin: "://",
+                    mimeType: "text/html"
+                  }
+                }
+              }
+              : {}
+            yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
+          }
+        }).pipe(Effect.forkScoped)
+        yield* CdpAdapter.connect(browser.transport, {
+          ownership: "attached",
+          sink: (fact) =>
+            Effect.sync(() => {
+              if (fact._tag === "PageAdded" && fact.kind === "popup") origins.push(fact.origin._tag)
+            })
+        })
+        if (when === "connected") yield* attach
+        yield* drain
+        assert.deepStrictEqual(origins, [when === "connected" ? "Opened" : "Adopted"])
+        const methods = commands.map((command) => command.method)
+        assert.include(methods, "Page.enable")
+        assert.lengthOf(methods.filter((method) => method === "Runtime.runIfWaitingForDebugger"), resumes)
+        if (resumes > 0) {
+          const resumed = methods.indexOf("Runtime.runIfWaitingForDebugger")
+          for (const setup of ["Page.enable", "Network.enable", "Page.getFrameTree", "Runtime.enable"]) {
+            assert.isBelow(methods.indexOf(setup), resumed, setup)
+            assert.include(methods, setup)
+          }
+        }
       }).pipe(Effect.scoped)
     ))
 })
