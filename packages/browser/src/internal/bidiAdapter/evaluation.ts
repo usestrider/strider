@@ -31,16 +31,17 @@ import {
   closingOf,
   closingReason,
   documentOf,
-  type EmittedLogKind,
   type Event,
   isNullRealmLookup,
+  messageId,
+  type MessageKind,
   navigableById,
   type NavigableEntry,
   navigableOf,
   placement,
   type RealmEntry,
   realmOf,
-  recordEmittedLog,
+  reportMessage,
   sendInRealm,
   type State
 } from "./state.ts"
@@ -326,25 +327,16 @@ const ownUrl = <F extends { readonly url: string }>(frame: F): F =>
   introduced.test(frame.url) ? { ...frame, url: "" } : frame
 
 /**
- * Pair reconciliation key for Firefox 158's duplicated `log.entryAdded` events across the old and replacement realms
- * of the same window: combines realm origin and world with the wire fields verified byte-for-byte identical across
- * both copies (`type`, `level`, `method`, rendered/raw text, millisecond `timestamp`, and `stackTrace` call frames).
+ * What tells a message from others of its kind: the fields Firefox sends the same each time it sends it. A console
+ * call's text and arguments aren't among them, since Firefox renders an object as it is when it sends the call.
  */
-const logPairKey = (
-  origin: string,
-  world: Adapter.World,
-  params: Log.Entry,
-  text: string
-): string =>
-  JSON.stringify([
-    origin,
-    world._tag,
-    world._tag === "Isolated" ? world.name : "",
-    params.type,
+const messageKey = (params: Log.Entry): string =>
+  messageId([
+    params.source.context,
+    params.timestamp,
     params.level,
     "method" in params ? params.method : "",
-    text,
-    params.timestamp,
+    params.type === "javascript" ? params.text : "",
     params.stackTrace?.callFrames.map((frame) => [
       frame.url,
       frame.functionName,
@@ -354,40 +346,17 @@ const logPairKey = (
   ])
 
 /**
- * Drops a late post-recovery replay or paired copy on a live realm when its entry was already emitted for the
- * document before `regainWindow`: true when a pending count was consumed.
+ * Records a live realm's message for its page and says whether to report it. A pending realm's is held with what
+ * `addWindowRealm` checks or records it by: its key, and whether the frame of a main-world console message is
+ * unknown, as it is where a dedicated worker was alive on the same origin.
  */
-const consumeRegainedLogDedupe = (realm: RealmEntry, key: string): boolean => {
-  const remaining = realm.regainedLogDedupe.get(key)
-  if (remaining === undefined || remaining <= 0) return false
-  if (remaining === 1) realm.regainedLogDedupe.delete(key)
-  else realm.regainedLogDedupe.set(key, remaining - 1)
-  return true
+const admit = (realm: RealmEntry, kind: MessageKind, key: string): boolean => {
+  const page = realm.navigable?.page
+  if (page === undefined || realm.pending) return true
+  return reportMessage(page, kind, key, realm.takenOver === undefined ? undefined : realm.bidi)
 }
 
-/**
- * Records that a live realm of the current document actually emitted a console or javascript entry in its own cache
- * bucket (`document.emittedLogs[kind]`), so a later `regainWindow` or `reclaimPendingSandboxes` drops both cached
- * pre-download replays and overlapping paired copies on the replacement realm.
- */
-const recordLiveEmittedLog = (realm: RealmEntry, kind: EmittedLogKind, key: string): void => {
-  const document = realm.navigable?.document
-  if (document === undefined || !document.realms.has(realm)) return
-  recordEmittedLog(document, kind, realm.origin, realm.world, key)
-}
-
-/**
- * Records per-held-fact metadata for a log or exception buffered while a window realm is pending. Applied only if
- * `regainWindow` or `reclaimPendingSandboxes` later adopts the realm into the current document (a real navigation
- * `commit` clears and ignores it):
- * - `kind`: which independent Firefox replay cache bucket (`"console"` or `"javascript"`) this entry belongs to.
- * - `key`: pair key reconciled against a snapshot of `document.emittedLogs` so recovery drops this held copy
- *   only when a live realm of the document actually emitted it (covering both pre-download cached replays and paired
- *   emissions in either wire order across displacement and recovery).
- * - `suppressFrame`: a dedicated worker was alive on the same origin (owned by this pending realm, a live realm, or a
- *   displaced realm of the document), so a pending main-world console message's frame is unknown (`Option.none()`).
- */
-const recordHeldRegain = (realm: RealmEntry, kind: EmittedLogKind, fact: Adapter.Fact, key: string): void => {
+const holdMessage = (realm: RealmEntry, kind: MessageKind, fact: Adapter.Fact, key: string): void => {
   if (!realm.pending) return
   const document = realm.navigable?.document
   if (document === undefined) return
@@ -398,7 +367,7 @@ const recordHeldRegain = (realm: RealmEntry, kind: EmittedLogKind, fact: Adapter
     ) ||
     Array.from(document.displaced).some((displaced) => displaced.origin === realm.origin && displaced.workers.size > 0)
   )
-  realm.heldRegain.set(fact, { kind, key, suppressFrame })
+  realm.heldMessages.set(fact, { kind, key, suppressFrame })
 }
 
 export const register = (handlers: Kit.Handlers<Event>) =>
@@ -424,8 +393,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           delivered: false,
           held: [],
           workers: new Set(),
-          heldRegain: new Map(),
-          regainedLogDedupe: new Map()
+          heldMessages: new Map()
         }
         state.realms.set(realm.bidi, realm)
         state.realmsById.set(realm.id, realm)
@@ -500,8 +468,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         delivered: false,
         held: [],
         workers: new Set(),
-        heldRegain: new Map(),
-        regainedLogDedupe: new Map()
+        heldMessages: new Map()
       }
       owner?.workers.add(realm)
       displacedOwner?.workers.add(realm)
@@ -568,14 +535,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     })
     .on(Log.entryAdded, (params, { state }) => {
       const realm = state.realms.get(params.source.realm)
-      // When a download gives the same window a new realm id, Firefox 158 both replays cached pre-download console
-      // and javascript entries (with their original millisecond timestamps and stack frames) under the replacement
-      // realm id and emits every subsequent entry twice (in either order): once for the retired or displaced id (or
-      // an earlier alias) and once for the replacement window realm. Drop copies addressed to retired/displaced ids
-      // here; live realms record every emitted entry in independent per-cache bounded FIFO maps
-      // (`document.emittedLogs.console` and `document.emittedLogs.javascript`), and `regainWindow` reconciles held
-      // copies against a snapshot of both maps and transfers any remaining counts to the recovered realms'
-      // `regainedLogDedupe` so post-recovery replays and late paired copies are dropped once.
+      // Firefox sends what it keeps for a window again to a realm that takes the window over, with the same millisecond
+      // timestamps and stack frames: a restored page's, or the new id a download gives the same window, which also has
+      // every later entry sent twice (in either order), once for the retired or displaced id (or an earlier alias).
+      // Drop copies addressed to retired or displaced ids here; `reportMessage` drops the rest.
       if (
         realm === undefined &&
         (state.realmAliases.has(params.source.realm) || state.displacedRealms.has(params.source.realm))
@@ -595,11 +558,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (params.type === "console") {
         if (realm === undefined) return
         const text = textOf(params)
-        const key = logPairKey(realm.origin, realm.world, params, text)
-        if (!realm.pending) {
-          if (consumeRegainedLogDedupe(realm, key)) return
-          recordLiveEmittedLog(realm, "console", key)
-        }
+        const key = messageKey(params)
+        if (!admit(realm, "console", key)) return
         // Only where a subscriber asked for them does a message keep its arguments: BiDi gives them by value, with no
         // handle to own, and a node by its shared id
         const args = navigable !== undefined && state.registry.consoleArguments(placement(navigable))
@@ -626,17 +586,19 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             at: Adapter.now()
           })
         }
-        recordHeldRegain(realm, "console", fact, key)
+        holdMessage(realm, "console", fact, key)
         state.buffer.emitFrom(realm, fact)
         return
       }
       if (params.type === "javascript") {
         const text = params.text ?? ""
-        const key = realm === undefined ? undefined : logPairKey(realm.origin, realm.world, params, text)
-        if (realm !== undefined && !realm.pending) {
-          if (consumeRegainedLogDedupe(realm, key!)) return
-          recordLiveEmittedLog(realm, "javascript", key!)
-        }
+        const key = messageKey(params)
+        // Firefox may send a restored page's exceptions again for a realm it never announced
+        if (
+          realm === undefined
+            ? navigable !== undefined && !reportMessage(navigable.page, "javascript", key, params.source.realm)
+            : !admit(realm, "javascript", key)
+        ) return
         // A thrown value that isn't an Error, such as a string, reads as an Error whose message is the value
         const primitive = text.startsWith(uncaughtValue)
         // Firefox renders an Error as `name: message`, and one whose name is empty as `: message`
@@ -667,7 +629,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }
         if (realm === undefined) state.buffer.emit(fact)
         else {
-          recordHeldRegain(realm, "javascript", fact, key!)
+          holdMessage(realm, "javascript", fact, key)
           state.buffer.emitFrom(realm, fact)
         }
       }

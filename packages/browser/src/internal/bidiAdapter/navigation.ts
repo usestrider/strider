@@ -1269,6 +1269,8 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       : navigable.started.get(entry.url) ?? navigable.past.get(entry.url)) ?? navigable.past.get(url)
     // Taken before the commit, which ends the restoration
     const held = restoration.held.splice(0)
+    // Firefox sends the restored window's new realms what the page logged before it was left
+    for (const pending of navigable.pendingRealms) pending.takenOver = "restored"
     const document = commit(
       state,
       navigable,
