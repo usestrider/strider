@@ -401,7 +401,7 @@ describe("WebSocket shim admission and conversion", () => {
     const holder = vm.runInContext(`(${install.toString()})()`, context)
     if (routes) holder.add("bridge", "token", UrlPattern.matcherOf("", "**"), "console", 0)
     const connect = (url: string): void => vm.runInContext(`new WebSocket(${JSON.stringify(url)})`, context)
-    return { context, routed, native, connect }
+    return { context, holder, routed, native, connect }
   }
 
   it("resolves a URL against the base URL of the document it has then, and without one its location", () => {
@@ -470,6 +470,14 @@ describe("WebSocket shim admission and conversion", () => {
     const { connect, native, routed } = resolving()
     for (const url of unusable) assert.throws(() => connect(url), "Invalid WebSocket URL")
     assert.deepStrictEqual(native, [])
+    assert.deepStrictEqual(routed, [])
+  })
+
+  it("gives the browser the URL it checked against the routes when none matches", () => {
+    const { connect, holder, native, routed } = resolving({}, false)
+    holder.add("bridge", "token", UrlPattern.matcherOf("", "ws://elsewhere.invalid/**"), "console", 0)
+    assert.throws(() => connect("socket"), "refused by the browser")
+    assert.deepStrictEqual(native, ["ws://example.com/location/socket"])
     assert.deepStrictEqual(routed, [])
   })
 
