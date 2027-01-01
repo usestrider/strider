@@ -7680,7 +7680,8 @@ describe("Chromium init-script writes cut short by a deadline", () => {
       const held = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
       const repeated = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
       const replaced = yield* h.hold("Page.removeScriptToEvaluateOnNewDocument")
-      // Each caller stops waiting at its CommandTimeout, 50 ms; each removal waits for its reply twice as long.
+      // Each caller stops waiting at its CommandTimeout, 50 ms. The first two held removals wait 100 ms each for their
+      // replies. The third, of the replaced shared script, is sent once its write's 100 ms have passed, so it waits 50 ms.
       const removingAlone = yield* Effect.forkScoped(alone.remove)
       const removed = yield* held
       yield* TestClock.adjust("100 millis")
@@ -7740,7 +7741,7 @@ describe("Chromium init-script writes cut short by a deadline", () => {
       const removed = yield* remove
       yield* TestClock.adjust("10 millis")
       const rejectedLate = yield* reask
-      // A release's commands wait twice the caller's CommandTimeout
+      // The release's repeated removal of script-1 waits 20 ms, twice the caller's CommandTimeout
       yield* TestClock.adjust("20 millis")
       assert(Exit.isFailure(yield* Fiber.join(replacing)))
       // Chromium removed the script; its reply comes after the command wait ended.
