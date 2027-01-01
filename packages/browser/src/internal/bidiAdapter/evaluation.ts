@@ -704,7 +704,7 @@ const missingStack = "Error: Missing stack, unable to build exceptionDetails for
  * after a page with a preload script navigates, for a browser API's promise called from a sandbox, or for a promise
  * the page made before the first evaluation. It then refuses the command with the exception's text, which is all
  * there is to report: no stack. A rejected string such as "TypeError: x" reads as a `TypeError`, as the refusal
- * doesn't say it was a string.
+ * doesn't say it was a string, and a rejected -0 reads as "0", which is all its text says.
  */
 const refusedException = (error: Protocol.ProtocolError, realm: Script.Realm): Option.Option<Script.EvaluateResult> =>
   error.reason._tag === "Rejected" && error.reason.code === "unknown error" &&
