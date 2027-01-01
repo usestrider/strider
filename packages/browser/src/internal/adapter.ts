@@ -303,6 +303,15 @@ export type Fact =
     readonly pending: boolean
   }
   | {
+    /**
+     * A page attached while already running has dedicated workers still to be added (`pending`), as it may for as
+     * long as it is blocked, or has none left: each was added as a realm, or never will be.
+     */
+    readonly _tag: "WorkersPending"
+    readonly page: Target.NavigableId
+    readonly pending: boolean
+  }
+  | {
     readonly _tag: "NavigableRemoved"
     readonly navigable: Target.NavigableId
     readonly reason: Target.CloseReason

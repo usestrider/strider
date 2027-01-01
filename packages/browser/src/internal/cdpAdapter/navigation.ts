@@ -24,6 +24,7 @@ import { frameMoved, handBackIntercepts } from "./declare.ts"
 import { frameDocument, isSameDocument, navigationKind, type ReloadKind } from "./mapping.ts"
 import * as Moving from "./moving.ts"
 import { emptyErrorStatus, endLeftDocument } from "./network.ts"
+import * as PendingWorkers from "./pendingWorkers.ts"
 import { documentOpened, furtherThan, reportReadiness } from "./responses.ts"
 import {
   canRestore,
@@ -304,9 +305,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target.kind === "iframe" && target.frame?.frameId === f.id) Moving.committed(state, f.id, f.loaderId)
       // A page left again takes the iframes its restore had yet to list
       if (frame.parent === undefined) Moving.dropUnlisted(state, frame.page, f.loaderId)
+      // Another document takes the place of the one a traversal was to restore, and what ended iframes of it had said
+      if (frame.parent === undefined && params.type !== "BackForwardCacheRestore") frame.page.endedEarly = undefined
       // The page's commit ends the incoming document's lead
       const incoming = frame.parent === undefined ? frame.page.incoming : undefined
       if (incoming !== undefined) frame.page.incoming = undefined
+      // A new document has none of the workers the page had as it was attached to
+      if (frame.parent === undefined) PendingWorkers.clear(state, frame.page)
       const foldKept = () => {
         for (const kept of incoming?.kept ?? []) kept.fold()
       }

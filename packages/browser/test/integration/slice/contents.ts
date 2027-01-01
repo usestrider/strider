@@ -8733,9 +8733,11 @@ document.getElementById("form").addEventListener("submit", (event) => {
               )
               const mover = fixtureUrl(
                 crossSiteParent ? third : crossSite,
-                `<script>onpageshow = event => { if (event.persisted) location.replace(${
-                  JSON.stringify(next)
-                }) }</script>`
+                `<script>onpageshow = event => {
+                  if (!event.persisted) return
+                  console.log("leaving")
+                  location.replace(${JSON.stringify(next)})
+                }</script>`
               )
               const attribute = (url: string) =>
                 url.replaceAll("&", "&amp;").replaceAll("\"", "&quot;")
@@ -8762,6 +8764,20 @@ document.getElementById("form").addEventListener("submit", (event) => {
                 )
                 yield* page.back({ waitUntil: "load" })
                 assert.strictEqual((yield* fetched).text, "fetched routed")
+                // What it logged before it moved is reported first, as the iframe's
+                const messages = (yield* ConsoleMessage.history(page)).entries
+                const said = messages.filter((message) =>
+                  message.text === "leaving" || message.text.startsWith("fetched")
+                )
+                assert.deepStrictEqual(
+                  said.map((message) =>
+                    message.text
+                  ),
+                  ["leaving", "fetched routed"]
+                )
+                const tree = yield* page.frames
+                const iframe = parent === "its page's" ? tree.children[0] : tree.children[0]?.children[0]
+                assert.deepStrictEqual(said[0]?.frame, Option.fromUndefinedOr(iframe?.id))
               }))
             }), timeout)
         }
@@ -9339,9 +9355,7 @@ document.getElementById("form").addEventListener("submit", (event) => {
               before: before.children.map((frame) =>
                 frame.name
               ),
-              after: after.children.map((frame) =>
-                frame.name
-              )
+              after: after.children.map((frame) => frame.name)
             }, {
               page: Option.none(),
               before: [reported("uno"), Option.none(), reported("tres")],

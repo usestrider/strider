@@ -85,6 +85,7 @@ const forgetNavigation = (state: State, navigation: NavigationEntry) => {
 export const releaseAfterTraversal = (state: State, page: PageEntry): void => {
   if (restorePending(state, page)) return
   dropUnlisted(page.target)
+  page.endedEarly = undefined
   // A traversal that ended without a commit left the document it was to replace, which what was kept is then about
   const incoming = page.incoming
   if (incoming !== undefined) {
@@ -320,6 +321,8 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   releaseReserved(state, page.id)
   if (page.ended) return
   page.ended = true
+  // `crashedTargets` can keep the page for some time
+  page.endedEarly = undefined
   state.endedPages.set(page.id, reason)
   if (reason._tag === "PageCrashed") {
     state.crashedTargets.set(page.targetId, page)

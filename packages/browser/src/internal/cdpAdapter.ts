@@ -497,7 +497,8 @@ export const connect = Effect.fnUntraced(
       })
       yield* Declare.applyDownloads(state, defaultEntry).pipe(Effect.ignore)
       // The native targets of released service workers, cached dedicated workers, and cached iframes can outlive their
-      // sessions.
+      // sessions. It names the workers and iframes the browser already has before any page is attached
+      // (`pendingWorkers.ts`).
       yield* Target.setDiscoverTargets({
         discover: true,
         filter: [{ type: "service_worker" }, { type: "worker" }, { type: "iframe" }, { exclude: true }]

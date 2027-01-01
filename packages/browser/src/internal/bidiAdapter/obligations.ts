@@ -24,7 +24,7 @@ import * as StatusPhrases from "../statusPhrases.ts"
 import * as Urls from "../urls.ts"
 import * as Carry from "./carry.ts"
 import { setFilesError } from "./input.ts"
-import { bidiHeaders, bytesOf, bytesText, fieldsOf, headersOf, originOf, resourceType } from "./mapping.ts"
+import { bidiHeaders, bytesOf, bytesText, fieldsOf, headersOf, originOf, reportedUrl, resourceType } from "./mapping.ts"
 import {
   clearCloseRequests,
   type ContextEntry,
@@ -55,7 +55,7 @@ export const requestSnapshot = (
   new NetworkRequest.NetworkRequest({
     hop: request.hop,
     method: Kit.methodOf(params.request.method),
-    url: Urls.reportedSent(params.request.url),
+    url: Urls.reportedSent(reportedUrl(params.request)),
     ...HeaderFields.of(fieldsOf(params.request.headers)),
     resourceType: resourceType(params.request),
     // As the hop's `network.beforeRequestSent` attributed it
@@ -135,7 +135,7 @@ export const pause = (
     (where === undefined
       ? intercept.scope._tag === "Browser"
       : Declarations.covers(intercept.scope, where)) &&
-    (intercept.globs.length === 0 || intercept.globs.some((glob) => glob.test(Urls.sent(params.request.url))))
+    (intercept.globs.length === 0 || intercept.globs.some((glob) => glob.test(Urls.sent(reportedUrl(params.request)))))
   )
   // A later hop of a chain whose headers a continue changed carries the change, applied to the headers the browser
   // gives this hop

@@ -22,6 +22,7 @@ import * as UserContext from "../UserContext.ts"
 import * as Operation from "./operation.ts"
 import * as Redaction from "./redaction.ts"
 import type { Owner } from "./routes.ts"
+import * as Urls from "./urls.ts"
 
 /** Shared by the handles of a request-phase registration. */
 export interface Source {
@@ -195,7 +196,11 @@ export const fetch = (paused: Route.RequestPhase, options?: Route.FetchOptions) 
       const client = yield* HttpClient.HttpClient
       const { headers, ...init } = Option.getOrUndefined(yield* Effect.serviceOption(FetchHttpClient.RequestInit)) ?? {}
       const defaults = Headers.fromInput(headers as Headers.Input | undefined)
-      const browserRequest = NetworkRequest.toHttpClientRequest(paused.request)
+      // A WebSocket's handshake, which Firefox pauses, is requested from the host by the URL it is sent to
+      const browserRequest = HttpClientRequest.setUrl(
+        NetworkRequest.toHttpClientRequest(paused.request),
+        Urls.httpScheme(paused.request.url)
+      )
       const original = HttpClientRequest.setHeaders(browserRequest, Headers.merge(defaults, browserRequest.headers))
       const withBody = Option.isSome(bytes)
         ? HttpClientRequest.bodyUint8Array(original, bytes.value, original.headers["content-type"])
@@ -206,7 +211,7 @@ export const fetch = (paused: Route.RequestPhase, options?: Route.FetchOptions) 
       if (!validUrl(first)) {
         return yield* fail(invalid("change", "an HTTP(S) URL without credentials", "The host request URL is invalid"))
       }
-      const originalOrigin = URL.parse(paused.request.url)?.origin
+      const originalOrigin = URL.parse(Urls.httpScheme(paused.request.url))?.origin
       const changedOrigin = first.origin !== originalOrigin
       const connection = next.headers.connection?.split(",").map((name) => name.trim().toLowerCase()) ?? []
       next = remove(next, [

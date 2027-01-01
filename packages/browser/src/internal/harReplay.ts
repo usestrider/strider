@@ -264,7 +264,10 @@ export const fromHar = (
     return (intercepted) =>
       Effect.gen(function*() {
         const { method, url } = intercepted.request
-        const candidates = entries.filter((entry) => entry.request.method === method && entry.request.url === url)
+        // A WebSocket's handshake can't be fulfilled: its 101 fails the socket, so such an entry answers nothing
+        const candidates = entries.filter((entry) =>
+          entry.response.status !== 101 && entry.request.method === method && entry.request.url === url
+        )
         let matching = candidates
         if (candidates.some((entry) => entry.request.postData !== undefined)) {
           const sent = yield* intercepted.requestBody.pipe(Effect.orElseSucceed(() => Option.none<Uint8Array>()))

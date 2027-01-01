@@ -12,7 +12,7 @@ import * as Har from "../src/internal/har.ts"
 import type * as Model from "../src/internal/model.ts"
 import { harness } from "./utils/WebSocketHostHarness.ts"
 
-it.effect("matches script connections to HTTP-filtered handshakes from their own pages", () =>
+it.effect("leaves a socket's frames unobserved when only its HTTP URL matches the HAR filter", () =>
   harness(() =>
     Effect.gen(function*() {
       const context = yield* Browser.newContext()
@@ -23,7 +23,56 @@ it.effect("matches script connections to HTTP-filtered handshakes from their own
         responseBodyLimit: yield* NetworkResponse.BodyLimit,
         requestBodies: false,
         readTitles: false,
-        matches: (url) => url === "http://example.com/socket",
+        matches: (url) => url === "http://example.com/ws-only",
+        webSocketFrames: "script",
+        inFlightAtStop: "markIncomplete"
+      }, yield* Effect.scope)
+      const wsConnection: Model.ConnectionEntry = {
+        id: NetworkConnection.Id.make("ws-only"),
+        kind: "webSocket",
+        url: Url.Url.make("ws://example.com/ws-only"),
+        observedBy: "script",
+        openedAt: DateTime.nowUnsafe(),
+        page: { id: Target.NavigableId.make("ws-page") } as Model.PageEntry,
+        frames: Events.make({ _tag: "Page", id: Target.NavigableId.make("ws-page") }, () => 100),
+        closed: yield* Deferred.make<Target.CloseReason>()
+      }
+      Events.publish(target.events.connection, wsConnection)
+      yield* Effect.yieldNow
+      Events.publish(
+        target.events.request,
+        new NetworkRequest.NetworkRequest({
+          hop: NetworkRequest.HopId.make("ws-only"),
+          method: "GET",
+          url: Url.Url.make("ws://example.com/ws-only"),
+          resourceType: "webSocket",
+          headerFields: [],
+          headers: Headers.empty,
+          cause: Option.none(),
+          initiator: { _tag: "Document", navigable: Target.NavigableId.make("ws-page"), navigation: Option.none() },
+          wallTime: 0,
+          at: 0 as NetworkRequest.NetworkRequest["at"]
+        })
+      )
+      yield* Effect.yieldNow
+      yield* recorder.flush
+      assert.strictEqual(recorder.entries.length, 0)
+      assert.strictEqual(wsConnection.frames.observers.size, 0)
+    })
+  ))
+
+it.effect("matches script connections to handshakes from their own pages filtered by ws: URL", () =>
+  harness(() =>
+    Effect.gen(function*() {
+      const context = yield* Browser.newContext()
+      const found = Handles.target(context)
+      const target = found.behind.entry as Model.ContextEntry
+      const { recorder } = yield* Har.start(found.behind.runtime, target, {
+        content: "omit",
+        responseBodyLimit: yield* NetworkResponse.BodyLimit,
+        requestBodies: false,
+        readTitles: false,
+        matches: (url) => url === "ws://example.com/socket",
         webSocketFrames: "script",
         inFlightAtStop: "markIncomplete"
       }, yield* Effect.scope)
@@ -58,7 +107,7 @@ it.effect("matches script connections to HTTP-filtered handshakes from their own
           new NetworkRequest.NetworkRequest({
             hop: NetworkRequest.HopId.make(id),
             method: "GET",
-            url: Url.Url.make("http://example.com/socket"),
+            url: Url.Url.make("ws://example.com/socket"),
             resourceType: "webSocket",
             headerFields: [],
             headers: Headers.empty,
@@ -191,7 +240,7 @@ it.effect("keeps same-URL iframe handshakes with no messages under script observ
           new NetworkRequest.NetworkRequest({
             hop: NetworkRequest.HopId.make(id),
             method: "GET",
-            url: Url.Url.make("http://example.com/socket"),
+            url: Url.Url.make("ws://example.com/socket"),
             resourceType: "webSocket",
             headerFields: [],
             headers: Headers.empty,
@@ -261,7 +310,7 @@ it.effect("detaches script messages when a second same-URL handshake or connecti
         new NetworkRequest.NetworkRequest({
           hop: NetworkRequest.HopId.make(hop),
           method: "GET",
-          url: Url.Url.make(`http://example.com/${path}`),
+          url: Url.Url.make(`ws://example.com/${path}`),
           resourceType: "webSocket",
           headerFields: [],
           headers: Headers.empty,
@@ -436,7 +485,7 @@ it.effect("matches same-URL iframe handshakes when the handshake names its frame
           new NetworkRequest.NetworkRequest({
             hop: NetworkRequest.HopId.make(`framed-${id}`),
             method: "GET",
-            url: Url.Url.make("http://example.com/framed"),
+            url: Url.Url.make("ws://example.com/framed"),
             resourceType: "webSocket",
             headerFields: [],
             headers: Headers.empty,
@@ -630,7 +679,7 @@ it.effect("keeps a large frame backlog when its handshake is reported later", ()
         new NetworkRequest.NetworkRequest({
           hop: NetworkRequest.HopId.make("socket"),
           method: "GET",
-          url: Url.Url.make("http://example.com/socket"),
+          url: Url.Url.make("ws://example.com/socket"),
           resourceType: "webSocket",
           headers: Headers.empty,
           headerFields: [],
@@ -681,7 +730,7 @@ for (const boundary of ["stops", "exports"] as const) {
             new NetworkRequest.NetworkRequest({
               hop: NetworkRequest.HopId.make("socket"),
               method: "GET",
-              url: Url.Url.make("http://example.com/socket"),
+              url: Url.Url.make("ws://example.com/socket"),
               resourceType: "webSocket",
               headers: Headers.empty,
               headerFields: [],
