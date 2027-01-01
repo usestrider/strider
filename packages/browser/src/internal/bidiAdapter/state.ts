@@ -681,7 +681,12 @@ export interface State extends Kit.Ending {
   /** The dedicated workers announced with no owner during a restore, until it is known (`restoredWorkers.ts`). */
   readonly ownerlessWorkers: Map<
     Script.Realm,
-    { readonly info: Script.RealmInfo; readonly received: number | undefined }
+    {
+      readonly info: Script.RealmInfo
+      readonly received: number | undefined
+      /** The pages that may own it. */
+      readonly candidates: Set<NavigableEntry>
+    }
   >
   /** Set while held events are applied, which are not held again. */
   replaying: boolean
