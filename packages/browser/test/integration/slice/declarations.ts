@@ -4495,7 +4495,10 @@ export const declarations = (
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             const ownRun = iframesWithOwnRun[name] ?? ["plain", "early"]
-            assert.strictEqual(yield* fullySupports("initScripts.reusedWindow"), iframesWithOwnRun[name] === undefined)
+            assert.strictEqual(
+              yield* status("initScripts.reusedWindow"),
+              iframesWithOwnRun[name] === undefined ? "supported" : "partial"
+            )
             // Each run records the URL it read on the window, which a same-origin first document keeps from the
             // frame's initial blank one, and marks the document it ran in, which is the loaded document's own
             yield* page.addInitScript({
@@ -4506,16 +4509,16 @@ export const declarations = (
                 origin,
                 `<script>parent.postMessage(JSON.stringify({ frame: '${frame}', url: location.href, runs: window.initRuns ?? [], ran: document.initRan === true }), '*')</script>`
               )
-            // The second frame's window is read as soon as it's in the document, before it loads
+            // The early frame's window is read in the script that appends it, so it can't have loaded yet
             const reports = (yield* run(
               page,
               origin,
               `await new Promise((resolve) => { const done = () => { if (messages.length >= 2) resolve() }; done(); addEventListener('message', done) }); return window.messages`,
               `<script>window.messages = []; addEventListener('message', (e) => messages.push(e.data))</script><iframe src="${
                 child("plain")
-              }"></iframe><iframe src="${
-                child("early")
-              }"></iframe><script>document.querySelectorAll('iframe')[1].contentWindow</script>`
+              }"></iframe><script>const early = document.createElement('iframe'); early.src = ${
+                JSON.stringify(child("early"))
+              }; document.body.append(early); early.contentWindow</script>`
             )) as Array<string>
             const frames = reports.map((report) =>
               JSON.parse(report) as { frame: "plain" | "early"; url: string; runs: Array<string>; ran: boolean }

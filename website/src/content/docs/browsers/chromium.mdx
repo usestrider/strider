@@ -188,11 +188,12 @@ The frame itself sees the pointer arrive and leave. Chromium delivers its protoc
 the point alone, and a move that would give the page its leave would also tell it the pointer had left the window.
 
 **[Init scripts](/docs/events/init-scripts) miss some same-origin first documents.** A popup that keeps its opener,
-as one from `window.open(url)` or a link with `rel="opener"` does, and an iframe whose `contentWindow` the page reads
-before it loads, keep the window of their blank `about:blank` start. Chromium runs a script only in a new window, so
-the script runs in the blank document alone: what it put on `window` carries over, but the loaded document gets no run
-of its own. A `noopener` popup, as a `target="_blank"` link opens by default, and any other iframe get a run. The
-capability `initScripts.reusedWindow` is `partial` here.
+as one from `window.open(url)` or a link with `rel="opener"` does, and an iframe whose window or document the page
+reads while it is still blank, as through `contentWindow`, keep the window of their blank `about:blank` start.
+Chromium runs a script only in a new window, so the script runs in the blank document alone: what it put on `window`
+carries over, but the loaded document gets no run of its own. A `noopener` popup, as a `target="_blank"` link opens by
+default, gets a run, as does an iframe the page leaves alone until it loads. The capability
+`initScripts.reusedWindow` is `partial` here.
 
 **Request events lack `Cookie`.** `NetworkResponse.headers` include `Set-Cookie`, but `NetworkRequest.headers` don't
 include `Cookie`. Use [`NetworkRequest.headersSent`](/docs/events/network#sent-headers).

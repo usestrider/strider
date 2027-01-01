@@ -48,8 +48,8 @@ const purchaseTracked = Effect.fn("purchaseTracked")(function*(page: Page.Page) 
 - On Firefox and Chromium, some same-origin first documents keep the window of their blank `about:blank` start, so a
   script runs only in that blank document: what it put on `window` carries over, but the loaded document gets no run
   of its own (the capability `initScripts.reusedWindow` is `partial`). On both, this is a popup that keeps its opener,
-  as one from `window.open(url)` does. Of iframes, it's every same-origin one on Firefox, and on Chromium only one
-  whose `contentWindow` the page reads before it loads.
+  as one from `window.open(url)` does. Of iframes, it's every same-origin one on Firefox, and on Chromium one whose
+  window or document the page reads while it is still blank, as through `contentWindow`.
 - Launched WebKit installs context scripts when it discovers a popup, so they reach the first URL load on a
   best-effort basis. A synchronous `window.open("about:blank")` creates the first document before they can be
   installed. They run on subsequent navigations.
