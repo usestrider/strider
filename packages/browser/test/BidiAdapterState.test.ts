@@ -722,6 +722,20 @@ describe("BidiAdapter state", () => {
       assert.deepStrictEqual(reportedLogs(restore.facts.filter(heard)), [])
     }))
 
+  it.effect("bounds held events even when no console message can be evicted", () =>
+    Effect.gen(function*() {
+      const restore = yield* restoring({ frameEvents: { after: [frameRealm("F1", "F1-again")] } })
+      yield* restore.asked
+      for (let index = 0; index < 10_000; index++) {
+        RestoredEvents.hold(restore.state, "browsingContext.historyUpdated", {
+          context: "F1",
+          url: `http://past.example/F1#${index}`,
+          timestamp: index
+        }, 5)
+      }
+      assert.isAtMost(restore.state.unknownEvents.length, 10_000)
+    }))
+
   it.effect("holds a bounded number of events, dropping the oldest messages", () =>
     Effect.gen(function*() {
       const restore = yield* restoring({ frameEvents: { after: [frameRealm("F1", "F1-again")] } })
