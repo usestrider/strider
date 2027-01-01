@@ -27310,6 +27310,30 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("keeps an already listed iframe on its own session when a parent tree read precedes the swap", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* hear(h, "P", ["Page.frameAttached", { frameId: "late", parentFrameId: "T1" }])
+        yield* attachAdded(h, "late", "T1", "P")
+        // The parent's tree still includes the frame between the new renderer's attach and the swap.
+        h.trees.current = tree(node("late"))
+        yield* resync(h)
+        yield* hear(h, "P", ["Page.frameDetached", { frameId: "late", reason: "swap" }])
+        yield* hear(h, "late", ["Page.frameNavigated", {
+          frame: { ...frameInfo("late", "new-loader", "https://late.test/"), parentId: "T1" },
+          type: "Navigation"
+        }])
+        const frame = h.facts.flatMap((fact) => fact._tag === "FrameAdded" ? [fact.frame] : []).at(-1)!
+        h.attaching.held = ["P Page.navigate", "late Page.navigate"]
+        yield* h.adapter.navigate(frame, "https://late.test/next", {
+          referrer: Option.none(),
+          referrerPolicy: Option.none()
+        }).pipe(Effect.forkScoped)
+        yield* h.pendingRead
+        assert.strictEqual(h.sent.find((command) => command.method === "Page.navigate")?.sessionId, "late")
+      })
+    ))
+
   it.live("lists an added iframe whose setup was unanswered as the page was left", () =>
     run((h) =>
       Effect.gen(function*() {
