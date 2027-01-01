@@ -385,7 +385,7 @@ describe("WebSocket shim admission and conversion", () => {
       // oxlint-disable-next-line typescript/no-extraneous-class -- the stand-in refuses every URL
       WebSocket: class Native {
         constructor(url: string) {
-          native.push(url)
+          native.push(String(url))
           throw new DOMException("refused by the browser", "SyntaxError")
         }
       },
@@ -431,6 +431,37 @@ describe("WebSocket shim admission and conversion", () => {
     const { connect, routed } = resolving({ document: {}, Node: function Node() {} })
     connect("socket")
     assert.deepStrictEqual(routed, ["ws://example.com/location/socket"])
+  })
+
+  it("gives the browser the same invalid URL it checked, converting the input only once", () => {
+    const { context, native } = resolving()
+    assert.throws(
+      () =>
+        vm.runInContext(
+          `
+          let calls = 0
+          new WebSocket({ toString() { return ++calls === 1 ? "http://[" : "ws://example.com/socket" } })
+        `,
+          context
+        ),
+      "refused by the browser"
+    )
+    assert.deepStrictEqual(native, ["http://["])
+    assert.strictEqual(vm.runInContext("calls", context), 1)
+  })
+
+  it("does not send a matching socket to the network when the page replaces URL", () => {
+    for (const before of [true, false]) {
+      const { connect, context, native } = resolving(before ? { URL: {} } : {})
+      if (!before) context.URL = {}
+      // A page may have made parsing impossible. Even then the route must not silently let the socket through.
+      try {
+        connect("ws://example.com/socket")
+      } catch {
+        // The shim or the stand-in constructor refused the socket.
+      }
+      assert.deepStrictEqual(native, [])
+    }
   })
 
   it("gives a URL no socket can have to the browser's constructor, which refuses it", () => {
