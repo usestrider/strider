@@ -26322,14 +26322,14 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         const back = `${url}back`
         h.trees.held = true
         h.trees.current = tree()
-        // The new session lists the iframe before the page's commit, which removes that frame with the old document's
+        // The new session lists the iframe before the page's commit, which keeps it as the incoming document's
         h.attaching.held = ["child Page.getFrameTree"]
         yield* h.leaveAndReturn
         yield* movedTo(h)
         yield* h.settle
         yield* h.restore
         yield* h.settle
-        // Its own read of its frames adds it again
+        // Its own read of its frames, answered after the commit
         yield* h.browser.receive({
           id: yield* h.pendingRead,
           sessionId: "child",

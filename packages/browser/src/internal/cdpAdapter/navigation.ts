@@ -45,7 +45,7 @@ import {
 import { whileSwapping } from "./swapping.ts"
 import { cachedListening, restoreFrames, restoreWorkers } from "./targets.ts"
 import {
-  addFrame,
+  attachFrame,
   commit,
   endNavigation,
   endRefusedNavigation,
@@ -164,13 +164,6 @@ const keepForCommit = <P>(
   const incoming = frame.parent === undefined ? frame.page.incoming : undefined
   incoming?.kept.push(deferred(params, event, handler))
   return incoming !== undefined
-}
-
-/** Adds a frame, marking one the incoming document of a traversal added under the page, which its commit keeps. */
-const attachFrame = (state: State, frameId: string, parent: FrameEntry, target: TargetEntry): FrameEntry => {
-  const frame = addFrame(state, frameId, parent, target)
-  if (parent.parent === undefined && parent.page.incoming !== undefined) frame.incoming = true
-  return frame
 }
 
 export const register = (handlers: Kit.Handlers<Event>) =>

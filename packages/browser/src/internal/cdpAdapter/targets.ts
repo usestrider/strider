@@ -111,6 +111,7 @@ import {
 import { whileSwapping } from "./swapping.ts"
 import {
   addFrame,
+  attachFrame,
   beforeUnloadRendererEnding,
   commit,
   contextFor,
@@ -348,7 +349,7 @@ const attached = (
         : undefined
       const created = newTarget(state, kind, info, session, known?.page ?? parentFrame?.page ?? parentPage, known)
       const frame = known ??
-        (parentFrame === undefined ? undefined : addFrame(state, info.targetId, parentFrame, created))
+        (parentFrame === undefined ? undefined : attachFrame(state, info.targetId, parentFrame, created))
       const under = created.page === undefined ? undefined : state.navigables.get(created.page.id)?.document?.loaderId
       // Under a session that may be kept through the cache, this one may be too (`keepAttached`), and Chromium reports
       // its contexts only once
