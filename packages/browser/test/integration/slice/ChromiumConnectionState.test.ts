@@ -28,6 +28,23 @@ connectionState(
   startable
 )
 
+const dedicatedWorkerFixture = (url: string, port: number): string | undefined => {
+  switch (url) {
+    case "/nested-workers":
+      return "<script>new Worker('/outer.js').onmessage = () => { document.title = 'ready' }</script>"
+    case "/outer.js":
+      return "new Worker('/inner.js').onmessage = () => postMessage('ready')"
+    case "/inner.js":
+      return "postMessage('ready')"
+    case "/cross-site-frame-worker":
+      return `<script>onmessage = () => { document.title = 'ready' }</script><iframe src="http://localhost:${port}/frame-worker"></iframe>`
+    case "/frame-worker":
+      return "<script>new Worker('/inner.js').onmessage = () => parent.postMessage('ready', '*')</script>"
+    default:
+      return undefined
+  }
+}
+
 /** A server on 127.0.0.1 with a page and a service worker that takes control at once; its origin. */
 const serve = Effect.acquireRelease(
   Effect.callback<http.Server>((resume) => {
@@ -56,6 +73,13 @@ const serve = Effect.acquireRelease(
       if (request.url === "/shared.js") {
         response.writeHead(200, { "content-type": "text/javascript" })
         response.end("onconnect = event => event.ports[0].postMessage('ready')")
+        return
+      }
+      // Pages with dedicated workers; each is titled "ready" once every worker it has has answered
+      const dedicated = dedicatedWorkerFixture(request.url!, request.socket.localPort!)
+      if (dedicated !== undefined) {
+        response.writeHead(200, { "content-type": request.url!.endsWith(".js") ? "text/javascript" : "text/html" })
+        response.end(dedicated)
         return
       }
       const sw = request.url === "/sw.js"
@@ -585,6 +609,50 @@ describe("connecting to a Chromium that has a service worker", () => {
             script === "/null-version.js"
               ? "Strider never warned that the worker's version was still null after its script loaded"
               : "the unregistered service worker attached at connect is still running"
+          )
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      60_000
+    )
+  }
+})
+
+describe("connecting to a Chromium that has a dedicated worker", () => {
+  // Pages opened with no other client attached, whose workers are running before Strider connects
+  for (
+    const [path, expected, title] of [
+      ["/nested-workers", ["/inner.js", "/outer.js"], "a page lists its worker and that worker's worker at once"],
+      ["/cross-site-frame-worker", ["/inner.js"], "a page lists its cross-site iframe's worker at once"]
+    ] as const
+  ) {
+    it.live(
+      title,
+      () =>
+        Effect.gen(function*() {
+          const origin = yield* serve
+          const { endpoint } = yield* startable.start
+          const targets = yield* Effect.promise(async () => {
+            await fetch(`${endpoint}/json/new?${encodeURIComponent(origin + path)}`, { method: "PUT" })
+            for (;;) {
+              const targets = await fetch(`${endpoint}/json/list`).then((response) => response.json())
+              if (targets.some((target: { title: string }) => target.title === "ready")) {
+                return targets as ReadonlyArray<{ type: string }>
+              }
+              await new Promise((resolve) => setTimeout(resolve, 20))
+            }
+          }).pipe(Effect.timeout("10 seconds"))
+          assert.strictEqual(
+            targets.some((target) => target.type === "iframe"),
+            path === "/cross-site-frame-worker",
+            "a cross-site iframe has a process of its own"
+          )
+          const attached = Chromium.layerConnect(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
+          const browser = Context.get(yield* Layer.build(attached).pipe(Effect.timeout("3 seconds")), Browser.Browser)
+          const context = yield* browser.defaultContext.control
+          // Nothing between connecting and this read waits for a page, as reading its URL would
+          const workers = yield* Effect.forEach(yield* context.pages, (page) => page.workers)
+          assert.deepStrictEqual(
+            workers.flat().map((worker) => new URL(String(worker.url)).pathname).sort(),
+            [...expected]
           )
         }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
       60_000
