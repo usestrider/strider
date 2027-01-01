@@ -1639,8 +1639,8 @@ export const restoreWorkers = (
  * attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
  * `unlisted` since the incoming document took over among them, contexts, and what the sessions kept for its cached
  * iframes heard are kept meanwhile, and folded in the order received once the tree's frames are listed. Of what an
- * ended session of an iframe heard, its commits are always dropped, as a commit adds a frame that isn't listed, owned by
- * the session that said it. The rest is dropped where the iframe has committed a document on another session since, as
+ * ended session of an iframe heard, its commits and attaches are always dropped, as each adds a frame that isn't listed,
+ * owned by the session that said it. The rest is dropped where the iframe has committed a document on another session since, as
  * it was about the document that commit replaced. The effect returned ends once the frames are listed, those attached
  * inside them included.
  */
@@ -1673,7 +1673,10 @@ export const restoreFrames = (
       (showing.get(ended.targetId) ?? ended) !== ended ||
       kept.some((event) => event.ended !== ended && event.frame === ended.targetId && event.commits !== undefined)
     const events = kept
-      .filter((event) => event.ended === undefined || (event.commits === undefined && !movedOn(event.ended)))
+      .filter((event) =>
+        event.ended === undefined ||
+        (event.commits === undefined && event.attaches !== true && !movedOn(event.ended))
+      )
       .sort((a, b) => a.received - b.received)
     const dropped = new Set<Deferrable>()
     // The tree says where a frame is, not how it got there, which only the frame's own events do
