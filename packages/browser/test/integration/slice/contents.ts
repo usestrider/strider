@@ -2269,6 +2269,62 @@ export const contents = (
           }))
         }), timeout)
 
+      it.effect("fails with what was thrown when a promise rejects after a navigation with an init script", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            yield* page.addInitScript({ source: "window.initialized = true" })
+            yield* page.goto(
+              fixtureUrl(origin, `<script>window.early = Promise.reject(new Error("early"))</script>`),
+              { waitUntil: "load" }
+            )
+            const isolated = yield* supports("isolatedWorlds")
+            const thrown = Effect.fnUntraced(function*(read: Effect.Effect<unknown, Page.PageError, Scope.Scope>) {
+              const { reason } = yield* Effect.scoped(Effect.flip(read))
+              return reason._tag === "EvaluationThrown"
+                ? {
+                  name: reason.exception.name,
+                  message: reason.exception.message,
+                  // Firefox's refusal has no stack: one here means Firefox reports these itself
+                  stack: name === "Firefox" ? Option.isSome(reason.exception.stack) : false
+                }
+                : reason
+            })
+            const typeError = async () => {
+              throw new TypeError("async")
+            }
+            // Each is read before any is checked, so a failure shows every one that differs
+            const results = {
+              // First, while nothing has been evaluated in the page's own world
+              decode: isolated
+                ? yield* thrown(page.evaluate(() => document.createElement("img").decode()))
+                : undefined,
+              value: yield* thrown(page.evaluateInMainWorld(typeError)),
+              handle: yield* thrown(page.evaluateHandleInMainWorld(typeError)),
+              early: yield* thrown(page.evaluateInMainWorld(() => (window as any).early)),
+              string: yield* thrown(page.evaluateInMainWorld(() => Promise.reject("text"))),
+              thenable: yield* thrown(page.evaluateInMainWorld(() => ({
+                then: (_: unknown, reject: (error: Error) => void) => reject(new RangeError("thenable"))
+              })))
+            }
+            const asyncError = { name: "TypeError", message: "async", stack: false }
+            const { decode } = results
+            assert.deepStrictEqual({
+              ...results,
+              // Each browser words its message its own way
+              decode: decode !== undefined && "name" in decode ? { name: decode.name, stack: decode.stack } : decode
+            }, {
+              decode: isolated ? { name: "EncodingError", stack: false } : undefined,
+              value: asyncError,
+              handle: asyncError,
+              early: { name: "Error", message: "early", stack: false },
+              string: { name: "Error", message: "text", stack: false },
+              thenable: { name: "RangeError", message: "thenable", stack: false }
+            })
+          }))
+        }), timeout)
+
       it.effect("fails with what was thrown, and with the path to what can't cross", () =>
         Effect.gen(function*() {
           const { origin } = yield* site

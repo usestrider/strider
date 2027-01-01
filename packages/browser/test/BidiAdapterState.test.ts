@@ -2947,6 +2947,64 @@ describe("BidiAdapter state", () => {
       }])
     }))
 
+  /** Firefox's refusal of `script.callFunction` with an `unknown error` that says `description`. */
+  const unknownError = (description: string) =>
+    new Protocol.ProtocolError({
+      reason: new Protocol.Rejected({
+        method: "script.callFunction",
+        reason: "Unrecognized",
+        code: "unknown error",
+        description
+      })
+    })
+  const missingStack = () =>
+    unknownError("Error: Missing stack, unable to build exceptionDetails for exception: TypeError: boom")
+  const call: Adapter.EvaluationCall = {
+    functionDeclaration: "async () => { throw new TypeError('boom') }",
+    arguments: [],
+    awaitPromise: true,
+    result: "value",
+    userActivation: false
+  }
+  const thrownBoom = { _tag: "Exception", text: "TypeError: boom", stack: Option.none<string>() } as const
+
+  it.effect("answers with the exception Firefox couldn't build a stack for", () =>
+    Effect.gen(function*() {
+      const { realm, state } = yield* withPage({}, { "script.callFunction": missingStack })
+      for (const result of ["value", "handle"] as const) {
+        const answer = yield* Evaluation.evaluate(state, realm.id, { ...call, result })
+        assert(answer._tag === "Exception")
+        const { exception, ...rest } = answer
+        assert.deepStrictEqual(rest, thrownBoom)
+        assert.strictEqual(exception.type, "error")
+      }
+    }))
+
+  it.effect("answers with that exception when the page's close ends the realm first", () =>
+    Effect.gen(function*() {
+      const sent = yield* Deferred.make<void>()
+      const answer = yield* Deferred.make<never, Protocol.ProtocolError>()
+      const { realm, state } = yield* withPage({
+        "script.callFunction": Deferred.succeed(sent, undefined).pipe(Effect.andThen(Deferred.await(answer)))
+      })
+      const evaluation = yield* Evaluation.evaluate(state, realm.id, call).pipe(Effect.forkChild)
+      yield* Deferred.await(sent)
+      yield* state.buffer.run(() => Tree.removeRealm(state, realm, new Target.PageClosed({ by: "command" })))
+      yield* Deferred.fail(answer, missingStack())
+      const result = yield* Fiber.join(evaluation)
+      assert(result._tag === "Exception")
+      assert.strictEqual(result.text, "TypeError: boom")
+    }))
+
+  it.effect("fails as before on an unknown error worded another way", () =>
+    Effect.gen(function*() {
+      const { realm, state } = yield* withPage({}, {
+        "script.callFunction": () => unknownError("Error: Missing stack")
+      })
+      const error = yield* Evaluation.evaluate(state, realm.id, call).pipe(Effect.flip)
+      assert.strictEqual(error.reason._tag, "Protocol")
+    }))
+
   const noSuchFrameCall = {
     "script.callFunction": () =>
       new Protocol.ProtocolError({
