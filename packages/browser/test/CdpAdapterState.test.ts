@@ -26222,14 +26222,34 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       answer: [],
       replays: {}
     }
+    const announced = new Set<string>()
+    /** Chromium reports a worker's target, on the browser's session, before it first attaches to it. */
+    const announce = (targetInfo: { readonly targetId: string }) =>
+      Effect.suspend(() => {
+        if (announced.has(targetInfo.targetId)) return Effect.void
+        announced.add(targetInfo.targetId)
+        return browser.receive({
+          method: "Target.targetCreated",
+          params: { targetInfo: { ...targetInfo, attached: false } }
+        })
+      })
     const emit = (method: string, params: object, sessionId = "P") => {
-      const attached = params as { readonly sessionId?: string; readonly targetInfo?: { readonly type?: string } }
-      return browser.receive({ method, params, sessionId }).pipe(Effect.andThen(
-        // Chromium sends it as a session attaches to a worker whose script has run
-        method === "Target.attachedToTarget" && attached.targetInfo?.type === "worker"
-          ? browser.receive({ method: "Inspector.workerScriptLoaded", params: {}, sessionId: attached.sessionId! })
-          : Effect.void
-      ))
+      const attached = params as {
+        readonly sessionId?: string
+        readonly targetInfo?: { readonly type?: string; readonly targetId: string }
+      }
+      const created = method === "Target.attachedToTarget" && attached.targetInfo?.type === "worker"
+        ? announce(attached.targetInfo)
+        : Effect.void
+      return created.pipe(
+        Effect.andThen(browser.receive({ method, params, sessionId })),
+        Effect.andThen(
+          // Chromium sends it as a session attaches to a worker whose script has run
+          method === "Target.attachedToTarget" && attached.targetInfo?.type === "worker"
+            ? browser.receive({ method: "Inspector.workerScriptLoaded", params: {}, sessionId: attached.sessionId! })
+            : Effect.void
+        )
+      )
     }
     const info = (targetId: string, type: string, extra: object = {}) => ({
       targetId,
@@ -26417,6 +26437,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       return adapter.restored(outcomes[0]!.document)
     })
     return {
+      announce,
       listing,
       browser,
       facts,
@@ -31612,6 +31633,151 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           ),
           ["before", "entry", "removed"]
         )
+      })
+    ))
+
+  /**
+   * Chromium attaches a new worker and detaches it about a millisecond later, as its page is left, so the client has
+   * read the detach by the time it handles the attach.
+   */
+  const attachedAndDetached = Effect.fnUntraced(function*(
+    h: Harness,
+    options: { readonly session?: string; readonly frame?: string; readonly destroyed?: boolean } = {}
+  ) {
+    const session = options.session ?? "P"
+    const targetInfo = {
+      targetId: "W",
+      type: "worker",
+      title: "",
+      url: `${url}worker.js`,
+      attached: true,
+      parentFrameId: options.frame ?? "T1"
+    }
+    yield* h.announce(targetInfo)
+    yield* h.settle
+    yield* h.browser.receive({
+      method: "Target.attachedToTarget",
+      sessionId: session,
+      params: { sessionId: "first-W", waitingForDebugger: true, targetInfo }
+    })
+    yield* h.browser.receive({
+      method: "Target.detachedFromTarget",
+      sessionId: session,
+      params: { sessionId: "first-W", targetId: "W" }
+    })
+    if (options.destroyed === true) {
+      yield* h.browser.receive({ method: "Target.targetDestroyed", params: { targetId: "W" } })
+    }
+  })
+  const startLeaving = (h: Harness) =>
+    h.emit("Page.frameStartedNavigating", {
+      frameId: "T1",
+      loaderId: "L2",
+      url: `${url}next`,
+      navigationType: "differentDocument"
+    }).pipe(Effect.andThen(h.settle))
+  const commitNext = (h: Harness) =>
+    h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", `${url}next`), type: "Navigation" }).pipe(
+      Effect.andThen(h.settle)
+    )
+  /** The page goes back to its first document, which the back/forward cache restores. */
+  const restorePage = Effect.fnUntraced(function*(h: Harness) {
+    yield* h.leaveAndReturn
+    yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
+    yield* h.restore
+    yield* h.settle
+  })
+  /** What the restored worker's new session replays. */
+  const restoredWorker = (h: Harness, ...replayed: ReadonlyArray<readonly [string, object]>) => {
+    for (const session of ["kept-W", "kept-W-2"]) {
+      h.attaching.replays[`${session} Runtime.enable`] = [
+        ["Runtime.executionContextCreated", context(9, "")],
+        ...replayed
+      ]
+    }
+  }
+  const askedForW = (h: Harness) => attachesOfW(h).map((command) => command.sessionId)
+
+  for (const by of ["page.back()", "the page's own history.back()"]) {
+    it.live(`lists a worker detached as it attached, once ${by} restores its page`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          restoredWorker(h)
+          yield* startLeaving(h)
+          yield* attachedAndDetached(h)
+          yield* commitNext(h)
+          if (by === "page.back()") yield* back(h)
+          yield* restorePage(h)
+          assert.deepStrictEqual(askedForW(h), ["P"])
+          assert.strictEqual(listedWorkers(h), 1)
+        })
+      ))
+  }
+
+  it.live("asks for no worker destroyed before its held-back attach is handled", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        // A resync holds back what the page's session reports, but not what the browser's does
+        h.trees.held = true
+        yield* resync(h)
+        yield* attachedAndDetached(h, { destroyed: true })
+        yield* h.settle
+        yield* h.answerTree
+        h.trees.held = false
+        yield* startLeaving(h)
+        yield* commitNext(h)
+        yield* restorePage(h)
+        assert.deepStrictEqual(askedForW(h), [])
+        assert.strictEqual(listedWorkers(h), 0)
+      })
+    ))
+
+  it.live("lists a same-site iframe's worker detached as it attached, once its page is restored", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        restoredWorker(h)
+        h.trees.current = tree(node("same"))
+        yield* h.emit("Page.frameAttached", { frameId: "same", parentFrameId: "T1" })
+        yield* startLeaving(h)
+        yield* attachedAndDetached(h, { frame: "same" })
+        yield* commitNext(h)
+        yield* restorePage(h)
+        assert.deepStrictEqual(askedForW(h), ["P"])
+        assert.strictEqual(listedWorkers(h), 1)
+      })
+    ))
+
+  it.live("lists a kept cross-site iframe's worker detached as it attached, as its page is left a second time", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        restoredWorker(h)
+        yield* cached(h)
+        yield* goBack(h)
+        yield* startLeaving(h)
+        yield* attachedAndDetached(h, { session: "kept-child", frame: "child" })
+        yield* detach(h, "again-child")
+        yield* commitNext(h)
+        yield* goBack(h, "third-child")
+        assert.deepStrictEqual(askedForW(h), ["kept-child"])
+        assert.strictEqual(listedWorkers(h), 1)
+      })
+    ))
+
+  it.live("reports once what a worker detached as it attached has logged, over two restores", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        restoredWorker(h, ["Runtime.consoleAPICalled", consoleCall("logged", 9, 1)])
+        yield* startLeaving(h)
+        yield* attachedAndDetached(h)
+        yield* commitNext(h)
+        yield* restorePage(h)
+        assert.deepStrictEqual(h.messages(), ["logged"])
+        yield* startLeaving(h)
+        yield* detach(h, "kept-W")
+        yield* commitNext(h)
+        yield* restorePage(h)
+        assert.deepStrictEqual(askedForW(h), ["P", "P"])
+        assert.deepStrictEqual(h.messages(), ["logged"])
       })
     ))
 })
