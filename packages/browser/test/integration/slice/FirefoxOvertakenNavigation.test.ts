@@ -155,7 +155,7 @@ describe("Firefox navigation overtaken by the page's own", () => {
           while (asked() === before) yield* Effect.sleep("1 millis")
           yield* Effect.sleep(`${34 + attempt % 8} millis`)
           if (by === "command") yield* Fiber.interrupt(loading)
-          const command: Effect.Effect<unknown, unknown> = reload ? page.reload() : page.goto(`${origin}/arrived`)
+          const command = reload ? page.reload() : page.goto(`${origin}/arrived`)
           const exit = yield* Effect.exit(command.pipe(Deadline.within("5 seconds")))
           if (Exit.isSuccess(exit)) {
             // A reload reloads the document the page has when it gets there, which the load's can already be
@@ -164,6 +164,10 @@ describe("Firefox navigation overtaken by the page's own", () => {
               yield* page.url,
               `attempt ${attempt}`
             )
+            if (!reload) {
+              assert(exit.value._tag === "Committed", `attempt ${attempt}: ${exit.value._tag}`)
+              assert.strictEqual(Option.getOrThrow(exit.value.response).url, `${origin}/arrived`, `attempt ${attempt}`)
+            }
           } else {
             const error = Cause.squash(exit.cause)
             assert(
