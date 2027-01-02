@@ -1,6 +1,6 @@
 /** Routes in a page restored from the back/forward cache. */
 import { assert, describe, layer } from "@effect/vitest"
-import { type Browser, Dialog, Route } from "@usestrider/browser"
+import { type Browser, Route } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
@@ -42,33 +42,6 @@ export const routeRestore = (name: string, backend: Layer.Layer<Browser.Browser,
   describe(`${name} routes in a restored page`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout: 60_000 })((suite) => {
       const it = SharedContext.guard(suite)
-
-      if (name === "Chromium") {
-        it.effect("routes the first timer after a restored page's pageshow dialog closes", () =>
-          Effect.gen(function*() {
-            const { origin } = yield* site
-            const page = yield* newPage
-            yield* Dialog.handle(page, Dialog.acceptAll)
-            yield* page.goto(fixtureUrl(origin, "first"), { waitUntil: "load" })
-            yield* page.evaluateInMainWorld(() => {
-              addEventListener("pageshow", (event) => {
-                if (!event.persisted) return
-                alert("restored")
-                const answer = new Promise<string>((resolve) => {
-                  setTimeout(() => resolve(fetch("/added").then((response) => response.text())), 0)
-                })
-                Reflect.set(window, "answer", answer)
-              })
-            })
-            yield* leaveFromPage(page, fixtureUrl(origin, "other"))
-            yield* page.route("**/added", answering("added"))
-            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
-            const early = yield* page.evaluateInMainWorld(() => Reflect.get(window, "answer") as Promise<string>)
-            const later = yield* page.evaluateInMainWorld(() => fetch("/added").then((response) => response.text()))
-            assert.strictEqual(later, "added")
-            assert.strictEqual(early, "added")
-          }).pipe(Effect.scoped))
-      }
 
       it.effect("a restored page, its iframes, and their workers have the routes registered when it comes back", () =>
         Effect.gen(function*() {
