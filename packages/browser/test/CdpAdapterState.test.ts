@@ -31714,6 +31714,42 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       ))
   }
 
+  it.live("does not list a worker under the next document when a resync spans its attach and the commit", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        restoredWorker(h)
+        yield* startLeaving(h)
+        // The page session holds the attach and detach while the tree read catches up to the next document.
+        h.trees.held = true
+        yield* resync(h)
+        yield* attachedAndDetached(h)
+        yield* commitNext(h)
+        const next = frameInfo("T1", "L2", `${url}next`)
+        h.trees.current = { frame: next }
+        yield* h.answerTree
+        h.trees.held = false
+        h.trees.current = tree()
+        yield* restorePage(h)
+        const first = askedForW(h)
+        // Go forward again. Only the first document owns W.
+        h.trees.current = { frame: next }
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "forward",
+          url: next.url,
+          navigationType: "historyDifferentDocument"
+        })
+        if (first.length > 0) yield* detach(h, "kept-W")
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Runtime.executionContextCreated", context(3, "T1"))
+        yield* h.emit("Page.frameNavigated", { frame: next, type: "BackForwardCacheRestore" })
+        yield* h.settle
+        assert.deepStrictEqual(h.ended().slice(-2), ["Restored", "Restored"])
+        assert.deepStrictEqual(askedForW(h).slice(first.length), [])
+        assert.strictEqual(listedWorkers(h), 0)
+      })
+    ))
+
   it.live("asks for no worker destroyed before its held-back attach is handled", () =>
     run((h) =>
       Effect.gen(function*() {
