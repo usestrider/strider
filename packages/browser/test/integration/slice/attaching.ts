@@ -268,7 +268,8 @@ export const attaching = (
             const { origin } = yield* site
             yield* tab.goto(fixtureUrl(origin, workerPage), { waitUntil: "load" })
             const ask = tab.evaluateInMainWorld(() => (Reflect.get(window, "ask") as () => Promise<number>)())
-            // The worker runs before its page is cached: Chromium can leave one that was still starting unanswering
+            // The worker has answered before its page is cached: one still starting then may never answer once the page is
+            // restored, with a clock or without
             yield* ask
             yield* tab.goto(fixtureUrl(origin, "<h1>Next</h1>"), { waitUntil: "load" })
             yield* tab.clock.install({ mode: "fixed", at: "2000-01-01T00:00:00Z" }, { workers })
