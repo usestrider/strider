@@ -6242,14 +6242,184 @@ register(function (self, n) {
             assert(outsideDocument._tag === "PageError")
             assert.deepInclude(
               outsideDocument.reason,
-              name === "Chromium"
-                ? { _tag: "InvalidInput", input: "area" }
-                : { _tag: "BackendFailure", kind: "Rejected", method: "browsingContext.captureScreenshot" }
+              { _tag: "InvalidInput", input: "area" }
             )
           }))
         }), timeout)
 
-      if (name === "Chromium") {
+      it.effect(
+        "gives a clip past the document's edges at the size asked for, with no page past them",
+        () =>
+          Effect.gen(function*() {
+            if (!(yield* supports("emulation.viewport"))) {
+              return
+            }
+            const { origin } = yield* site
+            const scales: Array<"device" | "css"> = (yield* supports("screenshot.cssScale"))
+              ? ["device", "css"]
+              : ["device"]
+            const green = [30, 170, 90, 255]
+            const blue = [20, 70, 180, 255]
+            // Chromium paints the page's background past the document, and the others leave it transparent
+            const none = name === "Chromium" ? [255, 255, 255, 255] : [0, 0, 0, 0]
+            for (const scale of scales) {
+              yield* Effect.scoped(Effect.gen(function*() {
+                const context = yield* Browser.newContext({
+                  emulation: {
+                    viewport: { width: 500, height: 500, deviceScaleFactor: scale === "css" ? 2 : 1, mobile: false }
+                  }
+                })
+                const page = yield* context.newPage
+                yield* page.goto(
+                  fixtureUrl(
+                    origin,
+                    `<!DOCTYPE html><style>html { scrollbar-width: none } body { margin: 0; height: 600px; background: white }
+                    #fill { position: absolute; inset: 0 0 auto 0; height: 600px; background: rgb(30,170,90) }
+                    #hanging { position: absolute; left: -30px; top: 100px; width: 60px; height: 20px;
+                      background: rgb(20,70,180) }</style><div id="fill"></div><div id="hanging"></div>`
+                  ),
+                  { waitUntil: "load" }
+                )
+                const check = (
+                  image: Uint8Array,
+                  width: number,
+                  height: number,
+                  points: ReadonlyArray<readonly [number, number, ReadonlyArray<number>]>
+                ) => {
+                  assert.deepStrictEqual(pngSize(image), { width, height }, scale)
+                  for (const [x, y, color] of points) {
+                    assert.deepStrictEqual(
+                      pngRegion(image, { x, y, width: 1, height: 1 }),
+                      [color],
+                      `${scale} ${width}x${height} at ${x},${y}`
+                    )
+                  }
+                }
+                const clip = (x: number, y: number, width: number, height: number) =>
+                  page.screenshot({ area: { clip: cssRect({ x, y, width, height }) }, scale })
+                check(yield* clip(450, 550, 100, 100), 100, 100, [
+                  [49, 49, green],
+                  [50, 10, none],
+                  [10, 50, none],
+                  [99, 99, none]
+                ])
+                check(yield* clip(1000, 1000, 20, 10), 20, 10, [[0, 0, none], [19, 9, none]])
+                // Chromium gives another part of the page where a clip starts left of it, so only the sizes are compared
+                const left = yield* clip(-50, 10, 100, 10)
+                const hanging = yield* page.screenshot({ area: { element: page.locator("#hanging") }, scale })
+                check(left, 100, 10, name === "Chromium" ? [] : [[49, 5, none], [50, 5, green]])
+                // WebKit draws what the page puts left of its origin, which Firefox can't capture
+                const offPage = name === "WebKit" ? blue : none
+                check(
+                  hanging,
+                  60,
+                  20,
+                  name === "Chromium" ? [] : [[29, 10, offPage], [30, 10, blue], [59, 10, blue]]
+                )
+              }))
+            }
+          }),
+        timeout
+      )
+
+      it.effect("keeps an element whose bottom is the document's last row at its size", () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          yield* Effect.scoped(Effect.gen(function*() {
+            const page = yield* SharedContext.newPage
+            const sizes: Array<{ width: number; height: number }> = []
+            // The document is 599.6 and 600.4 pixels tall, both a scroll height of 600
+            for (const height of [30, 30.8]) {
+              yield* page.goto(
+                fixtureUrl(
+                  origin,
+                  `<!DOCTYPE html><style>body { margin: 0 }</style><div style="height:569.6px"></div>` +
+                    `<div id="last" style="width:40px;height:${height}px;background:blue"></div>`
+                ),
+                { waitUntil: "load" }
+              )
+              sizes.push(pngSize(yield* page.screenshot({ area: { element: page.locator("#last") } })))
+            }
+            const ratio = yield* page.evaluateInMainWorld(() => devicePixelRatio)
+            assert.deepStrictEqual(sizes, [
+              { width: 40 * ratio, height: 31 * ratio },
+              { width: 40 * ratio, height: 32 * ratio }
+            ])
+          }))
+        }), timeout)
+
+      // Firefox alone has Strider complete an image past the document's edge, so these are its rules
+      if (name === "Firefox") {
+        it.effect(
+          "completes a JPEG past the document's edge, and rounds and refuses as Firefox does",
+          () =>
+            Effect.gen(function*() {
+              yield* Effect.scoped(Effect.gen(function*() {
+                const context = yield* Browser.newContext({
+                  emulation: { viewport: { width: 500, height: 500, deviceScaleFactor: 1.5, mobile: false } }
+                })
+                const page = yield* context.newPage
+                yield* page.setContent(
+                  `<!DOCTYPE html><style>html { scrollbar-width: none } body { margin: 0 }
+                  div { width: 100vw; height: 600px; background: rgb(20,70,180) }</style><div></div>`
+                )
+                const clip = (x: number, y: number, width: number, height: number) =>
+                  page.screenshot({ area: { clip: cssRect({ x, y, width, height }) } })
+
+                const jpeg = yield* page.screenshot({
+                  area: { clip: cssRect({ x: 450, y: 10, width: 100, height: 20 }) },
+                  format: "jpeg",
+                  quality: 90
+                })
+                assert.deepStrictEqual(Array.from(jpeg.subarray(0, 3)), [255, 216, 255])
+                const seen = yield* page.evaluateInMainWorld(async (data: string) => {
+                  const image = await createImageBitmap(await (await fetch("data:image/jpeg;base64," + data)).blob())
+                  const context = new OffscreenCanvas(image.width, image.height).getContext("2d")!
+                  context.drawImage(image, 0, 0)
+                  const at = (x: number) => Array.from(context.getImageData(x, 15, 1, 1).data)
+                  return { width: image.width, height: image.height, inside: at(30), outside: at(120) }
+                }, Buffer.from(jpeg).toString("base64"))
+                assert.deepStrictEqual([seen.width, seen.height], [150, 30])
+                // JPEG's loss moves each channel a little
+                assert.isBelow(Math.abs(seen.inside[2]! - 180), 8)
+                assert.isBelow(Math.max(...seen.outside.slice(0, 3)), 8)
+
+                assert.deepStrictEqual(
+                  pngSize(yield* clip(495, 10, 10.75, 11.5)),
+                  pngSize(yield* clip(10, 10, 10.75, 11.5)),
+                  "rounded as a clip Firefox takes whole"
+                )
+
+                // Only the left edge is off the page. Rounding its offset and truncating the part independently
+                // can leave an extra transparent column on the right.
+                yield* page.evaluateInMainWorld(() => scrollTo(0, 100))
+                const left = yield* clip(-1.5, 220, 6, 8)
+                assert.deepStrictEqual(pngSize(left), { width: 9, height: 12 })
+                assert.deepStrictEqual(pngRegion(left, { x: 8, y: 1, width: 1, height: 1 }), [[20, 70, 180, 255]])
+
+                // At CSS scale the same clip shows the same gap, and no column after the part
+                const cssLeft = yield* page.screenshot({
+                  area: { clip: cssRect({ x: -1.25, y: 220, width: 6, height: 8 }) },
+                  scale: "css"
+                })
+                assert.deepStrictEqual(pngSize(cssLeft), { width: 6, height: 8 })
+                assert.deepStrictEqual(pngRegion(cssLeft, { x: 0, y: 1, width: 1, height: 1 }), [[0, 0, 0, 0]])
+                assert.deepStrictEqual(pngRegion(cssLeft, { x: 5, y: 1, width: 1, height: 1 }), [[20, 70, 180, 255]])
+
+                // Past the side Firefox takes, and within it but past what a canvas holds
+                for (const [width, height] of [[70_000, 10], [40_000, 40_000]] as const) {
+                  const error = yield* Effect.flip(clip(-10, 0, width, height))
+                  assert(error._tag === "PageError")
+                  assert.deepInclude(error.reason, { _tag: "InvalidInput", input: "area" })
+                }
+              }))
+            }),
+          timeout
+        )
+      }
+
+      // Stock WebKit doesn't take these sizes' rules: it captures device pixels alone
+      if (name === "Chromium" || name === "Firefox") {
         it.effect("captures a subpixel clip at the viewport edge at device scale", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
@@ -6280,6 +6450,19 @@ register(function (self, n) {
                   Array.from({ length: height }, () => [20, 70, 180, 255])
                 )
 
+                if (deviceScaleFactor === 2 && name === "Firefox") {
+                  // Half a device pixel of this clip's height is on the page, which the image keeps as one row
+                  const edge = yield* page.screenshot({
+                    area: { clip: cssRect({ x: 10, y: 299.75, width: 10, height: 40 }) }
+                  })
+                  assert.deepStrictEqual(pngSize(edge), { width: 20, height: 80 })
+                  const column = pngRegion(edge, { x: 0, y: 0, width: 1, height: 80 })
+                  assert.strictEqual(
+                    column.filter((pixel) => pixel[3] === 255).length,
+                    1
+                  )
+                }
+
                 if (deviceScaleFactor === 2) {
                   // This subpixel width already produces one device pixel without enlargement.
                   const visible = yield* page.screenshot({
@@ -6308,7 +6491,7 @@ register(function (self, n) {
           }), timeout)
       }
 
-      if (name === "Chromium") {
+      if (name === "Chromium" || name === "Firefox") {
         it.effect("keeps a whole-pixel clip's size where it extends past the viewport", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
