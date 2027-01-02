@@ -497,15 +497,23 @@ const askPage = (state: State, navigable: NavigableEntry) =>
     Effect.tap(() => Effect.suspend(() => state.root().drainObserved))
   )
 
-/** Whether the tab's document has lost its main realm, as one the tab has left does. */
+/**
+ * Whether the tab can be leaving its document, once a new main realm waits. Firefox gives a window a new realm and
+ * keeps its document only while the tab is in its first `about:blank`, as after a download: there the document is left
+ * only once its main realm has ended. Any other tab's new realm is another document's, though the old realm's end can
+ * be reported after the new one has answered, so it isn't waited for. A tab connected to elsewhere than at
+ * `about:blank` has a history that wasn't seen.
+ */
 const mainLeft = (navigable: NavigableEntry) =>
-  !Array.from(navigable.document?.realms ?? []).some((each) => each.world._tag === "Main" && !each.ended)
+  navigable.past.size > 0 || navigable.document?.url.split("#")[0] !== "about:blank" ||
+  !Array.from(navigable.document.realms).some((each) => each.world._tag === "Main" && !each.ended)
 
 /**
- * Ends an interrupted navigation: superseded by the one that started after it, or else failed. With the old main realm
- * gone, a restore the page started may be what overtook it, and the page answers an evaluation before the restored
- * realm says so, so a restore check under way for the navigation is waited for first (`watchForRestore`). With the
- * old realm alive nothing is waited for: a window given a new realm, as after a download, keeps it.
+ * Ends an interrupted navigation: superseded by the one that started after it, or else failed. A restore the page
+ * started may be what overtook it, and the page answers an evaluation before the restored realm says so, so a restore
+ * check under way for the navigation is waited for first (`watchForRestore`), whether or not the old main realm has
+ * been reported ended. In the first `about:blank`, with its main realm alive, nothing is waited for: a window given a
+ * new realm, as after a download, keeps its document (`mainLeft`).
  */
 const endInterrupted = (state: State, navigation: NavigationEntry, evidence: string): void => {
   const { navigable } = navigation
@@ -1317,7 +1325,9 @@ const stringOf = (value: Script.RemoteValue | undefined) => value?.type === "str
  * Watches a cross-document navigation the page's own frame started for being a restore from the back/forward cache,
  * which the page does with `history.back()` and the like. Firefox reports a start and a new main realm, and no commit.
  * So does a new page, until its commit, which comes before the new realm answers. What answers with a complete
- * document and no commit was restored, once the document left has lost its main realm. The `about:blank` Firefox shows
+ * document and no commit was restored, where the tab can be leaving its document (`mainLeft`). It is asked in Strider's
+ * world: Firefox records promise stacks from a realm's first evaluation, so one in the page's own world would change
+ * what a loading page sees. The `about:blank` Firefox shows
  * for a moment before many new pages answers so too, as does a new `about:blank` before its commit: one counts as
  * restored only where the navigation was announced at it, after the page left an earlier document, and it is older than
  * the navigation.
@@ -1330,23 +1340,6 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
   const valid = (realm: RealmEntry) =>
     navigable.restoring === restoration && !navigable.removed && !realm.ended &&
     navigable.pendingRealms.includes(realm) && inFlight() !== undefined
-  /** When the window's document was made, asked in Strider's world: a page clock replaces the page's own time. */
-  const timeOrigin = (realm: RealmEntry) =>
-    state.send(Script.evaluate({
-      expression: "performance.timeOrigin",
-      target: {
-        context: navigable.bidi as BrowsingContext.BrowsingContext,
-        sandbox: WorldNames.wire(state.worlds, "__strider_utility__")
-      },
-      awaitPromise: false
-    })).pipe(
-      Effect.map((result) =>
-        valid(realm) && result.type === "success" && result.result.type === "number"
-          ? Number(result.result.value)
-          : undefined
-      ),
-      Effect.orElseSucceed(() => undefined)
-    )
   const ask = Effect.fnUntraced(function*(realm: RealmEntry) {
     if (!valid(realm)) return
     // Addressed to the context: Firefox 158 fails to find the realm by its id while its window is still coming
@@ -1354,29 +1347,36 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
       state,
       realm,
       Script.evaluate({
-        expression: "[location.href, document.readyState]",
-        target: { context: navigable.bidi as BrowsingContext.BrowsingContext },
+        // The time the document was made is its own: a page clock replaces only the page's world's
+        expression: "[location.href, document.readyState, performance.timeOrigin]",
+        target: {
+          context: navigable.bidi as BrowsingContext.BrowsingContext,
+          sandbox: WorldNames.wire(state.worlds, "__strider_utility__")
+        },
         awaitPromise: false
       }),
       () => valid(realm)
     ).pipe(Effect.orElseSucceed(() => undefined))
-    if (result?.type !== "success" || result.realm !== realm.bidi || result.result.type !== "array") return
-    const [href, readyState] = result.result.value ?? []
+    if (result?.type !== "success" || result.result.type !== "array") return
+    const [href, readyState, timeOrigin] = result.result.value ?? []
     const url = stringOf(href)
     if (url === undefined || stringOf(readyState) !== "complete") return
     // A new `about:blank`'s time can read a few milliseconds before the start, and a restored one's much more
-    const origin = url === "about:blank" && navigable.past.size > 0 ? yield* timeOrigin(realm) : undefined
+    const origin = timeOrigin?.type === "number" ? Number(timeOrigin.value) : undefined
     const restored = () => {
       const entry = inFlight()
+      // Strider's world in the waiting window is what answered, rather than in the one being left
+      const answering = state.realms.get(result.realm)
+      if (answering === undefined || !navigable.pendingRealms.includes(answering)) return undefined
       // A window given a new realm, as after a download, keeps its old one
       if (!valid(realm) || entry === undefined || !mainLeft(navigable)) return undefined
       if (url !== "about:blank") return entry
-      const older = origin !== undefined && origin < Math.min(...entry.starts.values()) - 50
+      const older = navigable.past.size > 0 && origin !== undefined && origin < Math.min(...entry.starts.values()) - 50
       return older && Kit.normalize(entry.url) === url ? entry : undefined
     }
     // The reply bypasses the fold worker: a commit received before it is folded first
     yield* state.root().drainObserved
-    // The old document's realm can end after the new one has answered
+    // In the first `about:blank`, the old realm's end is what tells a restore apart
     yield* state.buffer.waitFor(() => !valid(realm) || mainLeft(navigable) ? true : undefined)
     let found = false
     yield* state.buffer.run(() => {
