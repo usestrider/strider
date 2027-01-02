@@ -3419,6 +3419,9 @@ const declaredScript = (command: Sent) =>
   !String(command.params?.worldName).startsWith("__strider_utility__")
 
 const metrics = {
+  // The deprecated fields, in device pixels, which Strider reads the scrollable area's edge from
+  layoutViewport: { pageX: 10, pageY: 20, clientWidth: 800, clientHeight: 600 },
+  visualViewport: { offsetX: 0, offsetY: 0, pageX: 10, pageY: 20, clientWidth: 800, clientHeight: 600, scale: 1 },
   cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 },
   cssVisualViewport: {
     offsetX: 0,
@@ -5729,6 +5732,262 @@ describe("Chromium screenshot viewport containment", () => {
         assert.strictEqual(capture.params?.captureBeyondViewport, beyond)
         yield* replyCapture(h.browser, capture)
         yield* Fiber.join(pending)
+      }).pipe(onTestClock))
+  }
+
+  // Replies in which the scrollable area starts left of, or above, the page's origin
+  const scrolled = (options: {
+    readonly layout: readonly [number, number]
+    readonly visual: readonly [number, number]
+    readonly offset?: readonly [number, number]
+    readonly size?: readonly [number, number]
+    readonly deviceWidth?: number
+  }) => {
+    const [width, height] = options.size ?? [800, 600]
+    const [offsetX, offsetY] = options.offset ?? [0, 0]
+    const [pageX, pageY] = options.visual
+    return {
+      ...metrics,
+      layoutViewport: { ...metrics.layoutViewport, pageX: options.layout[0], pageY: options.layout[1] },
+      visualViewport: { ...metrics.visualViewport, clientWidth: options.deviceWidth ?? width },
+      cssVisualViewport: { offsetX, offsetY, pageX, pageY, clientWidth: width, clientHeight: height, scale: 1 }
+    }
+  }
+  const rightToLeft = scrolled({ layout: [200, 0], visual: [0, 0] })
+  const clip = { x: 450, y: 605, width: 100, height: 10 }
+
+  for (
+    const [name, reply, options, sent] of [
+      [
+        "a right-to-left page at a device pixel ratio of 1.5",
+        scrolled({ layout: [119, 0], visual: [-120.66667, 0], size: [500, 500], deviceWidth: 750 }),
+        { clip },
+        { ...clip, x: 650, scale: 1 }
+      ],
+      [
+        "a left-to-right page at a fractional scroll and a device pixel ratio of 1.5",
+        scrolled({ layout: [50, 0], visual: [33.33333, 0], size: [500, 500], deviceWidth: 750 }),
+        { clip },
+        { ...clip, scale: 1 }
+      ],
+      [
+        // Chromium 155 at a real ratio of 1.5. The two viewport widths give a little more than 2/3 CSS px per
+        // device pixel. At this scroll distance the error is large enough to change the whole pixel we floor to.
+        "a left-to-right page scrolled far down at a device pixel ratio of 1.5",
+        scrolled({
+          layout: [0, 750000],
+          visual: [0, 500000],
+          size: [498.66668701171875, 293.3333435058594],
+          deviceWidth: 748
+        }),
+        { clip },
+        { ...clip, scale: 1 }
+      ],
+      [
+        // Here the visual viewport, which isn't floored, is half a device pixel past the layout viewport
+        "a left-to-right page scrolled far down at a device pixel ratio of 1.25",
+        scrolled({ layout: [0, 12499352], visual: [0, 9999482], size: [488, 500], deviceWidth: 610 }),
+        { clip },
+        { ...clip, scale: 1 }
+      ],
+      [
+        // Under Chromium's fractional scroll offsets, which the raw layout viewport floors
+        "a left-to-right page at a fractional scroll",
+        scrolled({ layout: [33, 40], visual: [33.7, 40.7], size: [500, 500] }),
+        { clip },
+        { ...clip, scale: 1 }
+      ],
+      [
+        // Snapping can leave a right-to-left page a device pixel past its origin
+        "a right-to-left page scrolled a pixel past its origin",
+        scrolled({ layout: [400, 0], visual: [1, 0], size: [500, 500] }),
+        { clip },
+        { ...clip, x: 849, scale: 1 }
+      ],
+      [
+        "a pinch-zoomed page with a visual offset",
+        scrolled({ layout: [100, 40], visual: [-80, 70], offset: [20, 30], size: [400, 300] }),
+        { clip },
+        { ...clip, x: 650, scale: 1 }
+      ],
+      [
+        "a CSS-scale viewport capture",
+        rightToLeft,
+        { scale: "css" as const },
+        { x: 200, y: 0, width: 800, height: 600, scale: 0.5 }
+      ],
+      ["a full page", rightToLeft, { fullPage: true }, { x: 0, y: 0, width: 900, height: 1800, scale: 1 }],
+      [
+        "a subpixel clip left of the page's origin",
+        rightToLeft,
+        { clip: { x: -100.25, y: 20, width: 0.2, height: 10 } },
+        { x: 99.75, y: 20, width: 0.5, height: 10, scale: 1 }
+      ]
+    ] as const
+  ) {
+    it.effect(`measures the clip from the scrollable area's edge on ${name}`, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders(true)
+        const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+        assert(ready._tag === "PageReady")
+        const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+          format: "png",
+          quality: Option.none(),
+          fullPage: "fullPage" in options,
+          scale: "scale" in options ? options.scale : "device",
+          omitBackground: false,
+          clipScale: 1,
+          clip: "clip" in options ? Option.some(options.clip) : Option.none()
+        }))
+        const layout = yield* Queue.take(h.preparation)
+        yield* h.browser.receive({ id: layout.id, sessionId: layout.sessionId, result: reply })
+        if (!("fullPage" in options)) yield* replyScreenshotGeometry(h)
+        const capture = yield* Queue.take(h.captures)
+        assert.deepStrictEqual(capture.params?.clip, sent)
+        yield* replyCapture(h.browser, capture)
+        yield* Fiber.join(pending)
+      }).pipe(onTestClock))
+  }
+
+  // Chromium 155 at a ratio of 1.5 reports a rounded CSS viewport width. Over 15 million device pixels
+  // the error in the width ratio alone can move the start of a clip by a device pixel, which is the accepted limit.
+  const wide = (layoutX: number, visualX: number) => ({
+    ...scrolled({
+      layout: [layoutX, 0],
+      visual: [visualX, 0],
+      size: [498.66668701171875, 278],
+      deviceWidth: 748
+    }),
+    cssContentSize: { x: 0, y: 0, width: 10000499, height: 700 }
+  })
+  for (
+    const [name, reply, x, width, expected, within] of [
+      [
+        "keeps one device pixel of right-to-left overflow when scrolled all the way left",
+        scrolled({
+          layout: [0, 0],
+          visual: [-0.800000011920929, 0],
+          size: [622.4000244140625, 375.20001220703125],
+          deviceWidth: 778
+        }),
+        0,
+        24,
+        0.8,
+        0.000001
+      ],
+      // 0.67 CSS px is one device pixel
+      [
+        "is at most a device pixel off at the left edge of a very wide right-to-left page before scrolling",
+        wide(15000000, 0),
+        -10000000,
+        40,
+        0,
+        0.67
+      ],
+      [
+        "is at most a device pixel off at the left edge of a very wide right-to-left page after scrolling",
+        wide(0, -10000000),
+        -10000000,
+        40,
+        0,
+        0.67
+      ]
+    ] as const
+  ) {
+    it.effect(name, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders(true)
+        const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+        assert(ready._tag === "PageReady")
+        const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+          format: "png",
+          quality: Option.none(),
+          fullPage: false,
+          scale: "device",
+          omitBackground: false,
+          clipScale: 1,
+          clip: Option.some({ x, y: 0, width, height: 8 })
+        }))
+        const layout = yield* Queue.take(h.preparation)
+        yield* h.browser.receive({
+          id: layout.id,
+          sessionId: layout.sessionId,
+          result: reply
+        })
+        yield* replyScreenshotGeometry(h)
+        const capture = yield* Queue.take(h.captures)
+        const sent = capture.params?.clip as { readonly x: number }
+        assert.approximately(sent.x, expected, within)
+        yield* replyCapture(h.browser, capture)
+        yield* Fiber.join(pending)
+      }).pipe(onTestClock))
+  }
+
+  // CSS positions are 32-bit floats, so the farther a page is scrolled, the more device pixels they are off by
+  it.effect("measures a long way from the scrollable area's edge at a device pixel ratio of 1.1", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders(true)
+      const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+      assert(ready._tag === "PageReady")
+      const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+        format: "png",
+        quality: Option.none(),
+        fullPage: false,
+        scale: "device",
+        omitBackground: false,
+        clipScale: 1,
+        clip: Option.some(clip)
+      }))
+      const layout = yield* Queue.take(h.preparation)
+      yield* h.browser.receive({
+        id: layout.id,
+        sessionId: layout.sessionId,
+        result: scrolled({
+          layout: [0, 412433],
+          visual: [0, -1624560.875],
+          size: [484.5454406738281, 500],
+          deviceWidth: 533
+        })
+      })
+      yield* replyScreenshotGeometry(h)
+      const capture = yield* Queue.take(h.captures)
+      // 2199450 device pixels
+      const sent = capture.params?.clip as { readonly y: number }
+      assert.approximately(sent.y, clip.y + 1999499.94, 0.1)
+      yield* replyCapture(h.browser, capture)
+      yield* Fiber.join(pending)
+    }).pipe(onTestClock))
+
+  // A Chromium that no longer sends the deprecated fields
+  const { layoutViewport: _layout, visualViewport: _visual, ...undeprecated } = metrics
+  for (const clipped of [false, true]) {
+    it.effect(`${clipped ? "fails a clip" : "captures the viewport"} without the deprecated layout metrics`, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders(true)
+        const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+        assert(ready._tag === "PageReady")
+        const pending = yield* Effect.forkScoped(h.connection.screenshot(ready.page, {
+          format: "png",
+          quality: Option.none(),
+          fullPage: false,
+          scale: "device",
+          omitBackground: false,
+          clipScale: 1,
+          clip: clipped ? Option.some({ x: 10, y: 20, width: 40, height: 30 }) : Option.none()
+        }))
+        const layout = yield* Queue.take(h.preparation)
+        yield* h.browser.receive({ id: layout.id, sessionId: layout.sessionId, result: undeprecated })
+        if (!clipped) {
+          const capture = yield* Queue.take(h.captures)
+          assert.isUndefined(capture.params?.clip)
+          yield* replyCapture(h.browser, capture)
+          assert.deepStrictEqual(Array.from(yield* Fiber.join(pending)), [0])
+          return
+        }
+        const error = yield* Effect.flip(Fiber.join(pending))
+        assert.include(error.message, "Page.getLayoutMetrics")
+        assert.include(error.message, "the deprecated layoutViewport and visualViewport")
+        assert.strictEqual(yield* Queue.size(h.captures), 0)
       }).pipe(onTestClock))
   }
 
