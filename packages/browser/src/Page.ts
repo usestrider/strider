@@ -1045,6 +1045,12 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
    * dialog is open, they are listed once it is handled. On Firefox, those an iframe started can be listed shortly
    * after the traversal returns.
    *
+   * On Chromium, a dedicated worker that was still starting as its page was left can be listed shortly after the
+   * traversal returns, or can stay stuck: it then answers nothing, and isn't listed. A warning names a worker that
+   * hasn't started 5 seconds after the restore; it can miss one, or name one that the page before started as it was
+   * left. If a worker of this page doesn't answer, and its script isn't still loading, `page.reload` starts it again.
+   * To avoid both, wait for the worker's first message before leaving the page.
+   *
    * On Chromium, a page that was already open and running when Strider attached to it, as on connecting, lists the
    * workers it had once they have run a task and answered their setup, and this waits until then. Workers of documents
    * in the back/forward cache aren't listed. A page, or a cross-site iframe,
@@ -1593,6 +1599,12 @@ export interface Page extends ReadonlyPage {
    * dialog is open, they are listed once it is handled. On Firefox, those an iframe started can be listed shortly
    * after the traversal returns.
    *
+   * On Chromium, a dedicated worker that was still starting as its page was left can be listed shortly after the
+   * traversal returns, or can stay stuck: it then answers nothing, and isn't listed. A warning names a worker that
+   * hasn't started 5 seconds after the restore; it can miss one, or name one that the page before started as it was
+   * left. If a worker of this page doesn't answer, and its script isn't still loading, `page.reload` starts it again.
+   * To avoid both, wait for the worker's first message before leaving the page.
+   *
    * On Chromium, a page that was already open and running when Strider attached to it, as on connecting, lists the
    * workers it had once they have run a task and answered their setup, and this waits until then. Workers of documents
    * in the back/forward cache aren't listed. A page, or a cross-site iframe,
@@ -1756,6 +1768,10 @@ export interface Page extends ReadonlyPage {
    * On Chromium, it first waits for Strider to finish attaching to the cross-site iframes of the page it goes
    * back to, and to their workers.
    *
+   * On Chromium, a dedicated worker that was still starting as a page was left can stay stuck once the page is
+   * restored. The call doesn't wait to find out: 5 seconds after the restore, a warning can name a worker that hasn't
+   * started. To avoid it, wait for the worker's first message before leaving the page.
+   *
    * **Example** (Going back to the cart)
    *
    * ```ts import.meta.vitest
@@ -1799,6 +1815,10 @@ export interface Page extends ReadonlyPage {
    *
    * On Chromium, it first waits for Strider to finish attaching to the cross-site iframes of the page it goes
    * forward to, and to their workers.
+   *
+   * On Chromium, a dedicated worker that was still starting as a page was left can stay stuck once the page is
+   * restored. The call doesn't wait to find out: 5 seconds after the restore, a warning can name a worker that hasn't
+   * started. To avoid it, wait for the worker's first message before leaving the page.
    *
    * **Example** (Returning after going back)
    *

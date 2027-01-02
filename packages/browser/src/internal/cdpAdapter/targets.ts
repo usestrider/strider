@@ -70,6 +70,7 @@ import { documentOpened, furtherThan, mayMissExtraInfo, releaseHeld, reportReadi
 import {
   type AttachedReadiness,
   autoAttachLock,
+  awaitingTree,
   closingOf,
   closingReason,
   ContextEntry,
@@ -229,6 +230,23 @@ const hasUnfinishedRequests = (state: State, targetId: string) => {
   return false
 }
 
+/**
+ * The page, document, and frame a new worker was started in: those of the worker that started it, or else of the frame
+ * `parentFrameId` names, as `parentId` is the page's target for a same-site iframe's worker too. The document is the
+ * page's, which a frame's worker is cached and restored with. Unknown for a frame the page no longer has, as one of a
+ * document it has left.
+ */
+const startedIn = (state: State, { parentId, parentFrameId }: Target.TargetInfo) => {
+  const worker = parentId === undefined ? undefined : state.discovered.get(parentId)
+  if (worker?.type === "worker") return worker.startedIn
+  if (parentFrameId === undefined) return undefined
+  const page = state.frames.get(parentFrameId)?.page
+  const loaderId = page === undefined ? undefined : state.navigables.get(page.id)?.document?.loaderId
+  return page === undefined || loaderId === undefined
+    ? undefined
+    : { page: page.id, loaderId, frameId: parentFrameId }
+}
+
 const attached = (
   state: State,
   parent: TargetEntry | undefined,
@@ -236,10 +254,15 @@ const attached = (
   received: number,
   held?: ProtocolClient.Session
 ) => {
+  const info = params.targetInfo
+  // Before any check of the session: a worker detached again by now was still released by the attach
+  if (info.type === "worker") {
+    const discovered = state.discovered.get(info.targetId)
+    if (discovered !== undefined) discovered.attached = true
+  }
   const key = params.sessionId as string as Protocol.SessionKey
   const session = held ?? state.control.session(key)
   if (session === undefined) return
-  const info = params.targetInfo
   const kind = targetKind(info.type)
   const parentPage = parent?.page
   // A side session the browser session attached to a page or frame already known (`attachSide` in `declare.ts`): no
@@ -1574,9 +1597,10 @@ const keepOutlived = (state: State, target: TargetEntry, heard: ReadonlyArray<De
     .sort((a, b) => a.received - b.received)
   const contextsAt = (received: number) =>
     new Map(created.flatMap((each) => each.received < received ? [[each.context.id, each.context] as const] : []))
-  const waits = () => page.restoring?.listed !== true && restorePending(state, page)
+  const waits = () => awaitingTree(state, page)
   const messages = heard.flatMap(({ outlived, received }): Array<Orphan> =>
     outlived === undefined ? [] : [{
+      of: target,
       received,
       contextId: undefined,
       uniqueId: undefined,
@@ -1961,7 +1985,9 @@ const behindFrames = (events: ReadonlyArray<Deferrable | Orphan>): ReadonlyArray
  * its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it. Those
  * attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
  * `unlisted` since the incoming document took over among them, contexts, and what the sessions kept for its cached
- * iframes heard are kept meanwhile, and folded in the order received once the tree's frames are listed. Of what an
+ * iframes heard are kept meanwhile, and folded in the order received once the tree's frames are listed. So are the
+ * contexts and messages of frames that move to a process of their own meanwhile, on sessions of their own, with which
+ * the page's list orders them (`keeper`). Of what an
  * ended session of an iframe heard, only the last start of the iframe's own load of another document is folded, as that
  * of the move that ended the session, any earlier load being over. It folds only where that document hasn't committed
  * on that session, nor the iframe any document on another since. The rest was about documents that went with the
@@ -2786,7 +2812,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (targetInfo.type !== "worker" && targetInfo.type !== "iframe") return
       state.discovered.set(targetInfo.targetId, {
         type: targetInfo.type,
-        parent: targetInfo.parentId ?? targetInfo.parentFrameId
+        parent: targetInfo.parentId ?? targetInfo.parentFrameId,
+        startedIn: targetInfo.type === "worker" ? startedIn(state, targetInfo) : undefined,
+        attached: false,
+        warned: false
       })
     })
     // Discovery also ends native targets whose sessions ended earlier.
