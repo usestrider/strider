@@ -119,8 +119,8 @@ export const screenshot = Effect.fnUntraced(
     }
     // `null` where nothing of the clip is on the page. An empty image says that less than one device pixel of a side
     // is, or at CSS scale that the side is shorter than measured, so the page's size is read again and what it then has
-    // of the clip is asked for, widened. A document that grows between that request and the first doesn't change the
-    // image beyond it
+    // of the clip is asked for, widened. A widened side stays at the one pixel that read found, however the document
+    // grows; at device scale Firefox cuts any other side at the size the page has when it captures
     const sendClip = Effect.fnUntraced(function*(format: Adapter.ScreenshotOptions["format"]) {
       const request = (area = box, size = imageSize) =>
         send(format, area, size).pipe(
