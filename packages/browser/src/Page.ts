@@ -1339,10 +1339,10 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * with an image or an error. Preparation belongs to the original document too. Same-document changes and
    * canceled navigations do not invalidate capture. The first received native reply keeps its result across a
    * later replacement, even while decoding. An image that Strider completes on a canvas, past the document's edge on
-   * Firefox or left of the page on Chromium, is instead bound to its document until it is completed. On Chromium, once the capture was sent, the error returns only after
-   * an `omitBackground` capture's background is reset and the next screenshot of the page may start, as a
-   * screenshot that succeeds does. This does not cancel the browser's pending command or retry. A caller may
-   * explicitly capture again. In a controlled overlap on Chromium 155.0.8059.79, an immediate second capture
+   * Firefox or left of the page on Chromium, is instead bound to its document until it is completed. On Chromium,
+   * once the capture was sent, the error returns only after an `omitBackground` capture's background is reset and the
+   * next screenshot of the page may start, as a screenshot that succeeds does. This does not cancel the browser's
+   * pending command or retry. A caller may explicitly capture again. In a controlled overlap on Chromium 155.0.8059.79, an immediate second capture
    * returned replacement-document pixels at the requested viewport dimensions. Completion and unchanged
    * dimensions are not guaranteed for every invalidation. On a page that keeps replacing its document, most
    * captures fail this way. Stock WebKit, subframe replacement, and hangs without a main-document commit keep the
