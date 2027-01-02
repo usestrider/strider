@@ -27165,7 +27165,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     }
 
     /** What the page's session is told of a dedicated worker's script, whose request id is the worker's target id. */
-    const scriptRequest = (h: Harness, script: string) =>
+    const scriptRequest = (h: Harness, script: string, frameId = "T1") =>
       h.emit("Network.requestWillBeSent", {
         requestId: "W",
         loaderId: "",
@@ -27179,11 +27179,33 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         },
         timestamp: 1,
         wallTime: 1,
-        initiator: { type: "other", url: `${url}next` },
+        initiator: { type: "other", url: frameId === "T1" ? `${url}next` : new URL("/", script).href },
         redirectHasExtraInfo: false,
         type: "Script",
-        frameId: "T1"
+        frameId
       }).pipe(Effect.andThen(h.settle))
+
+    it.live("is warned about in a same-site iframe on another port", () =>
+      timed((h, pass) =>
+        Effect.gen(function*() {
+          const child = "https://page.test:8443/"
+          h.trees.current = tree(node("same", child))
+          yield* h.emit("Page.frameAttached", { frameId: "same", parentFrameId: "T1" })
+          yield* h.emit("Page.frameNavigated", {
+            frame: { ...frameInfo("same", "loader-same", child), parentId: "T1" },
+            type: "Navigation"
+          })
+          // Chromium names the page target and the frame that started the worker separately.
+          const worker = { ...info, attached: false, url: "", parentId: "T1", parentFrameId: "same" }
+          yield* h.announce(worker)
+          yield* scriptRequest(h, `${child}worker.js`, "same")
+          yield* leavePage(h)
+          yield* restorePage(h)
+          yield* pass(5_000)
+          assert.strictEqual(h.ended().at(-1), "Restored")
+          assert.deepStrictEqual(h.warnings, [warning(h)])
+        })
+      ))
 
     /**
      * Chromium can commit the next page before it reports the worker the old page's `pagehide` started. Both documents
