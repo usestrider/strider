@@ -188,6 +188,7 @@ export const pageTraversal = <R>(
         yield* Deferred.succeed(accept, undefined)
         yield* page.url.waitFor((url) => url === first).pipe(Deadline.within("5 seconds"))
         assert.strictEqual(yield* page.evaluate(() => location.href), first)
+        assert.strictEqual(yield* page.evaluateInMainWorld(() => location.href), first)
       })),
     timeout
   )
