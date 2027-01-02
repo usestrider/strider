@@ -27409,6 +27409,67 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  /** An iframe on a page with nothing to keep, which is then left, so nothing asks for a session on it. */
+  const leftAlone = Effect.fnUntraced(function*(h: Harness) {
+    yield* h.attachIframe("child", "T1")
+    yield* h.settle
+    yield* leave(h)
+    assert.deepStrictEqual(attaches(h), [])
+  })
+
+  it.live("goes back only once it has asked for a cached iframe left alone, and the iframe is listening", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.held = ["kept-child Runtime.enable"]
+        yield* leftAlone(h)
+        yield* back(h)
+        assert.deepStrictEqual(attaches(h).map((command) => [command.sessionId, command.params.targetId]), [
+          ["P", "child"]
+        ])
+        assert.isFalse(traversed(h))
+        yield* answerHeld(h, "kept-child")
+        assert.isTrue(traversed(h))
+        const methods = h.sent.map((command) => `${command.sessionId} ${command.method}`)
+        for (const method of ["kept-child Runtime.enable", "kept-child Log.enable"]) {
+          assert.include(methods, method)
+          assert.isBelow(methods.indexOf(method), methods.indexOf("P Page.navigateToHistoryEntry"))
+        }
+      })
+    ))
+
+  it.live("asks for no cached iframe of a document other than the one it goes back to", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        // The iframe's document is two entries back
+        h.history.urls = [url, `${url}between`, `${url}now`]
+        yield* leftAlone(h)
+        yield* back(h)
+        assert.isTrue(traversed(h))
+        assert.deepStrictEqual(attaches(h), [])
+      })
+    ))
+
+  it.live("goes back where the attach it asks for on a cached iframe is refused", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.attaching.mode = "refuse"
+        yield* leftAlone(h)
+        yield* back(h)
+        assert.lengthOf(attaches(h), 1)
+        assert.isTrue(traversed(h))
+      })
+    ))
+
+  it.live("asks once for a cached iframe already asked for as its page was left", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* cached(h)
+        yield* back(h)
+        assert.lengthOf(attaches(h), 1)
+        assert.isTrue(traversed(h))
+      })
+    ))
+
   it.live("hears a cached iframe's worker as its page is left a second time", () =>
     run((h) =>
       Effect.gen(function*() {
