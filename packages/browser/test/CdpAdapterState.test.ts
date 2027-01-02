@@ -28442,33 +28442,31 @@ describe("CDP frames of a page the back/forward cache restores", () => {
   const newContext = (contextId: number, frameId: string) => ({
     context: { ...context(contextId, frameId).context, uniqueId: `moved-${contextId}` }
   })
-  const movedSays = (h: Harness, sessionId: string, contextId: number) =>
-    Effect.gen(function*() {
-      yield* h.emit("Runtime.consoleAPICalled", consoleCall("new call", contextId, 2), sessionId)
-      const thrown = throwing(contextId, 3)
-      yield* h.emit("Runtime.exceptionThrown", thrown, sessionId)
-    })
+  const movedSays = Effect.fnUntraced(function*(h: Harness, sessionId: string, contextId: number) {
+    yield* h.emit("Runtime.consoleAPICalled", consoleCall("new call", contextId, 2), sessionId)
+    const thrown = throwing(contextId, 3)
+    yield* h.emit("Runtime.exceptionThrown", thrown, sessionId)
+  })
   /** The page left and restored, its nested iframe's old document having logged, and the iframe moved since. */
-  const nestedMoved = (h: Harness) =>
-    Effect.gen(function*() {
-      h.trees.held = true
-      h.trees.current = tree(node("same"))
-      yield* h.leaveAndReturn
-      yield* h.emit("Runtime.executionContextCreated", context(1, "nested"))
-      yield* h.emit("Runtime.consoleAPICalled", consoleCall("old", 1, 1))
-      yield* h.restore
-      yield* h.settle
-      yield* movingTo(h, "nested", "same")
-      yield* h.settle
-      // The parent isn't listed, so neither is the frame until the tree is read
-      yield* h.emit("Page.frameNavigated", {
-        frame: { ...frameInfo("nested", "L3", child), parentId: "same" },
-        type: "Navigation"
-      }, "nested")
-      // The id the old document's context has on the page's session
-      yield* h.emit("Runtime.executionContextCreated", newContext(1, "nested"), "nested")
-      yield* movedSays(h, "nested", 1)
-    })
+  const nestedMoved = Effect.fnUntraced(function*(h: Harness) {
+    h.trees.held = true
+    h.trees.current = tree(node("same"))
+    yield* h.leaveAndReturn
+    yield* h.emit("Runtime.executionContextCreated", context(1, "nested"))
+    yield* h.emit("Runtime.consoleAPICalled", consoleCall("old", 1, 1))
+    yield* h.restore
+    yield* h.settle
+    yield* movingTo(h, "nested", "same")
+    yield* h.settle
+    // The parent isn't listed, so neither is the frame until the tree is read
+    yield* h.emit("Page.frameNavigated", {
+      frame: { ...frameInfo("nested", "L3", child), parentId: "same" },
+      type: "Navigation"
+    }, "nested")
+    // The id the old document's context has on the page's session
+    yield* h.emit("Runtime.executionContextCreated", newContext(1, "nested"), "nested")
+    yield* movedSays(h, "nested", 1)
+  })
 
   it.live("reports once what a nested iframe's new session says before the frame tree is read", () =>
     run((h) =>
@@ -28498,6 +28496,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       run((h) =>
         Effect.gen(function*() {
           yield* nestedMoved(h)
+          yield* h.emit("Log.entryAdded", logEntry, "nested")
           if (ends === "contexts are cleared") {
             yield* h.emit("Runtime.executionContextsCleared", {}, "nested")
           } else if (ends === "context is destroyed") {
@@ -28510,28 +28509,29 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           }
           yield* h.settle
           yield* h.answerTree
-          assert.deepStrictEqual(saidSoFar(h).map(([text]) => text), ["old", "new call", "thrown"])
+          assert.deepStrictEqual(saidSoFar(h).map(([text]) => text), ["old", "new call", "thrown", "entry"])
+          const frames = saidSoFar(h).map(([, frame]) => frame)
+          assert.strictEqual(frames[3], frames[1])
           assert.strictEqual(realmsLeft(h), 0)
         })
       ))
   }
 
   /** The page left and restored, its iframe's old document having logged, and the iframe moved since. */
-  const ownMoved = (h: Harness) =>
-    Effect.gen(function*() {
-      h.trees.held = true
-      h.trees.current = tree()
-      yield* h.leaveAndReturn
-      yield* h.emit("Runtime.executionContextCreated", context(1, "child"))
-      yield* h.emit("Runtime.consoleAPICalled", consoleCall("old", 1, 1))
-      yield* h.restore
-      yield* h.settle
-      yield* movedTo(h)
-      yield* h.settle
-      yield* h.emit("Runtime.executionContextCreated", newContext(1, "child"), "child")
-      yield* movedSays(h, "child", 1)
-      yield* h.settle
-    })
+  const ownMoved = Effect.fnUntraced(function*(h: Harness) {
+    h.trees.held = true
+    h.trees.current = tree()
+    yield* h.leaveAndReturn
+    yield* h.emit("Runtime.executionContextCreated", context(1, "child"))
+    yield* h.emit("Runtime.consoleAPICalled", consoleCall("old", 1, 1))
+    yield* h.restore
+    yield* h.settle
+    yield* movedTo(h)
+    yield* h.settle
+    yield* h.emit("Runtime.executionContextCreated", newContext(1, "child"), "child")
+    yield* movedSays(h, "child", 1)
+    yield* h.settle
+  })
   const texts = (h: Harness) => saidSoFar(h).map(([text]) => text)
 
   it.live("reports what an iframe's new session says after the old document's, which waits for the frame tree", () =>

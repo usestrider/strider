@@ -35,6 +35,7 @@ import * as HostBridge from "./hostBridge.ts"
 import * as PendingWorkers from "./pendingWorkers.ts"
 import * as Responses from "./responses.ts"
 import {
+  awaitingTree,
   callReportedBefore,
   canRestore,
   closingOf,
@@ -50,6 +51,8 @@ import {
   frameOf,
   handOverEnded,
   type HeardContext,
+  keeper,
+  type Orphan,
   type PageEntry,
   placement,
   placementOf,
@@ -289,7 +292,8 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
   const document = frame?.document
   if (frame === undefined && auxData.frameId !== undefined && target.page !== undefined) {
     if (restorePending(state, target.page)) {
-      ;(target.orphans ??= []).push({
+      ;(keeper(target).orphans ??= []).push({
+        of: target,
         ...deferred(params, target.event, heldContextCreated),
         context: { id: context.id as number, frame: auxData.frameId, leftOut: false },
         contextId: context.id as number,
@@ -339,6 +343,8 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
  */
 function heldContextCreated(params: Runtime.ExecutionContextCreatedParams, event: Event): void {
   const auxData = params.context.auxData as { readonly frameId?: string } | undefined
+  // The context's session has ended since, and its contexts with it
+  if (event.target?.ended === true) return
   const document = frameOf(event.state, auxData?.frameId)?.document
   // The frame shows another session's document, so the context's own, which it replaced, is never listed
   if (document?.reportedBy !== undefined && document.reportedBy !== event.target) return
@@ -348,14 +354,16 @@ function heldContextCreated(params: Runtime.ExecutionContextCreatedParams, event
 /** The frame of a context the model didn't have the frame of, while its creation is kept. */
 const unlistedFrame = (target: TargetEntry, contextId: number): string | undefined =>
   // The last, as an id can be used again once its context has ended
-  target.orphans?.findLast((orphan) => orphan.context?.id === contextId)?.context?.frame
+  keeper(target).orphans?.findLast((orphan) => orphan.of === target && orphan.context?.id === contextId)?.context?.frame
 
 /**
  * Reports a console call, exception, or `Log` entry, or keeps it. One of a context whose frame isn't listed is kept on
  * any session. A page's session also keeps one that `waits`, and one behind a kept message, so that they are reported
- * in the order received. Another session's realm not yet reported holds its own.
+ * in the order received; while a restore is yet to read the page's frame tree, so does an out-of-process frame's, with
+ * one whose own frame isn't listed. Otherwise a session's realm not yet reported holds its own.
  */
 const say = (
+  state: State,
   target: TargetEntry,
   received: number,
   contextId: number | undefined,
@@ -363,10 +371,26 @@ const say = (
   report: () => void,
   takeRealm?: () => void
 ) => {
+  const queue = keeper(target)
+  const behind = () => queue.orphans?.some((orphan) => orphan.waits !== undefined) === true
+  // The page an out-of-process frame's message is ordered with, while its frame tree is awaited
+  const restored = target.kind === "iframe" && target.page !== undefined && awaitingTree(state, target.page)
+    ? target.page
+    : undefined
   const keeps = (contextId !== undefined && unlistedFrame(target, contextId) !== undefined) ||
-    (target.kind === "page" && (waits() || target.orphans?.some((orphan) => orphan.waits !== undefined) === true))
-  if (keeps) (target.orphans ??= []).push({ received, contextId, uniqueId: undefined, waits, takeRealm, fold: report })
-  else report()
+    (target.kind === "page" && (waits() || behind())) ||
+    (restored !== undefined && (target.frame === undefined || behind()))
+  if (!keeps) return report()
+  ;(queue.orphans ??= []).push({
+    of: target,
+    received,
+    contextId,
+    uniqueId: undefined,
+    // The tree lists the frames before an out-of-process frame's message is reported
+    waits: restored === undefined ? waits : () => awaitingTree(state, restored) || waits(),
+    takeRealm,
+    fold: report
+  })
 }
 
 /**
@@ -421,6 +445,18 @@ const heldEnd = (state: State, target: TargetEntry, uniqueId: string, end: Defer
   return !state.realmsByUnique.has(uniqueId)
 }
 
+/** Keeps the end of a context whose creation is kept, to end the context's realm in its turn. */
+const keepEnd = (creation: Orphan, event: Event): void => {
+  creation.over = true
+  const destroyed = { executionContextUniqueId: creation.uniqueId } as Runtime.ExecutionContextDestroyedParams
+  keeper(creation.of).orphans!.push({
+    of: creation.of,
+    ...deferred(destroyed, event, contextDestroyed),
+    contextId: creation.contextId,
+    uniqueId: undefined
+  })
+}
+
 function contextDestroyed(params: Runtime.ExecutionContextDestroyedParams, event: Event): void {
   const { state, target } = event
   if (target === undefined || params.executionContextUniqueId === undefined) return
@@ -431,15 +467,10 @@ function contextDestroyed(params: Runtime.ExecutionContextDestroyedParams, event
   }
   // A context whose creation is still kept may have logged, which takes its realm to report: its end is kept too, and
   // ends the realm in its turn
-  const kept = target.orphans?.find((orphan) => orphan.uniqueId === params.executionContextUniqueId)
-  if (kept !== undefined) {
-    target.orphans!.push({
-      ...deferred(params, event, contextDestroyed),
-      contextId: kept.contextId,
-      uniqueId: undefined
-    })
-    return
-  }
+  const kept = keeper(target).orphans?.find((orphan) =>
+    orphan.of === target && orphan.uniqueId === params.executionContextUniqueId
+  )
+  if (kept !== undefined) return keepEnd(kept, event)
   const realm = state.realmsByUnique.get(params.executionContextUniqueId)
   // Chromium destroys a closing page's realms before its session ends, and they end with the page
   if (realm !== undefined) removeRealm(state, realm, realmEnd(state, realm))
@@ -507,7 +538,7 @@ const calledInGoneContext = (params: Runtime.ConsoleAPICalledParams, event: Even
   const pendingRealm = () =>
     Array.from(state.realms.values()).findLast((realm) => realm.target === target && realm.pending)
   const waits = () => pendingRealm() !== undefined
-  say(target, event.received, undefined, waits, report)
+  say(state, target, event.received, undefined, waits, report)
 }
 
 /**
@@ -661,8 +692,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     // A worker's realm goes too: a service worker started again on its session clears it before its new one
     .on(Runtime.executionContextsCleared, (params, event) => {
       const { state, target } = event
-      // What is kept was said before this, and its realms go below
-      if (target !== undefined) dropUnlisted(target, true)
+      // What is kept was said before this, and its realms go below. An out-of-process frame's session keeps with its
+      // page's, which says more: only its own contexts end, each in its turn
+      if (target !== undefined && keeper(target) === target) dropUnlisted(target, true)
+      else if (target !== undefined) {
+        for (const each of Array.from(keeper(target).orphans ?? [])) {
+          if (each.of === target && each.uniqueId !== undefined && each.over !== true) keepEnd(each, event)
+        }
+      }
       // What Chromium keeps for the incoming document follows, which a cached iframe's session holds in order
       if (target?.cached === true) {
         const outlived = () => replaying(target)
@@ -781,7 +818,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       }
       const waits = () =>
         held !== undefined ? held.pending && !held.ended : unlistedFrame(target, contextId) !== undefined
-      say(target, event.received, contextId, waits, report, takeRealm)
+      say(state, target, event.received, contextId, waits, report, takeRealm)
     })
     // What the browser itself writes to the console, such as a CSP violation, a blocked or failed load, or a
     // deprecation. An entry names no execution context, so it belongs to its worker or else to its page
@@ -810,10 +847,12 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const report = () => {
         if (reportedBefore(target, "entry", entry.timestamp, entryId(entry), event.received)) return
         // An entry names no frame: it is its session's, an out-of-process frame's or else the page's main frame's
-        const frame = realm !== undefined ? undefined : target.frame?.id ?? page!.id
+        // A session that ended while its entry was kept has no frame of its own: the iframe's is listed by now
+        const own = target.frame ?? (target.kind === "iframe" ? state.frames.get(target.targetId) : undefined)
+        const frame = realm !== undefined ? undefined : own?.id ?? page!.id
         deliver(state, target, realm, entryFact(entry, realm, page?.id, frame, at))
       }
-      say(target, event.received, undefined, () => false, report)
+      say(state, target, event.received, undefined, () => false, report)
     })
     .on(Runtime.exceptionThrown, function thrownIn(params, event) {
       const { state, target } = event
@@ -854,7 +893,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         held !== undefined
           ? held.pending && !held.ended
           : contextId !== undefined && unlistedFrame(target, contextId) !== undefined
-      say(target, event.received, contextId, waits, report, takeRealm)
+      say(state, target, event.received, contextId, waits, report, takeRealm)
     })
 
 /**
