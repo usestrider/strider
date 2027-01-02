@@ -22428,3 +22428,253 @@ describe("BidiAdapter state: a restore while a goto waits after the page it repl
       yield* Fiber.interrupt(world.goto)
     }))
 })
+
+// Firefox 158's events can be read up to 40 ms after they happen, so an earlier load's start, and even its commit, can
+// follow a command of the same URL. The orders are Firefox's own, from its traces.
+describe("BidiAdapter state: a navigate command's start taken by URL alone", () => {
+  const url = "http://example.test/slow"
+  const other = "http://example.test/other"
+
+  const sendCommand = Effect.fnUntraced(function*(method: "reload" | "navigate", showing = url) {
+    const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+    const answer = yield* Deferred.make<string>()
+    let calls = 0
+    let order = 0
+    const command = Effect.suspend(() => {
+      const call = calls++
+      return Effect.flatMap(ProtocolClient.ReplyReceived, (received) =>
+        Effect.andThen(
+          Deferred.succeed(entered[call]!, undefined),
+          // The first of two is given up on by its caller
+          call === 0 && order < 0 ? Effect.never : Effect.map(Deferred.await(answer), (navigation) => {
+            received?.(++order)
+            return { navigation, url }
+          })
+        ))
+    })
+    const { facts, page, state } = yield* withPage({
+      "browsingContext.reload": command,
+      "browsingContext.navigate": command,
+      "script.evaluate": { type: "success", realm: "R2", result: { type: "number", value: 0 } }
+    })
+    const handlers = Evaluation.register(
+      Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+    )
+    const event = (name: string, params: unknown) => handlers.apply(name, params, { state, received: ++order })
+    const info = (navigation: string, millis: number, eventUrl = url) => ({
+      context: "C1",
+      navigation,
+      url: eventUrl,
+      timestamp: 1798661068000 + millis
+    })
+    const request = (navigation: string, millis: number) => ({
+      ...info(navigation, millis),
+      redirectCount: 0,
+      isBlocked: false,
+      request: { request: navigation, url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+    })
+    const response = { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
+    let realm = 1
+    const load = {
+      start: (navigation: string, millis: number, eventUrl = url) =>
+        event("browsingContext.navigationStarted", info(navigation, millis, eventUrl)),
+      request: (navigation: string, millis: number) =>
+        event("network.beforeRequestSent", request(navigation, millis)),
+      respond: (navigation: string, millis: number) => {
+        event("network.responseStarted", { ...request(navigation, millis), response })
+        event("network.responseCompleted", { ...request(navigation, millis), response })
+      },
+      abort: (navigation: string, millis: number) => {
+        event("browsingContext.navigationFailed", info(navigation, millis))
+        event("network.fetchError", { ...request(navigation, millis), errorText: "NS_BINDING_ABORTED" })
+      },
+      commit: (navigation: string, millis: number, eventUrl = url) => {
+        event("script.realmDestroyed", { realm: `R${realm}` })
+        realm++
+        event("script.realmCreated", {
+          type: "window",
+          context: "C1",
+          realm: `R${realm}`,
+          origin: "http://example.test"
+        })
+        event("browsingContext.navigationCommitted", info(navigation, millis, eventUrl))
+      },
+      ready: (name: "domContentLoaded" | "load", navigation: string, millis: number) =>
+        event(`browsingContext.${name}`, info(navigation, millis))
+    }
+    const run = method === "reload"
+      ? Navigation.reload(state, page.id, { ignoreCache: false })
+      : Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+    event("browsingContext.navigationCommitted", info("D", 0, showing))
+    let fiber: Fiber.Fiber<string, unknown>
+    let id = ""
+    const send = Effect.gen(function*() {
+      fiber = yield* Effect.forkChild(run)
+      yield* Deferred.await(entered[calls > 0 ? 1 : 0])
+      id = page.expected.list.at(-1)!.id
+    })
+    /** Sends a command and gives up on it, as a caller interrupting it does. */
+    const interrupted = (kind: "reload" | "navigate") =>
+      Effect.gen(function*() {
+        order = -1_000
+        const sent = yield* Effect.forkChild(
+          kind === "reload"
+            ? Navigation.reload(state, page.id, { ignoreCache: false })
+            : Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        )
+        yield* Deferred.await(entered[0])
+        yield* Fiber.interrupt(sent)
+        order = 0
+      })
+    const settle = Effect.gen(function*() {
+      for (let turn = 0; turn < 10; turn++) yield* state.buffer.flush
+    })
+    const reply = (navigation: string) =>
+      Effect.gen(function*() {
+        yield* Deferred.succeed(answer, navigation)
+        yield* Fiber.join(fiber)
+        yield* settle
+      })
+    const started = () =>
+      facts.filter((fact) => fact._tag === "NavigationStarted").map((fact): string => fact.navigation)
+    const ends = (navigation: string) =>
+      facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === navigation)
+        .map((fact) => fact.outcome)
+    /** The command ended once, on its own document and response; each earlier load once, under its own id. */
+    const ownDocument = (navigation: string) => {
+      assert.deepStrictEqual(ends(id), [{
+        _tag: "Committed",
+        document: page.document!.id,
+        response: Option.some(state.requests.get(navigation)!.hop)
+      }])
+      assert.strictEqual(started().filter((each) => each === id).length, 1)
+    }
+    const earlier = () => {
+      // The first is the one that showed the document the page starts on
+      const others = started().slice(1).filter((each) => each !== id)
+      assert.strictEqual(others.length, 1)
+      return ends(others[0]!)
+    }
+    return {
+      ...load,
+      send,
+      interrupted,
+      reply,
+      settle,
+      ownDocument,
+      earlier,
+      ends,
+      state,
+      page,
+      fiber: () => fiber,
+      id: () => id
+    }
+  })
+
+  type Command = Effect.Success<ReturnType<typeof sendCommand>>
+
+  /** The command's own load, from its start, with its reply read before or after its commit. */
+  const ownLoad = Effect.fnUntraced(function*(t: Command, reply: "before" | "after") {
+    t.start("B", 30)
+    t.request("B", 31)
+    // Firefox stamps this before the start it follows
+    t.ready("domContentLoaded", "B", 28)
+    t.respond("B", 70)
+    if (reply === "before") yield* t.reply("B")
+    t.commit("B", 74)
+    if (reply === "after") yield* t.reply("B")
+    t.ready("load", "B", 75)
+    yield* t.settle
+    t.ownDocument("B")
+  })
+
+  for (const reply of ["before", "after"] as const) {
+    for (const method of ["reload", "navigate"] as const) {
+      it.effect(`keeps a ${method} whose earlier load fails first, its reply read ${reply} the commit`, () =>
+        Effect.gen(function*() {
+          const t = yield* sendCommand(method)
+          yield* t.send
+          t.start("A", 10)
+          t.request("A", 11)
+          t.abort("A", 29)
+          yield* ownLoad(t, reply)
+          assert.deepStrictEqual(t.earlier(), [{ _tag: "Superseded", by: t.id() }])
+        }))
+    }
+
+    it.effect(`keeps a reload through an interrupted goto's late events, its reply read ${reply} the commit`, () =>
+      Effect.gen(function*() {
+        const t = yield* sendCommand("reload")
+        yield* t.interrupted("navigate")
+        yield* t.send
+        t.start("A", 10)
+        t.request("A", 11)
+        t.respond("A", 12)
+        t.abort("A", 13)
+        yield* ownLoad(t, reply)
+        assert.deepStrictEqual(t.earlier(), [{ _tag: "Superseded", by: t.id() }])
+      }))
+
+    for (const sender of ["an interrupted reload", "the page"] as const) {
+      it.effect(`keeps a reload when a load of ${sender} commits first, its reply read ${reply} its commit`, () =>
+        Effect.gen(function*() {
+          const t = yield* sendCommand("reload")
+          if (sender === "an interrupted reload") yield* t.interrupted("reload")
+          yield* t.send
+          t.start("A", 10)
+          t.request("A", 11)
+          t.respond("A", 12)
+          t.commit("A", 15)
+          const committed = t.page.document!.id
+          yield* t.settle
+          assert.deepStrictEqual(t.ends(t.id()), [])
+          yield* ownLoad(t, reply)
+          assert.deepStrictEqual(t.earlier(), [{
+            _tag: "Committed",
+            document: committed,
+            response: Option.some(t.state.requests.get("A")!.hop)
+          }])
+        }))
+    }
+
+    it.effect(`keeps a reload sent for another URL than the page's load then shows, reply ${reply} commit`, () =>
+      Effect.gen(function*() {
+        const t = yield* sendCommand("reload", other)
+        t.start("Z", 1)
+        yield* t.send
+        t.commit("Z", 5)
+        t.start("A", 10)
+        t.request("A", 11)
+        t.abort("A", 29)
+        yield* ownLoad(t, reply)
+      }))
+  }
+
+  it.effect("ends a command Firefox never answers on the load that committed, once the page has answered", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("reload")
+      yield* t.send
+      t.start("A", 10)
+      t.request("A", 11)
+      t.respond("A", 12)
+      t.commit("A", 15)
+      t.ready("load", "A", 16)
+      yield* t.settle
+      yield* Fiber.join(t.fiber())
+      t.ownDocument("A")
+    }))
+
+  it.effect("ends a committed navigation as committed when its command is interrupted before the reply", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("navigate")
+      yield* t.send
+      t.start("A", 10)
+      t.request("A", 11)
+      t.respond("A", 12)
+      t.commit("A", 15)
+      yield* t.settle
+      yield* Fiber.interrupt(t.fiber())
+      yield* t.settle
+      t.ownDocument("A")
+    }))
+})
