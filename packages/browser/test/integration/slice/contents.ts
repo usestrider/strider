@@ -2339,7 +2339,8 @@ export const contents = (
               const page = yield* SharedContext.newPage
               const url = fixtureUrl(
                 origin,
-                `<script>window.early = Promise.reject(new Error("early")); window.bare = Promise.reject(new TypeError())</script>`
+                // The slow script leaves the page loading while Strider would have the chance to evaluate in it
+                `<script src="/slow.js"></script><script>window.early = Promise.reject(new Error("early")); window.bare = Promise.reject(new TypeError())</script>`
               )
               const isolated = yield* supports("isolatedWorlds")
               const thrown = Effect.fnUntraced(function*(
