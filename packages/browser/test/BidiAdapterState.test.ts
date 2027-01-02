@@ -22484,6 +22484,22 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
     const response = { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
     let realm = 1
     const load = {
+      noContent: () => {
+        event("network.responseStarted", {
+          ...request("A", 12),
+          response: { ...response, status: 204, statusText: "No Content" }
+        })
+        event("network.fetchError", { ...request("A", 12), errorText: "NS_BINDING_ABORTED" })
+        event("browsingContext.navigationFailed", info("A", 13))
+      },
+      download: () => {
+        event("browsingContext.downloadWillBegin", { ...info("A", 13), download: "D1", suggestedFilename: "a.txt" })
+        event("browsingContext.downloadEnd", { ...info("A", 16), download: "D1", status: "canceled" })
+      },
+      partial: () => {
+        event("network.fetchError", { ...request("A", 13), errorText: "NS_ERROR_NET_PARTIAL_TRANSFER" })
+        event("browsingContext.navigationFailed", info("A", 13))
+      },
       start: (navigation: string, millis: number, eventUrl = url) =>
         event("browsingContext.navigationStarted", info(navigation, millis, eventUrl)),
       request: (navigation: string, millis: number) => event("network.beforeRequestSent", request(navigation, millis)),
@@ -22694,6 +22710,35 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
         t.request("A", 11)
         t.abort("A", 29)
         yield* ownLoad(t, reply)
+      }))
+  }
+
+  // Firefox reported the page's start after the reload was sent, then ended the page's load before starting the
+  // reload. For the partial transfer the reply named a third identity, never started.
+  for (const earlier of ["NoContent", "Download", "Failed"] as const) {
+    it.effect(`keeps a reload when the page's earlier load ends as ${earlier} before the reload starts`, () =>
+      Effect.gen(function*() {
+        const t = yield* sendCommand("reload")
+        yield* t.send
+        t.start("A", 10)
+        t.request("A", 11)
+        if (earlier === "NoContent") t.noContent()
+        else if (earlier === "Download") {
+          t.respond("A", 12)
+          t.download()
+        } else t.partial()
+        t.stampAfterSend()
+        t.start("B", 30)
+        t.request("B", 31)
+        t.respond("B", 32)
+        t.commit("B", 36)
+        if (earlier === "Failed") {
+          t.ready("domContentLoaded", "B", 35)
+          t.ready("load", "B", 36)
+        }
+        yield* t.reply(earlier === "Failed" ? "R" : "B")
+        t.ownDocument("B")
+        assert.deepStrictEqual(t.earlier().map((outcome) => outcome._tag), [earlier])
       }))
   }
 
