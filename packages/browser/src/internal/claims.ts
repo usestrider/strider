@@ -204,7 +204,9 @@ export const reclaimContext = Operation.fn("UserContext.reclaim")(
       Effect.mapError(mapAdapter("UserContext.reclaim", runtime.backend))
     )
     if (context === undefined) return yield* Effect.fail(gone("UserContext.reclaim"))
-    const entry = yield* runtime.model.context(context)
+    // Read without creating: `model.context` would bring back a context removed since it was found
+    const entry = runtime.model.contexts.getUnsafe().find((each) => each.id === context)
+    if (entry === undefined) return yield* Effect.fail(gone("UserContext.reclaim"))
     const pages = yield* Effect.forEach(
       (yield* entry.state.get).pages,
       (page) =>

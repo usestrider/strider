@@ -86,6 +86,8 @@ export interface Reclaimed {
  * Observation has a default bound of 1000 milliseconds, charged to the caller's deadline. If observation cannot
  * complete within that bound, ownership is acquired with Unknown state, without inferring its cause or dismissing
  * anything. Caller deadline expiry and interruption still fail without acquiring ownership.
+ * Before observation starts, finding the page can wait for a response whose headers Chromium hasn't sent yet, on
+ * any page. That wait counts against the caller's deadline.
  * Last-known details and confirmed handoff dismissal events are historical data, never confirmation of current
  * state. Planned handoff may dismiss residual dialogs on the original session; reclaim never does.
  *

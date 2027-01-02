@@ -76,6 +76,24 @@ export const make = (
     Effect.scoped,
     Effect.mapError((error) => error._tag === "ProtocolError" ? Kit.protocolError(error) : error)
   )
+  const findPage: Adapter.Claims["findPage"] = Effect.fnUntraced(function*(identity) {
+    const { targetInfos } = yield* targets()
+    const tab = targetInfos.find((target) =>
+      target.type === "tab" && target.targetId === identity.tab && target.browserContextId === identity.context
+    )
+    if (tab === undefined) return undefined
+    const info = yield* childOf(tab).pipe(Effect.ensuring(probed(tab.browserContextId)))
+    // The native target may precede its PageAdded fact on the other connection. Flush already queued
+    // facts, then use the adapter's gap-free waiter for later ones. A live tab is not evidence of Gone.
+    yield* state.buffer.run(() => {})
+    const page = yield* state.buffer.waitFor(() =>
+      Array.from(state.pages.values()).find((page) => page.targetId === info.targetId && !page.ended)
+    )
+    // A response held for its `ExtraInfo` keeps its `PageAdded` from the model
+    yield* Responses.waitDelivered(state, "Target.getTargets")
+    // The page may have ended during the wait, and its tab may have another by now
+    return page.ended ? yield* findPage(identity) : page.id
+  })
   return {
     browser,
     dismiss: Effect.fnUntraced(function*(id, prompt) {
@@ -169,30 +187,16 @@ export const make = (
       }
       return context.browserContextId
     }),
-    findPage: Effect.fnUntraced(function*(identity) {
-      const { targetInfos } = yield* targets()
-      const tab = targetInfos.find((target) =>
-        target.type === "tab" && target.targetId === identity.tab && target.browserContextId === identity.context
-      )
-      if (tab === undefined) return undefined
-      const info = yield* childOf(tab).pipe(Effect.ensuring(probed(tab.browserContextId)))
-      // The native target may precede its PageAdded fact on the other connection. Flush already queued
-      // facts, then use the adapter's gap-free waiter for later ones. A live tab is not evidence of Gone.
-      yield* state.buffer.run(() => {})
-      const page = yield* state.buffer.waitFor(() =>
-        Array.from(state.pages.values()).find((page) => page.targetId === info.targetId && !page.ended)
-      )
-      // A response held for its `ExtraInfo` keeps its `PageAdded` from the model
-      yield* Responses.waitDelivered(state, "Target.getTargets")
-      return page.id
-    }),
+    findPage,
     findContext: Effect.fnUntraced(function*(id) {
       const contexts = yield* Kit.protocol(Target.getBrowserContexts().pipe(Protocol.on(state.root())))
       if (!contexts.browserContextIds.some((context) => context === id)) return undefined
       const context = contextFor(state, id)
       yield* state.buffer.flush
       yield* Responses.waitDelivered(state, "Target.getBrowserContexts")
-      return context.isDefault ? undefined : context.id
+      // The context may have been disposed or removed during the wait
+      const live = !context.disposed && state.contexts.get(context.id) === context
+      return context.isDefault || !live ? undefined : context.id
     })
   }
 }

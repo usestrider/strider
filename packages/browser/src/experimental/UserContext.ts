@@ -110,6 +110,8 @@ export const create = (options: Base.Options & { readonly reclaimable: true }) =
  * all charged to the caller's deadline; settings application also remains within that deadline. Setup that cannot
  * complete fails without acquiring destruction ownership or deleting surviving targets. Empty contexts and contexts
  * with only Observed pages receive normal setup, including defaults when settings are omitted.
+ * Before observation starts, finding the context can wait for a response whose headers Chromium hasn't sent yet, on
+ * any page. That wait counts against the caller's deadline.
  *
  * With no settings requested and at least one Unknown page, recovery instead adopts the entire context without
  * session setup. All pages, including healthy siblings and future pages, lack automatic dialog decisions, unrouted
