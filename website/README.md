@@ -83,10 +83,11 @@ Code blocks render through Expressive Code (`ec.config.mjs`), and a title names 
 A guide's TypeScript is type-checked by `pnpm examples`, with the JSDoc examples, so each block is a module of its
 own, with its imports; `@effect/platform-node` is a dev dependency of the repository's root so blocks can import
 it. Blocks are formatted as the repository's code is, with Effect's dprint settings, at 88 characters, the width
-of the column: `pnpm lint-fix` formats them and `pnpm lint` checks them (`strider-docs format`). The JSDoc examples
-are formatted the same way, inside their comments, so the reference shows them unwrapped. dprint keeps the line
-breaks it's given where they fit, so lay a block out to read well, naming a value rather than nesting a call four
-deep.
+of the column: `pnpm lint-fix` formats them and `pnpm lint` checks them (`strider-docs format`). The TypeScript
+plugin is newer than Effect's, because up to 0.96.1 how a line was laid out could depend on the rest of the file.
+The JSDoc examples are formatted the same way, inside their comments, so the reference shows them unwrapped. dprint
+keeps the line breaks it's given where they fit, so lay a block out to read well, naming a value rather than nesting
+a call four deep.
 
 ### Style
 
