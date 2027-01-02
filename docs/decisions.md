@@ -1155,9 +1155,18 @@ Rejected: measuring now, which a capture did before, and which made visual tests
 the viewport where it reaches there, without scrolling. The same clip therefore names the same part of the page
 wherever the page is scrolled, and a caller can capture something below the fold without moving a page that lazy
 loading or a sticky header would change. `beyondViewport: false` cuts the clip to the part the viewport shows, and
-fails with `InvalidInput` when it shows none. Firefox limits this: it cuts a clip that isn't wholly inside the viewport
-at the root element's box, so one that reaches past the document's edge gives a smaller image there, and it refuses one
-wholly past it.
+fails with `InvalidInput` when it shows none.
+
+A clip that reaches past the document gives an image of the size asked for on every browser. Beyond the viewport,
+Firefox captures only within the root element's box (a clip inside the viewport, its scrollbars included, is taken
+from the viewport), so there Strider captures the part on the page as PNG, draws it onto a transparent canvas
+of the full size in its own sandbox, and has Firefox encode that in the format asked for: the browser's own pixels and
+encoder, with no codec in the package. The rest is transparent, black in a JPEG, and so is what lies left of or above
+the document's origin, which Firefox can't capture, though WebKit draws it. Where Firefox alters what a canvas reads,
+under `privacy.resistFingerprinting` or `privacy.fingerprintingProtection`'s canvas randomization, such a capture fails
+with `InvalidInput` rather than return an altered image. Rejected: refusing a clip that crosses the edge, which the
+other browsers capture; leaving Firefox's smaller image; painting the rest in the page's background color, a guess
+wherever the background is an image or a gradient; and composing the image in Node, which needs a codec.
 
 Rejected: Playwright's clip, which without `fullPage` is measured from the viewport's corner, cut to the viewport, and
 refused when wholly outside it. The same numbers then capture another part of the page after a scroll, and an area out
@@ -3703,16 +3712,18 @@ subsequent mouse click; and letting a broken or navigating sibling frame fail a 
 
 ## Screenshot dimension limits stay with the browser
 
-`Page.screenshot` enforces no client-side width or height cap and leaves dimension limits to each browser. Chromium
+`Page.screenshot` enforces no client-side width or height cap of its own and leaves dimension limits to each browser. Chromium
 (`Page.captureScreenshot`) and stock WebKitGTK (`Page.snapshotRect`) capture PNG images well past 32,767 and 65,535
 pixels cleanly — modern WebKitGTK renders with Skia rather than Cairo, so Cairo's 32,767-pixel surface ceiling does not
 apply, and Chromium has no 32,767-pixel cap either — matching `API.md` and the 70,000-row PNG capture test in
 `packages/browser/test/integration/slice/contents.ts`. (On stock WebKit, JPEG and WebP are re-encoded in-page from that
 PNG via `OffscreenCanvas`, whose encoder limits are separate from `Page.snapshotRect`'s own PNG capture.) Firefox
 refuses images wider or taller than 65,535 pixels on `browsingContext.captureScreenshot`. Strider reports that refusal as
-`InvalidInput` naming `area` and includes Firefox's message. Rejected: adding Playwright's 32,767-pixel client-side
-guard for non-macOS WebKit (a carryover from Cairo-based builds that Playwright skips on macOS), which would reject
-captures stock WebKitGTK renders cleanly and split WebKit from Chromium without cause.
+`InvalidInput` naming `area` and includes Firefox's message. Where Strider would have to complete an image past the
+document's edge (above, "A clip is a rectangle of the page"), it refuses one over that limit itself, before allocating
+a canvas. Rejected: adding Playwright's 32,767-pixel client-side guard for non-macOS WebKit (a carryover from
+Cairo-based builds that Playwright skips on macOS), which would reject captures stock WebKitGTK renders cleanly and
+split WebKit from Chromium without cause.
 
 ## The cookie jar refuses the cookies browsers refuse
 
