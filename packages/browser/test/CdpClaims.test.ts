@@ -10,7 +10,8 @@ import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Kit from "../src/internal/adapterKit.ts"
 import * as Claims from "../src/internal/cdpAdapter/claims.ts"
-import type { PageEntry, State } from "../src/internal/cdpAdapter/state.ts"
+import { removeUserContext } from "../src/internal/cdpAdapter/contexts.ts"
+import { ContextEntry, type PageEntry, type State } from "../src/internal/cdpAdapter/state.ts"
 import type * as ProtocolClient from "../src/internal/protocolClient.ts"
 import { makeBrowser } from "./utils/FakeBrowser.ts"
 
@@ -132,6 +133,9 @@ const harness = Effect.fnUntraced(
           }
           yield* reply({})
           break
+        case "Target.disposeBrowserContext":
+          yield* reply({})
+          break
         case "Emulation.setEmulatedMedia":
           yield* Deferred.succeed(media, detached)
           yield* reply({})
@@ -161,6 +165,34 @@ const harness = Effect.fnUntraced(
 )
 
 describe("CDP claim discovery", () => {
+  it.live("does not return a context disposed while its addition is held", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const h = yield* harness()
+      const id = h.state.ids.userContext()
+      const context = new ContextEntry(id, "context", false)
+      h.pages.clear()
+      Object.assign(h.state, {
+        defaultContext: h.state.ids.userContext(),
+        contexts: new Map([[id, context]]),
+        contextsByCdp: new Map([["context", context]]),
+        registry: { downloads: () => Option.none() },
+        downloads: new Map(),
+        crashedTargets: new Map()
+      })
+      const fill = h.buffer.hold()
+      yield* h.buffer.run(() => h.buffer.emit({ _tag: "UserContextAdded", context: id, isDefault: false }))
+      const waiting = yield* Deferred.make<void>()
+      Object.assign(h.buffer, {
+        delivered: Deferred.succeed(waiting, undefined).pipe(Effect.andThen(h.buffer.delivered))
+      })
+      const result = yield* h.claims.findContext("context").pipe(Effect.forkChild)
+      yield* Deferred.await(waiting)
+      yield* removeUserContext(h.state, id)
+      yield* h.buffer.waitFor(() => h.state.contexts.has(id) ? undefined : true)
+      yield* h.buffer.run(() => fill(() => {}))
+      assert.isUndefined(yield* Fiber.join(result))
+    })))
+
   it.live("does not report Gone when the identity stream ends for a live tab", () =>
     Effect.scoped(Effect.gen(function*() {
       const h = yield* harness(undefined, "connection")
