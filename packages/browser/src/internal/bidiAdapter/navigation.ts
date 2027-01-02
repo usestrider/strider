@@ -176,7 +176,10 @@ const readiness = (
   if (document === undefined) return
   const navigation = bidi === null ? undefined : state.navigations.get(bidi)
   const startedAt = bidi === null ? undefined : navigation?.starts.get(bidi)
-  if (navigation !== undefined && !navigation.ended && startedAt !== undefined && params.timestamp <= startedAt) {
+  if (
+    navigation !== undefined && !navigation.ended && !document.earlierLoads && startedAt !== undefined &&
+    params.timestamp <= startedAt
+  ) {
     // Firefox stamps a delayed old-document load with the current navigation's identity.
     // Its timestamp, not its arrival or a matching destination URL, proves it predates that start. Firefox's
     // timestamps are whole milliseconds, so a load stamped in the same millisecond as the start counts as before it.
@@ -203,6 +206,12 @@ const readiness = (
     if (stale?.document === document.id) state.buffer.later(askDropped(state, navigable!, stale))
   }
   state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
+}
+
+/** Whether a navigation's document request is out with no response to its current hop yet. */
+const unanswered = (state: State, { documentHop }: NavigationEntry) => {
+  const request = documentHop === undefined ? undefined : state.hops.get(documentHop)
+  return request !== undefined && request.respondedHop !== documentHop
 }
 
 const committed = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
@@ -253,17 +262,21 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
       { _tag: "ErrorPage", navigation: rejected.id },
       bidi,
       "bidi:browsingContext.navigationCommitted"
-    )
+    ).earlierLoads = true
     navigable.failedNavigation = undefined
     known.committedOthersErrorPage = true
     return
   }
-  // Firefox drops a command's load for the document of the one it replaced, when that commits after the command's
-  // request is out: it aborts the request, then commits the old document under the command's identity
+  // Firefox can commit the replaced load's document under the command's identity once the command's request is out.
+  // It has dropped the command's load for that document if it aborted the request first. Otherwise a commit at a URL
+  // the command never went to, or before the response to its request, shows that its own document is still to come:
+  // a document can't commit before its response starts
   const replaced = known?.overlaps
   if (
-    !isError && known?.fromCommand === true && !known.ended && known.documentDropped !== undefined &&
-    replaced?.ended === true && replaced.destinations.has(target)
+    !isError && known?.fromCommand === true && !known.ended && replaced?.ended === true &&
+    replaced.destinations.has(target) &&
+    (known.documentDropped !== undefined ||
+      replaced.documentCommitted !== true && (!known.destinations.has(target) || unanswered(state, known)))
   ) {
     replaced.documentCommitted = true
     const document = commit(
@@ -275,8 +288,13 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
       bidi,
       "bidi:browsingContext.navigationCommitted"
     )
+    document.earlierLoads = true
     document.startUrl = url
     document.committedAt = params.timestamp
+    if (known.documentDropped === undefined) {
+      known.displacedBy = replaced.id
+      return
+    }
     endNavigation(
       state,
       known,

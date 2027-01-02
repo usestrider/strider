@@ -242,6 +242,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         if (held !== undefined) held.status = params.response.status
       }
       request.fromCache = params.response.fromCache
+      request.respondedHop = request.hop
       const response = new NetworkResponse.NetworkResponse({
         hop: request.hop,
         url: Urls.reportedSent(reportedUrl(params.request, params.response.url)),
@@ -383,10 +384,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }, "bidi:network.fetchError")
       } else if (isDropped(params.errorText)) {
         navigation.documentDropped = params.errorText
-        // Its request dropped, the navigation that interrupted it is the one that goes on
-        const by = navigation.interrupted?.by
-        if (by !== undefined && !navigation.interrupted!.lost) {
-          endNavigation(state, navigation, { _tag: "Superseded", by: by.id }, "bidi:network.fetchError")
+        // Its request dropped, the navigation that interrupted it is the one that goes on, or the replaced load whose
+        // document the page already has
+        const by = navigation.interrupted !== undefined && !navigation.interrupted.lost
+          ? navigation.interrupted.by?.id
+          : undefined
+        const winner = by ?? navigation.displacedBy
+        if (winner !== undefined) {
+          endNavigation(state, navigation, { _tag: "Superseded", by: winner }, "bidi:network.fetchError")
         } else settleDropped(state, navigation)
       } else if (
         navigation.interrupted === undefined && navigation.navigable.navigationCommands.has(navigation.id)

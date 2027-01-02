@@ -9845,7 +9845,9 @@ describe("BidiAdapter state", () => {
       )
       if (options.mislabels === "restarted") {
         assert.isTrue(
-          facts.some((fact) => fact._tag === "DocumentReadiness" && fact.document === old && fact.readiness === "complete")
+          facts.some((fact) =>
+            fact._tag === "DocumentReadiness" && fact.document === old && fact.readiness === "complete"
+          )
         )
       }
       return

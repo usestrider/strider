@@ -172,7 +172,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   readonly navigations: Map<string, NavigationEntry>
   /**
    * The last load a waiting command replaced, until the next cross-document navigation starts: Firefox can commit its
-   * document, once, under an identity with no start received, and label its late document requests with another's.
+   * document, once, under an identity with no start received, or under the identity of the navigation that replaced
+   * it (`NavigationEntry.displacedBy`), and label its late document requests with another's.
    */
   replaced: NavigationEntry | undefined
   /**
@@ -288,6 +289,11 @@ export interface DocumentEntry {
   /** The navigation that created it, whose readiness events are this document's. */
   navigation: string | undefined
   committedAt?: number | undefined
+  /**
+   * It is an earlier load's document, committed under the identity of a navigation that had started, so its readiness
+   * can be stamped no later than that start.
+   */
+  earlierLoads?: boolean | undefined
   /** Correlated wire identities and their start bounds, retained for this document's readiness. */
   navigationStarts?: ReadonlyMap<string, number> | undefined
   readonly realms: Set<RealmEntry>
@@ -450,6 +456,12 @@ export interface NavigationEntry extends Kit.NavigationNode {
   } | undefined
   /** The navigation it overlapped, either way round: Firefox can label one's document request as the other's. */
   overlaps?: NavigationEntry | undefined
+  /**
+   * The replaced load whose document Firefox committed under this command's identity before the response to the
+   * command's own request. The command stays open for its own document, and is superseded by that load if Firefox
+   * then drops its request.
+   */
+  displacedBy?: PageNavigation.Id | undefined
 }
 
 export interface HeldChallenge {
@@ -481,6 +493,8 @@ export interface RequestEntry {
   readonly bidi: Network.Request
   redirects: number
   hop: NetworkRequest.HopId
+  /** The last hop whose response has started: a redirect's next hop has had none until its own starts. */
+  respondedHop?: NetworkRequest.HopId | undefined
   /** When the browser started the current hop, by its wall clock, in milliseconds since the epoch. */
   wallTime: number
   readonly context: ContextEntry | undefined

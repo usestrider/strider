@@ -896,6 +896,13 @@ about session history. Rejected: telling a waiting command's start by its URL al
 start as an earlier load's, since a command whose identity does commit with none would wait out its deadline; reading
 the earlier document's `load` as proof of a drop; and retries, timers, or longer deadlines.
 
+The replaced load's document can also commit under the identity once the command's navigation has started. A document
+can't commit before its response starts, so a commit at the replaced load's URL is that load's where the command never
+went there or its request has no response yet, and the command stays open for its own. Rejected: taking the commit as
+the command's, which ends it on the page it replaced; superseding the command there, since Firefox goes on to load it;
+and waiting for a new start to show that, since Firefox can commit the command's document under the same identity
+with none.
+
 A failed BiDi navigation with its `navigate` or `reload` command unanswered ends when Firefox has finished it, not
 at its document request's `network.fetchError`: at its error page's commit under its own identity, at
 `navigationFailed`, or at the command's reply. Firefox still loads the error page after the fetch error, so a
