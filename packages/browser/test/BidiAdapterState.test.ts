@@ -22461,7 +22461,8 @@ describe("BidiAdapter state: which load a navigate command takes", () => {
     showing = url,
     /** How far ahead of this machine's the browser's clock is, for one connected to. */
     skew?: number,
-    ignoreCache = false
+    ignoreCache = false,
+    duringBypass?: () => void
   ) {
     const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
     // One reply for each command sent
@@ -22491,8 +22492,14 @@ describe("BidiAdapter state: which load a navigate command takes", () => {
         return { navigation, url }
       })
     })
+    let bypass = duringBypass
     const { facts, page, state } = yield* withPage({
-      "network.setCacheBehavior": {},
+      "network.setCacheBehavior": Effect.sync(() => {
+        const applying = bypass
+        bypass = undefined
+        applying?.()
+        return {}
+      }),
       "browsingContext.reload": command,
       "browsingContext.navigate": command,
       "script.evaluate": { type: "success", realm: "R2", result: { type: "number", value: 0 } }
@@ -23031,6 +23038,22 @@ describe("BidiAdapter state: which load a navigate command takes", () => {
       const given = t.started().at(-1)!
       assert.notStrictEqual(given, t.id())
       assert.deepStrictEqual(t.ends(given).map((outcome) => outcome._tag), ["Committed"])
+    }))
+
+  // Firefox delivered the page's earlier start and commit between the bypass command and its reply.
+  it.effect("keeps the cache bypassed when the earlier load arrives while enabling the bypass", () =>
+    Effect.gen(function*() {
+      const t: Command = yield* sendCommand("reload", url, undefined, true, () => {
+        t.start("A", 10)
+        t.request("A", 11)
+        t.respond("A", 12)
+        t.commit("A", 15)
+        t.ready("load", "A", 16)
+      })
+      yield* t.send
+      assert.strictEqual(t.state.cache.reloads.get(t.page.bidi)?.navigation, t.id())
+      yield* ownLoad(t, "after")
+      assert.isEmpty(t.state.cache.reloads)
     }))
 
   it.effect("keeps a reload past the cache through the late start of an earlier load", () =>
