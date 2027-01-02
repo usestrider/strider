@@ -257,6 +257,13 @@ export const screenshot = Effect.fnUntraced(
     // The isolated world and image pixels per CSS pixel, read where a clip or CSS pixels need them
     let measured: { readonly realm: L1Target.RealmId; readonly pixelsPerCssPixel: number } | undefined
     let split: LeftOfPage.Split | undefined
+    // Whether the caller was interrupted, or ran out of time: nothing more of its capture is sent
+    let abandoned = false
+    const abandon = Effect.onInterrupt(() =>
+      Effect.sync(() => {
+        abandoned = true
+      })
+    )
     const guard = yield* CurrentGuard
     // Chromium applies a capture's clip to the whole page while it captures, so captures of one page that overlap
     // all return the last clip's image. So a page has one capture at a time: a capture takes the page's permit before
@@ -309,13 +316,13 @@ export const screenshot = Effect.fnUntraced(
             // Rectangles here are measured from the page's origin, as the caller's clip is, until the clip is sent
             let origin = { x: 0, y: 0 }
             if (css || clip !== undefined || options.fullPage) {
-              const measured = originFromEdge(metrics)
-              if (measured === undefined) {
+              const edge = originFromEdge(metrics)
+              if (edge === undefined) {
                 return yield* Effect.fail(
                   Kit.undecodable("Page.getLayoutMetrics", "the deprecated layoutViewport and visualViewport")
                 )
               }
-              origin = measured
+              origin = edge
             }
             const content = { ...metrics.cssContentSize, x: -origin.x, y: -origin.y }
             let viewportBounds: DOM.Rect | undefined
@@ -440,8 +447,9 @@ export const screenshot = Effect.fnUntraced(
             // No reply is marked here: a replacement until the image is drawn invalidates the capture
             : Effect.gen(function*() {
               const { data } = yield* send({ format: "png", ...at(whole.background) })
-              // A replaced document has freed the permit, so nothing more of this capture may be sent
-              if (yield* Deferred.isDone(replaced)) return { data, part: undefined }
+              // A replaced document has freed the permit, and an abandoned capture has no one to draw it for, so
+              // nothing more of this one is sent
+              if (abandoned || (yield* Deferred.isDone(replaced))) return { data, part: undefined }
               const part = yield* send({ format: "png", ...at(whole.part!.clip) })
               return { data, part: { data: part.data, column: whole.part!.column } }
             })
@@ -456,7 +464,7 @@ export const screenshot = Effect.fnUntraced(
           return { settled, freed }
         }).pipe(Effect.onError(() => Effect.andThen(unregister, release)))
       })
-    )
+    ).pipe(abandon)
     // A capture that settles returns only once the page is as it found it: its background reset and the permit
     // released. A caller interrupted or out of time leaves that to the fiber holding the permit.
     const settled = Effect.exit(Deferred.await(native.settled)).pipe(
@@ -464,6 +472,7 @@ export const screenshot = Effect.fnUntraced(
       Effect.flatten
     )
     const captured = yield* Kit.protocol(settled).pipe(
+      abandon,
       gone,
       Effect.catch((error) => {
         const reason = error.reason
