@@ -28562,21 +28562,36 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  const waitingOnChild = Effect.fnUntraced(function*(h: Harness) {
+    yield* ownMoved(h)
+    yield* h.emit("Page.frameStartedNavigating", {
+      frameId: "child",
+      loaderId: "next",
+      url: child,
+      navigationType: "historyDifferentDocument"
+    }, "child")
+    yield* h.emit("Runtime.executionContextsCleared", {}, "child")
+    yield* h.emit("Runtime.executionContextCreated", newContext(3, "child"), "child")
+    yield* h.emit("Runtime.consoleAPICalled", consoleCall("pending", 3, 4), "child")
+    yield* h.emit("Log.entryAdded", { entry: { ...logEntry.entry, text: "page", timestamp: 5 } })
+    yield* h.answerTree
+  })
+
+  it.live("reports a kept call without a realm when the iframe's pending context ends after the tree is read", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* waitingOnChild(h)
+        yield* h.emit("Runtime.executionContextsCleared", {}, "child")
+        yield* h.settle
+        assert.deepStrictEqual(texts(h), ["old", "new call", "thrown", "pending", "page"])
+        assert.isFalse(saidSoFar(h)[3]![2])
+      })
+    ))
+
   it.live("orders a later iframe log behind messages still waiting on a realm after the tree is read", () =>
     run((h) =>
       Effect.gen(function*() {
-        yield* ownMoved(h)
-        yield* h.emit("Page.frameStartedNavigating", {
-          frameId: "child",
-          loaderId: "next",
-          url: child,
-          navigationType: "historyDifferentDocument"
-        }, "child")
-        yield* h.emit("Runtime.executionContextsCleared", {}, "child")
-        yield* h.emit("Runtime.executionContextCreated", newContext(3, "child"), "child")
-        yield* h.emit("Runtime.consoleAPICalled", consoleCall("pending", 3, 4), "child")
-        yield* h.emit("Log.entryAdded", { entry: { ...logEntry.entry, text: "page", timestamp: 5 } })
-        yield* h.answerTree
+        yield* waitingOnChild(h)
         yield* h.emit("Log.entryAdded", { entry: { ...logEntry.entry, text: "later", timestamp: 6 } }, "child")
         yield* h.emit("Page.frameNavigated", {
           frame: { ...frameInfo("child", "next", child), parentId: "T1" },
