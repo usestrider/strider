@@ -22494,7 +22494,7 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       },
       download: () => {
         event("browsingContext.downloadWillBegin", { ...info("A", 13), download: "D1", suggestedFilename: "a.txt" })
-        event("browsingContext.downloadEnd", { ...info("A", 16), download: "D1", status: "canceled" })
+        event("browsingContext.downloadEnd", { ...info("A", 16), download: "D1", status: "complete", filepath: null })
       },
       partial: () => {
         event("network.fetchError", { ...request("A", 13), errorText: "NS_ERROR_NET_PARTIAL_TRANSFER" })
@@ -22599,6 +22599,7 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
     }
     return {
       ...load,
+      facts,
       send,
       interrupted,
       reply,
@@ -22712,6 +22713,26 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
         yield* ownLoad(t, reply)
       }))
   }
+
+  it.effect("identifies the earlier document request by the navigation that committed its response", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("navigate")
+      yield* t.send
+      t.start("A", 10)
+      t.request("A", 11)
+      t.respond("A", 12)
+      t.commit("A", 15)
+      yield* ownLoad(t, "after")
+      const hop = t.state.requests.get("A")!.hop
+      const sent = t.facts.find((fact) => fact._tag === "RequestSent" && fact.request.hop === hop)
+      const ended = t.facts.find((fact) =>
+        fact._tag === "NavigationEnded" && fact.outcome._tag === "Committed" &&
+        Option.getOrUndefined(fact.outcome.response) === hop
+      )
+      assert(sent?._tag === "RequestSent" && sent.request.initiator._tag === "Document")
+      assert(ended?._tag === "NavigationEnded")
+      assert.deepStrictEqual(sent.request.initiator.navigation, Option.some(ended.navigation))
+    }))
 
   // Firefox reported the page's start after the reload was sent, then ended the page's load before starting the
   // reload. For the partial transfer the reply named a third identity, never started.
