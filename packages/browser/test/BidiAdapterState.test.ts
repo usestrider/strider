@@ -9646,6 +9646,21 @@ describe("BidiAdapter state", () => {
      * before the answer, which sends credentials, or the challenge is declined and its 401 page commits
      */
     readonly challenged?: "waiting" | "declined"
+    /**
+     * The interrupted load fails before the last command is sent, and the page hasn't answered whether anything
+     * replaced it
+     */
+    readonly failsFirst?: boolean
+    /**
+     * The last command's request is sent before its start, labeled with the interrupted load's identity, and the page
+     * answers that load's failure, or hasn't yet
+     */
+    readonly sentFirst?: "answered" | "unanswered"
+    /**
+     * A route holds the response to the command's request. The old page commits meanwhile, or the route lets the
+     * response go, as it came or changed, and the command's document commits
+     */
+    readonly routed?: "held" | "Continue" | "ContinueResponse"
     /** The page before either load reports its load late, under the last command's identity */
     readonly delayedLoad?: boolean
     /** The last command's start is stamped before the commit preceding it, so it is dropped as too old */
@@ -9685,8 +9700,11 @@ describe("BidiAdapter state", () => {
     // The page's own load takes no command
     let commands = loadOf === "page" ? 1 : 0
     const { facts, page, state } = yield* withPage({
-      "script.evaluate": { type: "success", realm: "R2", result: { type: "number", value: 0 } },
+      "script.evaluate": options.failsFirst === true || options.sentFirst === "unanswered"
+        ? Effect.never
+        : { type: "success", realm: "R2", result: { type: "number", value: 0 } },
       "network.continueWithAuth": {},
+      "network.continueResponse": {},
       [options.method]: Effect.suspend(() => {
         const call = commands++
         return Effect.andThen(
@@ -9739,6 +9757,8 @@ describe("BidiAdapter state", () => {
     const interrupted = state.navigations.get("N")!.id
     if (first !== undefined) yield* Fiber.interrupt(first)
 
+    const failed = () => event("browsingContext.navigationFailed", info("N", 525, options.interrupted))
+    if (options.failsFirst === true) failed()
     let command = yield* run()
     yield* Deferred.await(entered[1])
     if (options.fetchError === undefined) {
@@ -9754,7 +9774,9 @@ describe("BidiAdapter state", () => {
     } else {
       event("network.fetchError", { ...request("N", "first", 521, options.interrupted), errorText: options.fetchError })
     }
-    event("browsingContext.navigationFailed", info("N", 525, options.interrupted))
+    if (options.sentFirst !== undefined) event("network.beforeRequestSent", request("N", "second", 524, url))
+    if (options.failsFirst !== true) failed()
+    for (let turn = 0; options.sentFirst === "answered" && turn < 10; turn++) yield* state.buffer.flush
     if (options.again === "started") {
       event("browsingContext.navigationStarted", info("B", 525, url))
       event("network.beforeRequestSent", request("B", "middle", 525, url))
@@ -9812,7 +9834,7 @@ describe("BidiAdapter state", () => {
     if (options.mislabels !== undefined) {
       event("browsingContext.navigationStarted", info("M", 527, url))
       const requested = () => event("network.beforeRequestSent", request("M", "second", 528, url))
-      if (options.requestAfter !== true) requested()
+      if (options.requestAfter !== true && options.sentFirst === undefined) requested()
       if (options.retryAuth === true) {
         event("network.responseStarted", {
           ...request("M", "second", 529, url),
@@ -9826,6 +9848,40 @@ describe("BidiAdapter state", () => {
         assert.isDefined(state.requests.get("second")!.challenge)
         event("network.beforeRequestSent", request("M", "second", 529, url))
         assert.isUndefined(state.requests.get("second")!.challenge)
+      }
+      if (options.routed !== undefined) {
+        state.intercepts.set("response" as Adapter.RegistrationId, {
+          registration: "response" as Adapter.RegistrationId,
+          bidi: "I" as BidiNetwork.Intercept,
+          scope: { _tag: "Browser" },
+          globs: [],
+          phases: ["response"]
+        })
+        const second = request("M", "second", 529, url)
+        event("network.responseStarted", { ...second, isBlocked: true, intercepts: ["I"], response })
+        const pause = Array.from(state.obligations.values()).find((open) => open._tag === "PausedRequest")!
+        assert.isDefined(pause)
+        if (options.routed !== "held") {
+          yield* Obligations.resolve(
+            state,
+            pause.id,
+            options.routed === "Continue"
+              ? { _tag: "Continue", overrides: Option.none() }
+              : { _tag: "ContinueResponse", status: Option.some(203), headers: Option.some({ "x-route": "on" }) }
+          )
+          event("network.responseCompleted", { ...second, response })
+          replaceRealm("R3")
+          event("browsingContext.navigationCommitted", info("M", 530, url))
+          if (options.reply !== "first") yield* reply
+          yield* state.buffer.flush
+          assert.deepStrictEqual(outcomes(reserved), [{
+            _tag: "Committed",
+            document: page.document!.id,
+            response: Option.some(state.requests.get("second")!.hop)
+          }])
+          assert.strictEqual(createdBy(page.document!.id), reserved)
+          return
+        }
       }
       if (options.challenged !== undefined) {
         state.intercepts.set("auth" as Adapter.RegistrationId, {
@@ -10306,6 +10362,38 @@ describe("BidiAdapter state", () => {
     interrupting({ ...gotos, again: "started", mislabels: "twice", reply: "between" }))
 
   const sameUrl = { ...gotos, interrupted: arrived, stale: arrived } as const
+
+  const movedLoad = { ...reloads, interrupted: slowPage, stale: slowPage, from: arrived } as const
+
+  // The page's load fails before the command is sent, so it waits for the page's answer until the command's start
+  // replaces it
+  for (const reply of ["between", "last"] as const) {
+    const when = { between: "read after that commit", last: "read after its load" }[reply]
+    for (const [name, options] of [["goto", gotos], ["reload", movedLoad]] as const) {
+      const before = { ...options, loadOf: "page", failsFirst: true, reply } as const
+      it.effect(`supersedes a ${name} aborted before the page answers that an earlier load was replaced, the reply ${when}`, () =>
+        interrupting({ ...before, drops: "aborted" }))
+
+      it.effect(`commits a ${name}'s own document when an earlier load the page hasn't answered for commits first, the reply ${when}`, () =>
+        interrupting({ ...before, mislabels: "twice" }))
+    }
+
+    // Only a goto's request says by its URL whose it is before it starts
+    for (const sentFirst of ["answered", "unanswered"] as const) {
+      it.effect(`commits a goto's own document when its request was sent under the replaced load's identity, the page ${sentFirst}, the reply ${when}`, () =>
+        interrupting({ ...gotos, loadOf: "page", sentFirst, mislabels: "twice", reply }))
+    }
+  }
+
+  for (const [name, options] of [["goto", sameUrl], ["reload", reloads]] as const) {
+    it.effect(`waits for a ${name}'s own document when the replaced page commits while a route holds its response`, () =>
+      interrupting({ ...options, routed: "held", mislabels: "twice", reply: "between" }))
+
+    for (const routed of ["Continue", "ContinueResponse"] as const) {
+      it.effect(`commits a ${name}'s own document once a route's ${routed} lets its response go`, () =>
+        interrupting({ ...options, routed, mislabels: "twice", reply: "between" }))
+    }
+  }
 
   it.effect("waits for the authenticated response when the replaced page commits before the challenge is answered", () =>
     interrupting({ ...sameUrl, challenged: "waiting", mislabels: "twice", reply: "between" }))
