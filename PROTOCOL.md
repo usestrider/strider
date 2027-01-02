@@ -510,10 +510,11 @@ Adapter responsibilities:
     second start at that URL, under another identity, while the command is unanswered and no other command waits for
     that URL, is the command's, unless the command's error reply was received first, or it is a restart of the same
     load (no commit, no failed request, and no document request of its own). A reply naming an identity that hasn't
-    started settles it the same way, and one naming the first load's confirms it. The command's id then goes with the
+    started, read before the first load commits, settles it the same way. One naming the first load's confirms it, as
+    does one read after that commit that names an identity never started, as Firefox can answer a `reload`. The command's id then goes with the
     second load, and the earlier one gets an id of its own. A commit of a guessed load reports its document at once,
-    under the command's id, which stays its creator even if the load turns out to be the earlier one. The navigation
-    ends only when the guess is settled: by the reply, which Firefox sends as its next message after the commit, by
+    under the command's id, which stays its creator even if the load turns out to be the earlier one. The document's readiness is reported after the navigation's end, and the
+    navigation ends only when the guess is settled: by the reply, which Firefox sends as its next message after the commit, by
     another start, or, where Firefox never replies, once the document has loaded and the page has twice answered an
     evaluation with no start. Interrupting the command, or closing the page, ends it on what committed.
     Clear aliases when their
