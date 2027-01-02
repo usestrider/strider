@@ -72,6 +72,7 @@ import {
   supports,
   workerFetchesBypassCache
 } from "./capabilities.ts"
+import { backFromPage } from "./leaveFromPage.ts"
 import * as SharedContext from "./sharedContext.ts"
 
 const timeout = 60_000
@@ -6361,11 +6362,17 @@ export const declarations = (
             const inCross = yield* (yield* page.frame(page.locator("#cross")).resolve).evaluateInMainWorld(read)
             return [inPage, inSame, inCross]
           })
-          const leaveWhile = Effect.fnUntraced(function*<E, R>(change: Effect.Effect<unknown, E, R>) {
+          const leaveWhile = Effect.fnUntraced(function*<E, R>(
+            change: Effect.Effect<unknown, E, R>,
+            back: "command" | "page" = "command"
+          ) {
             const loaded = yield* PageNavigation.next(page, { url: "**", waitUntil: "load" })
             yield* page.getByRole("link", { name: "leave" }).click()
             yield* loaded
             yield* change
+            if (back === "page") {
+              return yield* backFromPage(page)
+            }
             assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
           })
           return { inEach, leaveWhile }
@@ -6396,7 +6403,7 @@ export const declarations = (
                 addEventListener("pageshow", () => Reflect.set(window, "shown", new Date().getUTCFullYear()))
               })
               const real = new Date().getUTCFullYear()
-              yield* leaveWhile(page.clock.install({ mode: "controlled", at: "2000-01-01T00:00:00Z" }))
+              yield* leaveWhile(page.clock.install({ mode: "controlled", at: "2000-01-01T00:00:00Z" }), "page")
               assert.deepStrictEqual(
                 yield* inEach(() => new Date().getUTCFullYear()),
                 [2000, 2000, 2000]

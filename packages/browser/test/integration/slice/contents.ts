@@ -72,6 +72,7 @@ import { garbage } from "./garbage.ts"
 import { leaveFromPage } from "./leaveFromPage.ts"
 import { overlays } from "./overlays.ts"
 import { pageConstructors } from "./pageConstructors.ts"
+import { pageTraversal } from "./pageTraversal.ts"
 import { scriptTags } from "./scriptTags.ts"
 import * as SharedContext from "./sharedContext.ts"
 import { subframeHistory } from "./subframeHistory.ts"
@@ -276,6 +277,7 @@ export const contents = (
       frameVisibility(name, it)
       garbage(name, it)
       subframeHistory(name, it)
+      pageTraversal(name, it)
 
       it.effect("preserves viewport assertions while a locator handler is registered", () =>
         Effect.gen(function*() {
@@ -2337,7 +2339,8 @@ export const contents = (
               const page = yield* SharedContext.newPage
               const url = fixtureUrl(
                 origin,
-                `<script>window.early = Promise.reject(new Error("early")); window.bare = Promise.reject(new TypeError())</script>`
+                // The slow script leaves the page loading while Strider would have the chance to evaluate in it
+                `<script src="/slow.js"></script><script>window.early = Promise.reject(new Error("early")); window.bare = Promise.reject(new TypeError())</script>`
               )
               const isolated = yield* supports("isolatedWorlds")
               const thrown = Effect.fnUntraced(function*(
