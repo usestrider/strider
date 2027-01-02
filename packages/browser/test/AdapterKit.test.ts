@@ -34,6 +34,7 @@ import { withProtocolScheduler } from "./utils/ProtocolScheduler.ts"
 const control = (before: () => void = () => {}): ProtocolClient.FoldControl => ({
   sync: () => {},
   settled: () => Effect.void,
+  caughtUpOn: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
   end: () => {},

@@ -1015,6 +1015,29 @@ describe("ProtocolClient", () => {
       assert.deepStrictEqual(order, ["attach", "load 1", "end S1", "load 2", "end P"])
     }))
 
+  it.effect("catches up on a session with what arrives while it waits", () =>
+    Effect.gen(function*() {
+      const browser = yield* makeBrowser
+      const first = yield* Deferred.make<void>()
+      const second = yield* Deferred.make<void>()
+      const made = makeFold({ apply: ({ timestamp }) => Deferred.await(timestamp === 1 ? first : second) })
+      let control!: ProtocolClient.FoldControl
+      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
+        fold: (value) => made.fold(control = value)
+      })
+      yield* browser.receive({ method: "Page.loadEventFired", params: { timestamp: 1 } })
+      yield* browser.delivered
+      const drained = yield* client.root.drainObserved.pipe(Effect.forkChild({ startImmediately: true }))
+      const caughtUp = yield* control.caughtUpOn(client.root).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* browser.receive({ method: "Page.loadEventFired", params: { timestamp: 2 } })
+      yield* browser.delivered
+      yield* Deferred.succeed(first, undefined)
+      yield* Fiber.join(drained)
+      assert.isUndefined(caughtUp.pollUnsafe())
+      yield* Deferred.succeed(second, undefined)
+      yield* Fiber.join(caughtUp)
+    }).pipe(Effect.scoped))
+
   for (
     const { name, throughs } of [
       { name: "a snapshot that reaches past it", throughs: [1000] },

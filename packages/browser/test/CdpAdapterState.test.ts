@@ -93,6 +93,7 @@ const session = {
 const control: ProtocolClient.FoldControl = {
   sync: () => {},
   settled: () => Effect.void,
+  caughtUpOn: () => Effect.void,
   session: () => undefined,
   received: () => undefined,
   end: () => {},
@@ -11491,9 +11492,13 @@ describe("CDP script calls into a page being left", () => {
           })
       }) as unknown as ProtocolClient.Session
     let received = () => {}
-    const { state, page, target } = yield* withPage(
-      { ...session, drainObserved: Effect.suspend(() => (received(), Effect.void)) } as ProtocolClient.Session
-    )
+    const fixture = yield* withPage()
+    const { page, target } = fixture
+    // What the page's session has received is folded only once it is caught up on
+    const state: State.State = {
+      ...fixture.state,
+      control: { ...control, caughtUpOn: () => Effect.sync(() => received()) }
+    }
     Object.assign(target, { page })
     const main = state.frames.get("T1")!
     const show = (frame: State.FrameEntry, loaderId: string) =>
@@ -20642,6 +20647,7 @@ describe("CDP popup opener reservations", () => {
     const localControl: ProtocolClient.FoldControl = {
       ...control,
       settled: () => Effect.void,
+      caughtUpOn: () => Effect.void,
       session: (key) => sessions.get(key),
       received: (key) => sessions.get(key)
     }

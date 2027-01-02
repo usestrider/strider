@@ -1569,7 +1569,7 @@ const runEvaluate = Effect.fnUntraced(function*(
       const awaitPage = owner === undefined || realm.target === owner.target ? undefined : Effect.gen(function*() {
         const ready = Effect.gen(function*() {
           // The page's contexts may be cleared by an event received and not yet folded
-          if (leavingDocument(state, owner)) yield* owner.target.session.drainObserved
+          if (leavingDocument(state, owner)) yield* state.control.caughtUpOn(owner.target.session)
           if (callHeld(state, owner, realm)) {
             yield* state.buffer.waitFor(() => callHeld(state, owner, realm) ? undefined : true)
           }

@@ -242,6 +242,13 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
           ingest.settles.push(done)
           return Deferred.await(done)
         }),
+      caughtUpOn: function caughtUpOn(session): Effect.Effect<void> {
+        return Effect.suspend(() => {
+          const ingest = ingests.get(session)
+          if (ingest === undefined || ingest.finished || ingest.processed >= ingest.lastQueued) return Effect.void
+          return Effect.andThen(drained(ingest), caughtUpOn(session))
+        })
+      },
       session: (key) => options.session(key, handling ?? handled),
       received: options.received,
       end: options.end,
