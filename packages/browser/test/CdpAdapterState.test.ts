@@ -26121,7 +26121,15 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       answer: [],
       replays: {}
     }
-    const emit = (method: string, params: object, sessionId = "P") => browser.receive({ method, params, sessionId })
+    const emit = (method: string, params: object, sessionId = "P") => {
+      const attached = params as { readonly sessionId?: string; readonly targetInfo?: { readonly type?: string } }
+      return browser.receive({ method, params, sessionId }).pipe(Effect.andThen(
+        // Chromium sends it as a session attaches to a worker whose script has run
+        method === "Target.attachedToTarget" && attached.targetInfo?.type === "worker"
+          ? browser.receive({ method: "Inspector.workerScriptLoaded", params: {}, sessionId: attached.sessionId! })
+          : Effect.void
+      ))
+    }
     const info = (targetId: string, type: string, extra: object = {}) => ({
       targetId,
       type,
@@ -26164,6 +26172,10 @@ describe("CDP frames of a page the back/forward cache restores", () => {
               error: { code: -32602, message: "No target with given id found" }
             })
           }
+          continue
+        }
+        if (command.method === "Runtime.evaluate") {
+          yield* reply({ result: { type: "string", value: "ran" } })
           continue
         }
         if (command.method === "Page.getFrameTree") {

@@ -301,6 +301,8 @@ export interface TargetEntry {
    * for a cached iframe, and no realm for a cached worker.
    */
   cached?: boolean | undefined
+  /** For a dedicated worker found running: set until it is known whether its document is the current one. */
+  placing?: boolean | undefined
   /** For a session kept through the cache, or one attached under such a session, once its document is cached. */
   readonly kept?: KeptFrame | undefined
   /**
@@ -453,7 +455,7 @@ export interface TargetEntry {
    */
   mirrorAttach?: Deferred.Deferred<void> | undefined
   /**
-   * For a dedicated worker attached waiting for the debugger: done once its script has loaded, or it has ended.
+   * For a dedicated worker: done once its script has loaded, or it has ended.
    * Evaluations in its realm wait on it (`Evaluation.evaluate`).
    */
   scriptLoaded?: Deferred.Deferred<void> | undefined
@@ -1667,10 +1669,13 @@ export interface State extends Kit.Ending {
   readonly contextsByCdp: Map<string, ContextEntry>
   readonly targets: Map<ProtocolClient.Session, TargetEntry>
   readonly targetsById: Map<string, TargetEntry>
-  /** The page loader and parent target of each direct dedicated worker, until Chromium destroys the target. */
+  /**
+   * The page loader and parent target of each direct dedicated worker, until Chromium destroys the target. The loader
+   * is unknown for one found running that has yet to show it belongs to the current document (`placeWorker`).
+   */
   readonly workerOwners: Map<
     Target.TargetID,
-    { readonly page: L1Target.NavigableId; readonly loaderId: string; readonly parentId: string }
+    { readonly page: L1Target.NavigableId; readonly loaderId: string | undefined; readonly parentId: string }
   >
   /**
    * What was reported for each dedicated worker, nested ones included, by target id, until Chromium destroys the
