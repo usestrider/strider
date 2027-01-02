@@ -1287,7 +1287,9 @@ const commitRestored = (
   evidence: string,
   addFrames: AddFrames,
   /** What was held, where the caller had to take it before this. */
-  taken?: Array<HeldEvent>
+  taken?: Array<HeldEvent>,
+  /** Waiting realms the window no longer lists (`commit`). */
+  stale?: ReadonlySet<RealmEntry>
 ) => {
   // A restored page that has changed its URL already, as the held history updates show, is looked for at the one the
   // traversal was announced at first: the new one may be another document's
@@ -1306,7 +1308,8 @@ const commitRestored = (
       : { _tag: "Restored", navigation: entry.id, from: from.id },
     entry.bidi,
     evidence,
-    true
+    true,
+    stale
   )
   // The restored document has had every URL the one it restores had: a traversal within it may return to one
   for (const past of from?.urls ?? []) document.urls.add(past)
@@ -1365,12 +1368,17 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
     const origin = timeOrigin?.type === "number" ? Number(timeOrigin.value) : undefined
     // Strider's world doesn't name the main realm beside it, and Firefox can replace one it announced without
     // reporting its end, as while a restored page's dialog is open: the window's realms, listed after the answer,
-    // are to hold both
+    // are to hold both. One already waiting as they are asked for, and not among them, is an id the window had before
+    const waiting = [...navigable.pendingRealms]
     const listed = yield* state.send(
       Script.getRealms({ context: navigable.bidi as BrowsingContext.BrowsingContext })
     ).pipe(Effect.orElseSucceed(() => undefined))
     const live = new Set(listed?.realms.map((each) => each.realm))
     if (!live.has(realm.bidi) || !live.has(result.realm)) return
+    const stale = new Set(waiting.filter((each) => !live.has(each.bidi)))
+    /** A main realm announced since, which the list is too old to judge: its own check is to commit. */
+    const newer = (each: RealmEntry) =>
+      each.world._tag === "Main" && !each.ended && !live.has(each.bidi) && !stale.has(each)
     const restored = () => {
       const entry = inFlight()
       // Strider's world in the waiting window is what answered, rather than in the one being left
@@ -1378,6 +1386,7 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
       if (answering === undefined || !navigable.pendingRealms.includes(answering)) return undefined
       // A window given a new realm, as after a download, keeps its old one
       if (!valid(realm) || entry === undefined || !mainLeft(navigable)) return undefined
+      if (navigable.pendingRealms.some(newer)) return undefined
       if (url !== "about:blank") return entry
       const older = navigable.past.size > 0 && origin !== undefined && origin < Math.min(...entry.starts.values()) - 50
       return older && Kit.normalize(entry.url) === url ? entry : undefined
@@ -1405,7 +1414,7 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
           initiatedAs: "traversal"
         }, true)
       }
-      commitRestored(state, navigable, restoration, entry, realm, url, evidence, addFrames, held)
+      commitRestored(state, navigable, restoration, entry, realm, url, evidence, addFrames, held, stale)
     })
   })
   let asking = 0

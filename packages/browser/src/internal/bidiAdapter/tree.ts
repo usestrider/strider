@@ -556,6 +556,10 @@ const replaceDocument = (
   return carried
 }
 
+/**
+ * Commits a navigable's new document. The waiting realms of its origin join it (all of them where either origin is
+ * opaque), whether or not Firefox has reported an end for an earlier one, except those in `stale`.
+ */
 export const commit = (
   state: State,
   navigable: NavigableEntry,
@@ -565,7 +569,12 @@ export const commit = (
   navigation: string | undefined,
   evidence: string,
   /** Whether the document is one restored from the back/forward cache (`DocumentEntry.restored`). */
-  restored?: boolean
+  restored?: boolean,
+  /**
+   * Waiting realms the window no longer lists: ids it had before, whose ends Firefox didn't report. One of the
+   * document's origin doesn't join it: what it had goes to the main realm that does.
+   */
+  stale?: ReadonlySet<RealmEntry>
 ): DocumentEntry => {
   // Frames a restored page has created already are the committing document's
   const kept = navigable.restoring?.created
@@ -623,18 +632,80 @@ export const commit = (
       state.buffer.emit({ _tag: "RealmDocumentAdded", realm: realm.id, document: document.id })
     }
   }
-  // Realms created ahead of the commit, for this document; keep mismatched-origin realms pending until their own
-  // commit or `script.realmDestroyed`.
+  // Realms created ahead of the commit, for this document, whether or not their ends have been reported, except the
+  // `stale` ones; keep mismatched-origin realms pending until their own commit or `script.realmDestroyed`.
   const attach: Array<RealmEntry> = []
+  const earlier: Array<RealmEntry> = []
   let write = 0
   for (const realm of navigable.pendingRealms) {
     if (realm.ended) continue
-    if (eligible(realm)) attach.push(realm)
-    else navigable.pendingRealms[write++] = realm
+    if (!eligible(realm)) navigable.pendingRealms[write++] = realm
+    else if (stale?.has(realm)) earlier.push(realm)
+    else attach.push(realm)
   }
   navigable.pendingRealms.length = write
+  const main = attach.find((realm) => realm.world._tag === "Main")
+  // Before the main realm is announced, which reports what it holds
+  if (main !== undefined) holdFor(main, earlier, document)
   for (const realm of attach) addWindowRealm(state, realm, document)
+  if (main !== undefined) { for (const old of earlier) retireFor(state, old, main) }
   return document
+}
+
+/**
+ * Moves what waiting realms logged to `main`, their window's realm now, ahead of what it holds. Each is checked under
+ * its own id, so a copy Firefox sends again to `main` is reported once.
+ */
+const holdFor = (main: RealmEntry, earlier: ReadonlyArray<RealmEntry>, document: DocumentEntry) => {
+  const held = earlier.flatMap((old) => {
+    if (document.restored) old.takenOver ??= "restored"
+    reportHeld(old, document.navigable.page)
+    return old.held.splice(0).map((fact) =>
+      fact._tag === "ConsoleMessage" || fact._tag === "UncaughtException"
+        ? { ...fact, realm: Option.some(main.id) }
+        : fact
+    )
+  })
+  main.held.unshift(...held)
+}
+
+/**
+ * Ends a realm whose window is now `main`'s. Its BiDi id (and any earlier aliases) stays aliased onto `main` for what
+ * Firefox still attributes to it, and the dedicated workers it started, which still run, become `main`'s.
+ */
+const retireFor = (state: State, old: RealmEntry, main: RealmEntry) => {
+  const bidis = [old.bidi, ...old.aliases]
+  for (const alias of old.aliases) {
+    if (state.realmAliases.get(alias) === old) state.realmAliases.delete(alias)
+  }
+  old.aliases.clear()
+  const ids = [old.id, ...old.aliasIds]
+  for (const id of old.aliasIds) {
+    if (state.regainedIds.get(id) === old) state.regainedIds.delete(id)
+  }
+  old.aliasIds.clear()
+  for (const worker of old.workers) {
+    worker.owner = main
+    main.workers.add(worker)
+  }
+  old.workers.clear()
+  if (old.hadWorker) main.hadWorker = true
+  if (old !== main) old.regainedBy = main
+  removeRealm(state, old, new L1Target.RealmDestroyed({}))
+  for (const bidi of bidis) recordAlias(state, main, bidi)
+  for (const id of ids) recordRegainedId(state, main, id)
+}
+
+const recordAlias = (state: State, main: RealmEntry, bidi: Script.Realm) => {
+  if (bidi === main.bidi) return
+  main.aliases.add(bidi)
+  state.realmAliases.set(bidi, main)
+}
+
+const recordRegainedId = (state: State, main: RealmEntry, id: L1Target.RealmId) => {
+  if (id === main.id) return
+  main.aliasIds.add(id)
+  state.regainedIds.set(id, main)
 }
 
 /**
@@ -722,38 +793,7 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
     )
   ) return false
   const realms = navigable.pendingRealms.splice(0)
-  const recordAlias = (bidi: Script.Realm) => {
-    if (bidi === main.bidi) return
-    main.aliases.add(bidi)
-    state.realmAliases.set(bidi, main)
-  }
-  const recordRegainedId = (id: L1Target.RealmId) => {
-    if (id === main.id) return
-    main.aliasIds.add(id)
-    state.regainedIds.set(id, main)
-  }
-  for (const old of Array.from(document.realms)) {
-    const aliases = [old.bidi, ...old.aliases]
-    for (const alias of old.aliases) {
-      if (state.realmAliases.get(alias) === old) state.realmAliases.delete(alias)
-    }
-    old.aliases.clear()
-    const aliasIds = [old.id, ...old.aliasIds]
-    for (const id of old.aliasIds) {
-      if (state.regainedIds.get(id) === old) state.regainedIds.delete(id)
-    }
-    old.aliasIds.clear()
-    for (const worker of old.workers) {
-      worker.owner = main
-      main.workers.add(worker)
-    }
-    old.workers.clear()
-    if (old.hadWorker) main.hadWorker = true
-    if (old !== main) old.regainedBy = main
-    removeRealm(state, old, new L1Target.RealmDestroyed({}))
-    for (const alias of aliases) recordAlias(alias)
-    for (const id of aliasIds) recordRegainedId(id)
-  }
+  for (const old of Array.from(document.realms)) retireFor(state, old, main)
   for (const displaced of Array.from(document.displaced)) {
     for (const bidi of displaced.bidis) {
       if (state.displacedRealms.get(bidi) === displaced) state.displacedRealms.delete(bidi)
@@ -766,8 +806,8 @@ export const regainWindow = (state: State, navigable: NavigableEntry): boolean =
     }
     displaced.workers.clear()
     if (displaced.hadWorker) main.hadWorker = true
-    for (const bidi of displaced.bidis) recordAlias(bidi)
-    for (const id of displaced.ids) recordRegainedId(id)
+    for (const bidi of displaced.bidis) recordAlias(state, main, bidi)
+    for (const id of displaced.ids) recordRegainedId(state, main, id)
   }
   document.displacedMain = false
   for (const realm of realms) {
