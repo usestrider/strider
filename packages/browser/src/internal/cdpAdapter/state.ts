@@ -1687,6 +1687,24 @@ export interface CaptureGuard {
   readonly replaced: (document: L1Target.DocumentId, received: number) => void
 }
 
+export interface DiscoveredTarget {
+  readonly type: string
+  /** The target it is under. */
+  readonly parent: string | undefined
+  /**
+   * For a worker, the page and the loader of the document it showed as discovery named the worker, and the frame that
+   * started it, where known (`startedIn` in `targets.ts`). The document is the next one where Chromium named the worker
+   * late, and is dropped where its script shows that (`disownLateWorker`).
+   */
+  startedIn:
+    | { readonly page: L1Target.NavigableId; readonly loaderId: string; readonly frameId: string }
+    | undefined
+  /** Whether a session has ever attached to it. A worker that none has may still be held at its start. */
+  attached: boolean
+  /** Whether it has been warned about as not having started. */
+  warned: boolean
+}
+
 export interface State extends Kit.Ending {
   readonly handlers: Kit.Handlers<Event>
   /** The model's wait for a release on a closing page (`AdapterConnection.closingPages`). */
@@ -1963,8 +1981,8 @@ export interface State extends Kit.Ending {
   autoAttachReplied: number | undefined
   /** The service and shared workers attached at connect, whose first syncs the connect waits for. */
   readonly connectWorkers: Array<ProtocolClient.Session>
-  /** The workers and iframes discovery has named and not seen destroyed, with the target each is under. */
-  readonly discovered: Map<string, { readonly type: string; readonly parent: string | undefined }>
+  /** The workers and iframes discovery has named and not seen destroyed (`DiscoveredTarget`). */
+  readonly discovered: Map<string, DiscoveredTarget>
   /** The pages with workers still to be listed (`pendingWorkers.ts`). */
   readonly pendingWorkers: Set<PageEntry>
   /** Who waits for new pages, which their setup waits for. */

@@ -289,6 +289,13 @@ deadline.
 **[`back`](/docs/api/browser/Page#Page.back) can restore a cached page,** reported as
 [`Restored`, not `Committed`](/docs/events/kinds#navigations).
 
+**A worker still starting as its page is left can be stuck once the page is restored.** It answers no message and isn't
+in [`page.workers`](/docs/api/browser/Page#Page.workers). This is Chromium's fault, and Strider can't release the
+worker. Strider logs a warning naming a worker that hasn't started 5 seconds after the restore; it can miss one, or
+name one that the page before started as it was left. If a worker of the page doesn't answer,
+[`page.reload`](/docs/api/browser/Page#Page.reload) starts it again if its script isn't still loading. To avoid it,
+wait for the worker's first message before leaving the page.
+
 **A failed navigation's document is Chromium's error page,** not a navigation of its own.
 
 **Some of Chromium's own pages open only in the default context.** `chrome://apps`, `chrome://extensions`,
