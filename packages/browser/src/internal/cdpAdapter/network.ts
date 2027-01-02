@@ -1030,6 +1030,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         : undefined
       if (request.navigation !== undefined && request.requestId === request.navigation.loaderId) {
         request.navigation.responded = true
+        const { frame } = request.navigation
+        // Comes before Chromium begins to switch documents, which the clear of the page's contexts may not
+        if (frame.parent === undefined && !request.navigation.ended) frame.page.swapping = true
         // A held response is reported later, and its load can fail first: a 204's failure ends its navigation by it
         request.navigation.status = params.response.status
       }
