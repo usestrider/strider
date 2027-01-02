@@ -1,11 +1,14 @@
-/** The native capture/navigation overlap, followed by an explicit replacement capture. */
+/** Captures a navigation replaces, and captures of a page behind another of its context. */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Page, Pixels } from "@usestrider/browser"
+import { Browser, Capability, Deadline, Page, Pixels, Popup } from "@usestrider/browser"
+import { Chromium } from "@usestrider/browser/chromium"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as Layer from "effect/Layer"
+import * as Queue from "effect/Queue"
 import * as Stream from "effect/Stream"
 import * as BrowserImpl from "../../../src/internal/browser.ts"
 import * as CdpAdapter from "../../../src/internal/cdpAdapter.ts"
@@ -14,6 +17,112 @@ import { site } from "../adapter/harness.ts"
 import { chromium } from "../browsers.ts"
 
 const timeout = 60_000
+
+// Long enough for a new tab's opening to have stopped redrawing the window, which can answer an early capture
+const settle = Effect.sleep("1500 millis")
+
+const backend = Chromium.layer({ executablePath: chromium.executable }).pipe(Layer.provideMerge(NodeServices.layer))
+
+describe("Chromium capture behind another page", () => {
+  layer(backend, { excludeTestServices: true })((it) => {
+    it.effect(
+      "captures a viewport, a full page and an element of a page behind another",
+      () =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          yield* page.setContent("<p>Hello</p><div style='height:3000px'></div>")
+          yield* context.newPage
+          yield* settle
+          for (const area of ["viewport", "fullPage", { element: page.locator("p") }] as const) {
+            yield* page.screenshot({ area }).pipe(Deadline.within("5 seconds"))
+          }
+        }),
+      timeout
+    )
+
+    it.effect(
+      "captures the opener behind its popup under system focus",
+      () =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext({ focus: "system" })
+          const opener = yield* context.newPage
+          yield* opener.setContent("<button onclick=\"window.open('about:blank')\">Open</button>")
+          const popup = yield* Popup.next(opener)
+          yield* opener.getByText("Open").click()
+          yield* popup
+          yield* settle
+          // What the click changed answers the first capture, so the second is the one that finds the page still
+          for (let i = 0; i < 2; i++) yield* opener.screenshot().pipe(Deadline.within("5 seconds"))
+        }),
+      timeout
+    )
+
+    it.effect(
+      "leaves a recording of the page behind its size and its frames",
+      () =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          yield* page.setContent("<p>Hello</p>")
+          const frames = yield* Queue.unbounded<string>()
+          const cast = yield* page.capability(Capability.Screencast)
+          yield* cast.frames.pipe(
+            Stream.runForEach((frame) => Queue.offer(frames, `${frame.width}x${frame.height}`)),
+            Effect.forkScoped
+          )
+          const size = yield* Queue.take(frames).pipe(Deadline.within("5 seconds"))
+          yield* context.newPage
+          yield* settle
+          for (let i = 0; i < 3; i++) yield* page.screenshot().pipe(Deadline.within("5 seconds"))
+          yield* Queue.clear(frames)
+          yield* page.evaluateInMainWorld(() => {
+            document.body.style.background = "green"
+          })
+          assert.strictEqual(yield* Queue.take(frames).pipe(Deadline.within("5 seconds")), size)
+        }),
+      timeout
+    )
+  })
+
+  layer(NodeServices.layer, { excludeTestServices: true })((it) => {
+    it.effect(
+      "starts no screencast to capture a page alone in its context",
+      () =>
+        Effect.gen(function*() {
+          const sent: Array<string> = []
+          const recorded = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+            const { transport } = yield* ChromiumLauncher.launch({
+              startupWindow: true,
+              executablePath: chromium.executable
+            })
+            return yield* CdpAdapter.connect(
+              {
+                ...transport,
+                send: (message: string) =>
+                  Effect.suspend(() => {
+                    sent.push(JSON.parse(message).method)
+                    return transport.send(message)
+                  })
+              },
+              { sink, ownership: "launched" }
+            )
+          }))
+          yield* Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* page.setContent("<p>Hello</p>")
+            const before = sent.length
+            yield* page.screenshot()
+            const during = sent.slice(before)
+            assert.include(during, "Page.captureScreenshot")
+            assert.notInclude(during, "Page.startScreencast")
+            assert.notInclude(during, "Target.attachToTarget")
+          }).pipe(Effect.scoped, Effect.provide(recorded))
+        }),
+      timeout
+    )
+  })
+})
 
 describe("Chromium capture invalidation", () => {
   layer(NodeServices.layer, { excludeTestServices: true })((it) => {
