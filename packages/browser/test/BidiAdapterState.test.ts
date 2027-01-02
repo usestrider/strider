@@ -8153,7 +8153,7 @@ describe("BidiAdapter state", () => {
   // Reduced from Firefox 158's recorded traffic: a navigate sent as the previous document's load fires, to a host
   // that doesn't resolve, never gets its reply. Firefox restarts the navigation under a second identity, or tags the
   // old load with an identity it never starts, and commits the error page; the command stays unanswered.
-  for (const sequence of ["restarted", "single start", "replied"] as const) {
+  for (const sequence of ["restarted", "restarted after clock skew", "single start", "replied"] as const) {
     it.effect(`ends a navigation to an unresolvable host from its error page when Firefox ${sequence === "replied" ? "replies" : `never replies, ${sequence}`}`, () =>
       Effect.gen(function*() {
         const prior = "http://proxy.test/apex"
@@ -8186,14 +8186,21 @@ describe("BidiAdapter state", () => {
           url: at,
           timestamp
         })
+        if (sequence === "restarted after clock skew") {
+          Object.assign(state.options, { ownership: "attached" })
+          vi.mocked(Date.now).mockReturnValue(3)
+        }
         // The previous goto resolved at its commit, before its document's load
         event("browsingContext.navigationStarted", info("prior", 1, prior))
         event("browsingContext.navigationCommitted", info("prior", 2, prior))
         event("browsingContext.domContentLoaded", info("prior", 3, prior))
+        // The connected browser's clock fell 20 ms behind this one since the previous document committed.
+        if (sequence === "restarted after clock skew") vi.mocked(Date.now).mockReturnValue(25)
         const running = yield* Effect.forkChild(
           Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
         )
         yield* Deferred.await(entered)
+        if (sequence === "restarted after clock skew") vi.mocked(Date.now).mockReturnValue(35)
         const reserved = page.expected.list[0]!.id
         event("browsingContext.navigationFailed", info("prior", 9, prior))
         const request = {
@@ -8202,7 +8209,7 @@ describe("BidiAdapter state", () => {
           isBlocked: false,
           request: { request: "request", url, method: "GET", headers: [], destination: "document", bodySize: 0 }
         }
-        if (sequence === "restarted") {
+        if (sequence === "restarted" || sequence === "restarted after clock skew") {
           event("browsingContext.navigationStarted", info("A", 10))
           event("network.beforeRequestSent", request)
           event("browsingContext.load", info("A", 8, prior))
