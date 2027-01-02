@@ -277,10 +277,10 @@ export interface FoldControl {
    */
   readonly settled: (session: Session) => Effect.Effect<void>
   /**
-   * Waits until nothing received on the session is left to handle, what arrives while it waits included, which the
-   * session's `drainObserved` leaves out. The caller resumes with no message of the session received and unhandled.
+   * `undefined` where no `Runtime.executionContextsCleared` received on the session is left to handle, and otherwise
+   * a wait for the last one received by now to be handled.
    */
-  readonly caughtUpOn: (session: Session) => Effect.Effect<void>
+  readonly pendingClear: (session: Session) => Effect.Effect<void> | undefined
   /**
    * The session attached under a key, as the fold knows it: the last one attached by the message the worker is
    * handling or one before it, found until the fold has heard of its end. While an event folds, that message is the

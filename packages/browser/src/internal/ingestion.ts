@@ -70,6 +70,8 @@ export interface Ingest {
   lastQueued: number
   /** The receive sequence of the last event the worker folded and published. */
   processed: number
+  /** The receive sequence of the last `Runtime.executionContextsCleared` received on the session. */
+  lastClear: number
   /** Events are held for the fold until a sync completes. */
   holding: boolean
   /** The syncs started and not yet done in the worker. */
@@ -242,12 +244,10 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
           ingest.settles.push(done)
           return Deferred.await(done)
         }),
-      caughtUpOn: function caughtUpOn(session): Effect.Effect<void> {
-        return Effect.suspend(() => {
-          const ingest = ingests.get(session)
-          if (ingest === undefined || ingest.finished || ingest.processed >= ingest.lastQueued) return Effect.void
-          return Effect.andThen(drained(ingest), caughtUpOn(session))
-        })
+      pendingClear: (session) => {
+        const ingest = ingests.get(session)
+        if (ingest === undefined || ingest.finished || ingest.processed >= ingest.lastClear) return undefined
+        return drained(ingest, ingest.lastClear)
       },
       session: (key) => options.session(key, handling ?? handled),
       received: options.received,
@@ -290,6 +290,7 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
         epoch: 0,
         lastQueued: received,
         processed: received,
+        lastClear: 0,
         holding: fold !== undefined && attached,
         syncs: 0,
         syncFibers: [],
@@ -316,6 +317,8 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       ingest.queuedEvents++
       ingest.queuedBytes += bytes
       ingest.lastQueued = received
+      // Noted as it arrives, so one still queued, held for a sync, or discarded by an overload is known of
+      if (method === "Runtime.executionContextsCleared") ingest.lastClear = received
       queued = received
       Queue.offerUnsafe(inbox, { _tag: "Event", received, ingest, method, params, bytes, epoch: ingest.epoch })
       if (ingest.queuedEvents > limits.events || ingest.queuedBytes > limits.bytes) {
@@ -337,11 +340,13 @@ export const make: (options: Options) => Effect.Effect<Ingestion, never, Scope.S
       Queue.offerUnsafe(inbox, { _tag: "End", received, ingest, reason })
     }
 
-    const drained = (ingest: Ingest): Effect.Effect<void> =>
+    /** Waits until what was received on the session through `through`, or so far, is handled. */
+    const drained = (ingest: Ingest, through?: number): Effect.Effect<void> =>
       Effect.suspend(() => {
-        if (ingest.finished || ingest.processed >= ingest.lastQueued) return Effect.void
+        const target = through ?? ingest.lastQueued
+        if (ingest.finished || ingest.processed >= target) return Effect.void
         const done = Deferred.makeUnsafe<void>()
-        ingest.drains.push({ target: ingest.lastQueued, done })
+        ingest.drains.push({ target, done })
         return Deferred.await(done)
       })
 

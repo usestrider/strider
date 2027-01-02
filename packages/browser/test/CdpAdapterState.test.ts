@@ -93,7 +93,7 @@ const session = {
 const control: ProtocolClient.FoldControl = {
   sync: () => {},
   settled: () => Effect.void,
-  caughtUpOn: () => Effect.void,
+  pendingClear: () => undefined,
   session: () => undefined,
   received: () => undefined,
   end: () => {},
@@ -11494,10 +11494,14 @@ describe("CDP script calls into a page being left", () => {
     let received = () => {}
     const fixture = yield* withPage()
     const { page, target } = fixture
-    // What the page's session has received is folded only once it is caught up on
+    // A clear the page's session has received is folded only once it is waited for
+    let pending = unfolded
     const state: State.State = {
       ...fixture.state,
-      control: { ...control, caughtUpOn: () => Effect.sync(() => received()) }
+      control: {
+        ...control,
+        pendingClear: () => pending ? Effect.sync(() => ((pending = false), received())) : undefined
+      }
     }
     Object.assign(target, { page })
     const main = state.frames.get("T1")!
@@ -11543,7 +11547,7 @@ describe("CDP script calls into a page being left", () => {
     Object.assign(navigation, { traversal })
     const handlers = Evaluation.register(Kit.handlers<State.Event>())
     const clear = () => handlers.apply("Runtime.executionContextsCleared", {}, { state, target, received: 1 })
-    if (unfolded) received = () => (received = () => {}, clear())
+    if (unfolded) received = clear
     else clear()
     yield* state.buffer.flush
     const call = (realm: State.RealmEntry) =>
@@ -11613,6 +11617,33 @@ describe("CDP script calls into a page being left", () => {
         })
       ).pipe(Effect.scoped))
   }
+
+  it.effect("holds a call for a clear received while it waits for an earlier one", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const clears = yield* Effect.forEach([1, 2], () => Deferred.make<void>())
+        const waiting = [...clears]
+        const { state, iframe, sent, call } = yield* leaving(true)
+        Object.assign(state, {
+          control: {
+            ...state.control,
+            pendingClear: () =>
+              waiting.length === 0
+                ? undefined
+                : Deferred.await(waiting[0]!).pipe(Effect.andThen(Effect.sync(() => void waiting.shift())))
+          }
+        })
+        const calling = yield* call(iframe.realm)
+        yield* Deferred.succeed(clears[0]!, undefined)
+        yield* drain
+        assert.isUndefined(calling.pollUnsafe())
+        assert.deepStrictEqual(sent, [])
+        Tree.removeRealm(state, iframe.realm, new Target.RealmDestroyed({}))
+        yield* state.buffer.flush
+        assertGone(yield* Fiber.join(calling))
+        assert.deepStrictEqual(sent, [])
+      })
+    ).pipe(Effect.scoped))
 
   it.effect("sends a call into a frame the incoming document added", () =>
     Effect.gen(function*() {
@@ -20647,7 +20678,7 @@ describe("CDP popup opener reservations", () => {
     const localControl: ProtocolClient.FoldControl = {
       ...control,
       settled: () => Effect.void,
-      caughtUpOn: () => Effect.void,
+      pendingClear: () => undefined,
       session: (key) => sessions.get(key),
       received: (key) => sessions.get(key)
     }
@@ -26731,10 +26762,11 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* h.leaveAndReturn
         yield* h.settle
         const realm = h.facts.find((fact) => fact._tag === "RealmAdded")!.realm
-        // Lose an event on the page. Its tree is still outstanding when the iframe clears its own contexts.
+        // Lose an event on the page, whose tree is still outstanding as its contexts are cleared, and then the iframe's
         h.trees.held = true
         yield* h.emit("Page.frameNavigated", {})
         const read = yield* h.pendingRead
+        yield* h.emit("Runtime.executionContextsCleared", {})
         const call = yield* h.adapter.evaluate(realm, {
           functionDeclaration: "() => 1",
           arguments: [],
@@ -26756,6 +26788,44 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         assert.isDefined(ended, "the call still waits for the page's tree after its realm ended")
       })
     ))
+
+  for (const leaving of [false, true]) {
+    const during = leaving ? "with a navigation in flight and events queued" : "with no clear received"
+    it.live(`sends an iframe call during a page resync ${during}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          yield* h.attachIframe("child", "T1")
+          yield* h.settle
+          yield* h.emit("Runtime.executionContextCreated", context(7, "child"), "child")
+          yield* h.settle
+          const realm = h.facts.find((fact) => fact._tag === "RealmAdded")!.realm
+          if (leaving) {
+            yield* h.emit("Page.frameStartedNavigating", {
+              frameId: "T1",
+              loaderId: "next",
+              url: "https://next.test/",
+              navigationType: "differentDocument"
+            })
+            yield* h.settle
+          }
+          h.trees.held = true
+          yield* h.emit("Page.frameNavigated", {})
+          const read = yield* h.pendingRead
+          // Held behind the resync
+          if (leaving) yield* h.emit("Page.lifecycleEvent", { frameId: "T1", loaderId: "next", name: "init" })
+          yield* h.adapter.evaluate(realm, {
+            functionDeclaration: "() => 1",
+            arguments: [],
+            awaitPromise: true,
+            result: "value",
+            userActivation: false
+          }).pipe(Effect.forkChild({ startImmediately: true }))
+          yield* h.settle
+          assert.isTrue(h.sent.some((command) => command.method === "Runtime.callFunctionOn"))
+          yield* h.browser.receive({ id: read, sessionId: "P", result: { frameTree: tree() } })
+        })
+      ))
+  }
 
   it.live("folds the page's events after a resync during a traversal", () =>
     run((h) =>

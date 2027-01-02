@@ -1567,11 +1567,16 @@ const runEvaluate = Effect.fnUntraced(function*(
       // The page's own session is moved to the incoming document, so only the others need holding
       const owner = realm.target.page
       const awaitPage = owner === undefined || realm.target === owner.target ? undefined : Effect.gen(function*() {
+        const ended = state.buffer.waitFor(() => realm.ended ? true : undefined)
         const ready = Effect.gen(function*() {
-          // The page's contexts may be cleared by an event received and not yet folded
-          if (leavingDocument(state, owner)) yield* state.control.caughtUpOn(owner.target.session)
-          if (callHeld(state, owner, realm)) {
-            yield* state.buffer.waitFor(() => callHeld(state, owner, realm) ? undefined : true)
+          // Checked again after each wait, since another clear may have come
+          while (!realm.ended) {
+            // The page's contexts may be cleared by an event received and not yet folded
+            const clear = state.control.pendingClear(owner.target.session)
+            if (clear !== undefined) yield* Effect.raceFirst(clear, ended)
+            else if (callHeld(state, owner, realm)) {
+              yield* state.buffer.waitFor(() => callHeld(state, owner, realm) ? undefined : true)
+            } else return
           }
         })
         if (Option.isNone(yield* ready.pipe(BrowserClock.until(at)))) {

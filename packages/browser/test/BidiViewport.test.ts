@@ -42,7 +42,7 @@ interface Sent {
 const control: ProtocolClient.FoldControl = {
   sync: () => {},
   settled: () => Effect.void,
-  caughtUpOn: () => Effect.void,
+  pendingClear: () => undefined,
   session: () => undefined,
   received: () => undefined,
   end: () => {},

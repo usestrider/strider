@@ -49,7 +49,7 @@ import type * as Automation from "../src/webkit-automation-protocol/Automation.t
 const control: ProtocolClient.FoldControl = {
   sync: () => {},
   settled: () => Effect.void,
-  caughtUpOn: () => Effect.void,
+  pendingClear: () => undefined,
   session: () => undefined,
   received: () => undefined,
   end: () => {},
