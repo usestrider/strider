@@ -5357,6 +5357,50 @@ describe("Chromium capture document replacement", () => {
       assert.strictEqual(error.reason._tag, "InvalidInput")
     }))
 
+  it.effect("refuses a scaled clip whose total is over 16384 × 16384 image pixels only once rounded", () =>
+    Effect.gen(function*() {
+      const clip = { x: -2, y: 0, width: 21846, height: 21845 }
+      const error = yield* Effect.flip(LeftOfPage.split(clip, 0.75, 0))
+      assert.strictEqual(error.reason._tag, "InvalidInput")
+    }))
+
+  it.effect("attributes a captured PNG that the page can't decode to the capture", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+      assert(ready._tag === "PageReady")
+      const pending = yield* Effect.forkScoped(Effect.flip(h.connection.screenshot(ready.page, leftOfPage)))
+      yield* replyScreenshotGeometry(h)
+      for (let index = 0; index < 2; index++) {
+        const capture = yield* Queue.take(h.captures)
+        yield* h.browser.receive({ id: capture.id, sessionId: capture.sessionId, result: { data: "!!!!" } })
+      }
+      const draw = yield* Queue.take(h.preparation)
+      // The function sent to the page runs here, on what it was sent: it fails before it needs a canvas
+      const sent = draw.params?.arguments as ReadonlyArray<{ readonly value: unknown }>
+      const drawPart = new Function(`return ${String(draw.params?.functionDeclaration)}`)() as (
+        ...args: ReadonlyArray<unknown>
+      ) => Promise<null>
+      const result = yield* Effect.promise(() =>
+        drawPart(...sent.map((argument) => argument.value)).then(
+          (value) => {
+            assert.isNull(value)
+            return { result: { type: "object", subtype: "null", deepSerializedValue: { type: "null" } } }
+          },
+          () => ({
+            result: { type: "object", subtype: "error" },
+            exceptionDetails: { exceptionId: 1, text: "Uncaught", lineNumber: 0, columnNumber: 0 }
+          })
+        )
+      )
+      yield* h.browser.receive({ id: draw.id, sessionId: draw.sessionId, result })
+      const error = yield* Fiber.join(pending)
+      assert(error.reason._tag === "Protocol", error.reason._tag)
+      const reason = error.reason.error.reason
+      assert(reason._tag === "Decode")
+      assert.strictEqual(reason.method, "Page.captureScreenshot")
+    }).pipe(onTestClock))
+
   it.effect("attributes malformed base64 in the composed image to the command that returned it", () =>
     Effect.gen(function*() {
       const h = yield* sentHeaders()
