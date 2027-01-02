@@ -43,17 +43,19 @@ export const split = (
   pixels: number,
   fromEdge: number
 ): Effect.Effect<Split | undefined, Adapter.AdapterError> => {
-  // Millions of pixels from the edge, the measured distance can be a device pixel off, which is no column of the image
+  // Millions of pixels from the edge, the measured distance can be a device pixel off. The allowance for that only
+  // says whether anything is left of the page: where something is, every whole column of it is.
   const error = Math.min(1, fromEdge * pixels * 2 ** -22)
-  const column = Math.ceil(-clip.x * pixels - 0.01 - error)
-  if (!(column > 0)) return Effect.undefined
+  const left = -clip.x * pixels - 0.01
+  if (!(Math.ceil(left - error) > 0)) return Effect.undefined
+  const column = Math.ceil(left)
   const background = { ...clip, x: 0, y: farAbove - clip.height }
   const from = Math.max(0, clip.x + column / pixels)
   const rest = clip.x + clip.width - from
   if (!(rest > 0)) return Effect.succeed({ background, part: undefined })
-  // Chromium cuts a clip's sides to whole CSS pixels before scaling them
-  const width = Math.trunc(Math.floor(clip.width) * pixels)
-  const height = Math.trunc(Math.floor(clip.height) * pixels)
+  // Chromium cuts a clip's sides to whole CSS pixels before scaling them, and rounds the scaled side
+  const width = Math.round(Math.floor(clip.width) * pixels)
+  const height = Math.round(Math.floor(clip.height) * pixels)
   if (width > maxSide || height > maxSide || width * height > maxPixels) {
     return Effect.fail(refused(
       `an image of at most ${maxSide} pixels a side and ${maxPixels} in all`,
@@ -66,18 +68,24 @@ export const split = (
   })
 }
 
-/** Clears the background from `column` on, draws the part there, and encodes the image, as base64. */
+/**
+ * Clears the background from `column` on, draws the part there, and encodes the image, as base64. `null` where one of
+ * the two captures doesn't decode.
+ */
 const drawPart = `async (background, part, column, type, quality) => {
   const open = async (data) => {
     const bytes = Uint8Array.from(atob(data), (character) => character.charCodeAt(0))
     return createImageBitmap(new Blob([bytes], { type: "image/png" }), { colorSpaceConversion: "none" })
   }
-  const whole = await open(background)
+  const whole = await open(background).catch(() => null)
+  if (whole === null) return null
   const canvas = new OffscreenCanvas(whole.width, whole.height)
   const context = canvas.getContext("2d", { willReadFrequently: true })
   context.drawImage(whole, 0, 0)
   context.clearRect(column, 0, whole.width, whole.height)
-  context.drawImage(await open(typeof part === "string" ? part : part.join("")), column, 0)
+  const drawn = await open(typeof part === "string" ? part : part.join("")).catch(() => null)
+  if (drawn === null) return null
+  context.drawImage(drawn, column, 0)
   const blob = await canvas.convertToBlob({ type, quality })
   const bytes = new Uint8Array(await blob.arrayBuffer())
   let binary = ""
@@ -89,7 +97,7 @@ const text = (value: string): Adapter.LocalValue => ({ _tag: "Value", value: { t
 const number = (value: number): Adapter.LocalValue => ({ _tag: "Value", value: { type: "number", value } })
 
 /**
- * The image of a split clip, drawn in `realm` from the two captures, both base64 PNGs. A PNG too large for one
+ * The bytes of a split clip's image, drawn in `realm` from the two captures, both base64 PNGs. A PNG too large for one
  * message is sent in pieces first.
  */
 export const compose = Effect.fnUntraced(function*(
@@ -121,8 +129,12 @@ export const compose = Effect.fnUntraced(function*(
     ).pipe(
       Effect.flatMap((value) =>
         value.type === "string"
-          ? Effect.succeed(value.value)
-          : Effect.fail(Kit.undecodable("Runtime.callFunctionOn", "the composed image"))
+          ? Kit.decodeBase64(value.value, "Runtime.callFunctionOn")
+          : Effect.fail(
+            value.type === "null"
+              ? Kit.undecodable("Page.captureScreenshot", "its PNG didn't decode in the page")
+              : Kit.undecodable("Runtime.callFunctionOn", "the composed image")
+          )
       )
     )
   if (images.part.length <= pieceLength) return yield* draw(text(images.part))

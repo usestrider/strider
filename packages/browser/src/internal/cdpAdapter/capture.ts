@@ -509,13 +509,12 @@ export const screenshot = Effect.fnUntraced(
     )
     yield* page.target.session.drainObserved
     if (guard !== undefined) yield* guard.check
-    let data = captured.data
     if (split?.part !== undefined && measured !== undefined) {
       // A replaced document leaves no part, and its isolated world can't draw: the guard says why
-      data = yield* LeftOfPage.compose(
+      return yield* LeftOfPage.compose(
         state,
         measured.realm,
-        { background: data, part: captured.part?.data ?? "", column: split.part.column },
+        { background: captured.data, part: captured.part?.data ?? "", column: split.part.column },
         options.format,
         // Chromium's own default for a screenshot
         Option.getOrElse(options.quality, () => 80) / 100
@@ -528,7 +527,7 @@ export const screenshot = Effect.fnUntraced(
         )
       )
     }
-    return yield* Kit.decodeBase64(data, "Page.captureScreenshot")
+    return yield* Kit.decodeBase64(captured.data, "Page.captureScreenshot")
   }
 )
 
