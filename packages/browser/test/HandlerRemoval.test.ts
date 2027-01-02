@@ -276,14 +276,18 @@ it.effect("ends a binding handler that removes its binding, and runs its finaliz
         const registration = yield* Deferred.make<Effect.Effect<void>>()
         const done = yield* Deferred.make<void>()
         let returned = false
-        const binding = yield* context.exposeBinding("answer", schemas, () =>
-          Effect.flatten(Deferred.await(registration)).pipe(
-            Effect.andThen(Effect.sync(() => {
-              returned = true
-              return 42
-            })),
-            Effect.ensuring(Deferred.succeed(done, undefined))
-          ))
+        const binding = yield* context.exposeBinding(
+          "answer",
+          schemas,
+          () =>
+            Effect.flatten(Deferred.await(registration)).pipe(
+              Effect.andThen(Effect.sync(() => {
+                returned = true
+                return 42
+              })),
+              Effect.ensuring(Deferred.succeed(done, undefined))
+            )
+        )
         yield* Deferred.succeed(registration, binding.remove)
         call(getBridge())
         yield* Deferred.await(done)
@@ -496,16 +500,20 @@ for (const trigger of ["removal", "realm end"] as const) {
         Effect.gen(function*() {
           const context = yield* Browser.newContext()
           const ready = yield* Deferred.make<void>()
-          const route: { readonly remove: Effect.Effect<void> } = yield* context.routeWebSocket("**", (socket) =>
-            socket.open({}).pipe(Effect.tap(() =>
-              Effect.gen(function*() {
-                yield* Scope.addFinalizer(
-                  yield* Effect.scope,
-                  Deferred.succeed(started, undefined).pipe(Effect.andThen(route.remove))
-                )
-                yield* Deferred.succeed(ready, undefined)
-              })
-            )), { implementation: "script" })
+          const route: { readonly remove: Effect.Effect<void> } = yield* context.routeWebSocket(
+            "**",
+            (socket) =>
+              socket.open({}).pipe(Effect.tap(() =>
+                Effect.gen(function*() {
+                  yield* Scope.addFinalizer(
+                    yield* Effect.scope,
+                    Deferred.succeed(started, undefined).pipe(Effect.andThen(route.remove))
+                  )
+                  yield* Deferred.succeed(ready, undefined)
+                })
+              )),
+            { implementation: "script" }
+          )
           connect(getBridge())
           yield* Deferred.await(ready)
           if (trigger === "realm end") {
@@ -598,18 +606,20 @@ it.effect("finishes removal from a connection scope finalizer as the browser clo
       (getBridge) =>
         Effect.gen(function*() {
           const context = yield* Browser.newContext()
-          const route: { readonly remove: Effect.Effect<void> } = yield* context.routeWebSocket("**", (socket) =>
-            socket.open({}).pipe(Effect.tap(() =>
-              Effect.gen(function*() {
-                yield* Scope.addFinalizer(
-                  yield* Effect.scope,
-                  Effect.suspend(() =>
-                    route.remove
-                  ).pipe(Effect.andThen(Deferred.succeed(done, undefined)))
-                )
-                yield* Deferred.succeed(ready, undefined)
-              })
-            )), { implementation: "script" })
+          const route: { readonly remove: Effect.Effect<void> } = yield* context.routeWebSocket(
+            "**",
+            (socket) =>
+              socket.open({}).pipe(Effect.tap(() =>
+                Effect.gen(function*() {
+                  yield* Scope.addFinalizer(
+                    yield* Effect.scope,
+                    Effect.suspend(() => route.remove).pipe(Effect.andThen(Deferred.succeed(done, undefined)))
+                  )
+                  yield* Deferred.succeed(ready, undefined)
+                })
+              )),
+            { implementation: "script" }
+          )
           connect(getBridge())
           yield* Deferred.await(ready)
           yield* Effect.forkChild(route.remove, { startImmediately: true })

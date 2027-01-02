@@ -47,13 +47,12 @@ it.effect("bounds target resolution at the input phase independently of the acti
   return Effect.gen(function*() {
     const page = yield* Browser.newPage()
     const owner = (page.locator("button") as LocatorImpl).owner
-    yield* Trace.start(owner.runtime, { _tag: "Page", entry: owner.page }, {
-      screenshots: "off",
-      screencast: "off",
-      domSnapshots: true,
-      responseBodyLimit: undefined,
-      scriptBodies: false
-    }, yield* Effect.scope)
+    yield* Trace.start(
+      owner.runtime,
+      { _tag: "Page", entry: owner.page },
+      { screenshots: "off", screencast: "off", domSnapshots: true, responseBodyLimit: undefined, scriptBodies: false },
+      yield* Effect.scope
+    )
     yield* Effect.gen(function*() {
       const record = yield* Operation.record
       yield* Operation.applyingInput

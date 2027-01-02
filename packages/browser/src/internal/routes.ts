@@ -499,26 +499,27 @@ const toAdapter = (
   })
 
 /** A body read for a handler, failing as a route does under the preset active at body-read time. */
-const bodyError = (owner: Owner, pattern: Redaction.RoutePattern) =>
-(
-  error: Adapter.AdapterError | Deadline.Timeout
-): Effect.Effect<never, Route.RouteError | Target.TargetGone | Deadline.Timeout> =>
-  Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
-    const id = Operation.idNow()
-    const mapped = Operation.fromAdapter(error, id, owner.runtime.backend)
-    const failure: Route.RouteError | Target.TargetGone | Deadline.Timeout = mapped._tag !== "Reason"
-      ? mapped.error
-      : Redaction.withErrorMessage(
-        new Route.RouteError({
-          pattern: Redaction.routePattern(pattern, preset) as Url.Pattern,
-          reason: mapped.reason,
-          diagnostics: Operation.diagnostics(id)
-        }),
-        (p) => `${Redaction.routePattern(pattern, p)}: ${mapped.reason.message}`,
-        preset
-      )
-    return Effect.fail(failure)
-  })
+const bodyError =
+  (owner: Owner, pattern: Redaction.RoutePattern) =>
+  (
+    error: Adapter.AdapterError | Deadline.Timeout
+  ): Effect.Effect<never, Route.RouteError | Target.TargetGone | Deadline.Timeout> =>
+    Effect.flatMap(Diagnostics.CurrentPreset, (preset) => {
+      const id = Operation.idNow()
+      const mapped = Operation.fromAdapter(error, id, owner.runtime.backend)
+      const failure: Route.RouteError | Target.TargetGone | Deadline.Timeout = mapped._tag !== "Reason"
+        ? mapped.error
+        : Redaction.withErrorMessage(
+          new Route.RouteError({
+            pattern: Redaction.routePattern(pattern, preset) as Url.Pattern,
+            reason: mapped.reason,
+            diagnostics: Operation.diagnostics(id)
+          }),
+          (p) => `${Redaction.routePattern(pattern, p)}: ${mapped.reason.message}`,
+          preset
+        )
+      return Effect.fail(failure)
+    })
 
 /** What a handler is given for a paused request. */
 const intercepted = (

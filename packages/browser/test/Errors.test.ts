@@ -193,10 +193,10 @@ describe("StorageState.Json", () => {
       )
       assert.include(json, "AAH+/w==")
       const opfs = (yield* Schema.decodeEffect(StorageState.Json)(json)).origins[0]?.opfs
-      assert.deepEqual(opfs?.map((entry) => [entry._tag, entry.path]), [["Directory", "empty"], [
-        "File",
-        "nested/data.bin"
-      ]])
+      assert.deepEqual(opfs?.map((entry) => [entry._tag, entry.path]), [
+        ["Directory", "empty"],
+        ["File", "nested/data.bin"]
+      ])
       const file = opfs?.[1]
       assert(file?._tag === "File")
       assert.deepEqual([...Redacted.value(file.data)], [...bytes])

@@ -118,8 +118,10 @@ export const registration = (
       Effect.flatMap(Effect.scope, (closing) =>
         Scope.addFinalizer(
           closing,
-          Effect.flatMap(Running, (running) =>
-            finalizer.pipe(Effect.provideService(Running, running), Effect.provideContext(services)))
+          Effect.flatMap(
+            Running,
+            (running) => finalizer.pipe(Effect.provideService(Running, running), Effect.provideContext(services))
+          )
         ))
     )
   }

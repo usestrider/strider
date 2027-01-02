@@ -7,10 +7,11 @@ import { scenario } from "./fixtures/traceVideo.ts"
 
 describe("native trace video", () => {
   for (
-    const [stage, reason] of [["acquisition", "ACQUISITION_REASON"], ["stop", "STOP_REASON"], [
-      "file-read",
-      "READ_REASON"
-    ]] as const
+    const [stage, reason] of [
+      ["acquisition", "ACQUISITION_REASON"],
+      ["stop", "STOP_REASON"],
+      ["file-read", "READ_REASON"]
+    ] as const
   ) {
     it.effect(`retains ${stage} failure as a reader-visible console error across exports`, () =>
       Effect.scoped(Effect.gen(function*() {

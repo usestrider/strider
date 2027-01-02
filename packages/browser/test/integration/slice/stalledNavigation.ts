@@ -530,8 +530,11 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             const closing = yield* Scope.fork(yield* Effect.scope)
             const context = yield* Browser.newContext().pipe(Scope.provide(closing))
             const page = yield* context.newPage.pipe(Scope.provide(closing))
-            yield* page.exposeBinding("answer", { arguments: Schema.Tuple([]), result: Schema.Int }, () =>
-              Effect.succeed(1)).pipe(Scope.provide(closing))
+            yield* page.exposeBinding(
+              "answer",
+              { arguments: Schema.Tuple([]), result: Schema.Int },
+              () => Effect.succeed(1)
+            ).pipe(Scope.provide(closing))
             const messages: Array<string> = []
             const loggers = new Set(yield* Logger.CurrentLoggers)
             loggers.add(Logger.make((entry) => {
@@ -542,11 +545,8 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
               "ws://example.invalid/socket",
               (connection) =>
                 connection.open({
-                  fromPage: (message, reply) =>
-                    reply.send(message)
-                }).pipe(Effect.tap(() =>
-                  Deferred.succeed(opened, connection)
-                )),
+                  fromPage: (message, reply) => reply.send(message)
+                }).pipe(Effect.tap(() => Deferred.succeed(opened, connection))),
               { implementation: "script" }
             ).pipe(Scope.provide(closing), Effect.provideService(Logger.CurrentLoggers, loggers))
             yield* page.goto(served.fixture("<p>start</p>"), { waitUntil: "load" })
@@ -585,14 +585,16 @@ export const stalledNavigation = <E>(name: string, backend: Layer.Layer<Browser.
             const page = yield* Browser.newPage().pipe(Scope.provide(closing))
             yield* page.addInitScript(() => {}).pipe(Scope.provide(closing))
             yield* page.route("**/routed", () => Route.abort()).pipe(Scope.provide(closing))
-            yield* page.exposeBinding("answer", { arguments: Schema.Tuple([]), result: Schema.Int }, () =>
-              Effect.succeed(1)).pipe(Scope.provide(closing))
+            yield* page.exposeBinding(
+              "answer",
+              { arguments: Schema.Tuple([]), result: Schema.Int },
+              () => Effect.succeed(1)
+            ).pipe(Scope.provide(closing))
             yield* page.routeWebSocket(
               "ws://example.invalid/socket",
               (connection) =>
                 connection.open({
-                  fromPage: (message, reply) =>
-                    reply.send(message)
+                  fromPage: (message, reply) => reply.send(message)
                 }),
               { implementation: "script" }
             ).pipe(Scope.provide(closing))

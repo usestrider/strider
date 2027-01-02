@@ -133,11 +133,10 @@ export const connectionState = <E>(
         const page = yield* context.newPage
         assert.lengthOf(pids, 1, "the launch recorded one owned browser process")
         yield* Effect.sync(() => process.kill(pids[0]!, "SIGKILL"))
-        const reasons = yield* Effect.all({
-          browser: browser.closed,
-          context: context.closed,
-          page: page.closed
-        }, { concurrency: "unbounded" }).pipe(Effect.timeout("5 seconds"))
+        const reasons = yield* Effect.all(
+          { browser: browser.closed, context: context.closed, page: page.closed },
+          { concurrency: "unbounded" }
+        ).pipe(Effect.timeout("5 seconds"))
         assert.deepStrictEqual(
           [reasons.browser._tag, reasons.context._tag, reasons.page._tag],
           ["BrowserCrashed", "BrowserCrashed", "BrowserCrashed"]

@@ -114,19 +114,20 @@ const subscribe = Effect.fnUntraced(function*(
 })
 
 /** The user's `where`, after which a message it rejects is passed on. */
-const claiming = <PE, PR>(
-  claimant: ConsoleArguments.Claimant,
-  where: Subscription.Where<ConsoleMessage.ConsoleMessage, PE, PR> | undefined,
-  matched: boolean
-): Subscription.Where<ConsoleMessage.ConsoleMessage, PE, PR> =>
-(message) =>
-  Effect.flatMap(where === undefined ? Effect.succeed(true) : where(message), (taken) =>
-    taken
-      ? Effect.as(matched ? ConsoleArguments.matched(claimant, message) : Effect.void, true)
-      : Effect.as(ConsoleArguments.pass(claimant, message), false)).pipe(
-      // A failed `where` ends the subscription
-      Effect.onError(() => ConsoleArguments.abandoned(claimant))
-    )
+const claiming =
+  <PE, PR>(
+    claimant: ConsoleArguments.Claimant,
+    where: Subscription.Where<ConsoleMessage.ConsoleMessage, PE, PR> | undefined,
+    matched: boolean
+  ): Subscription.Where<ConsoleMessage.ConsoleMessage, PE, PR> =>
+  (message) =>
+    Effect.flatMap(where === undefined ? Effect.succeed(true) : where(message), (taken) =>
+      taken
+        ? Effect.as(matched ? ConsoleArguments.matched(claimant, message) : Effect.void, true)
+        : Effect.as(ConsoleArguments.pass(claimant, message), false)).pipe(
+        // A failed `where` ends the subscription
+        Effect.onError(() => ConsoleArguments.abandoned(claimant))
+      )
 
 /**
  * Runs `settle`'s bookkeeping as a subscriber tells it, synchronously, that it ended before its scope did, and the

@@ -671,11 +671,11 @@ export const cases: ReadonlyArray<Case> = [
     description: "Register 20 one-shot console subscriptions, emit one event, await all and release subscriptions",
     strider: (page) =>
       Effect.scoped(Effect.gen(function*() {
-        const waits = yield* Effect.forEach(Array.from({ length: 20 }), () =>
-          ConsoleMessage.next(page, { text: "observation-ready" }))
-        yield* page.evaluateInMainWorld(() =>
-          console.log("observation-ready")
+        const waits = yield* Effect.forEach(
+          Array.from({ length: 20 }),
+          () => ConsoleMessage.next(page, { text: "observation-ready" })
         )
+        yield* page.evaluateInMainWorld(() => console.log("observation-ready"))
         return yield* Effect.forEach(waits, (wait) => wait.pipe(Effect.map((message) => message.text)))
       })),
     playwright: async (page) => {

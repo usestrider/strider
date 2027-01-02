@@ -379,11 +379,12 @@ export const handle = <E, R>(
  * @category handlers
  * @since 0.1.0
  */
-export const choose = (
-  files: FileInput.FileInput | ReadonlyArray<FileInput.FileInput>
-) =>
-(chooser: Pending): Effect.Effect<Decision, FileChooserError | Target.TargetGone | Deadline.Timeout> =>
-  FileChooserImpl.choose(files)(chooser)
+export const choose =
+  (
+    files: FileInput.FileInput | ReadonlyArray<FileInput.FileInput>
+  ) =>
+  (chooser: Pending): Effect.Effect<Decision, FileChooserError | Target.TargetGone | Deadline.Timeout> =>
+    FileChooserImpl.choose(files)(chooser)
 
 /**
  * Schema for the reasons choosing files can fail.

@@ -77,11 +77,10 @@ describe("Trace.record polled screencast", () => {
             : result.failure._tag === "TraceError"
             ? `TraceError/${result.failure.reason._tag}`
             : result.failure._tag
-          assert.deepStrictEqual({ outcome, ...activity }, {
-            outcome: "TraceError/InvalidInput",
-            screenshotAttempts: [],
-            bodyCollections: []
-          })
+          assert.deepStrictEqual(
+            { outcome, ...activity },
+            { outcome: "TraceError/InvalidInput", screenshotAttempts: [], bodyCollections: [] }
+          )
         })
       )
   )

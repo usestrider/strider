@@ -129,16 +129,18 @@ it.effect("keeps the acknowledged connect and its operation id when the realm en
       Effect.gen(function*() {
         const incoming = yield* Deferred.make<WebSocketRoute.Connection>()
         const context = yield* Browser.newContext()
-        yield* context.routeWebSocket("**", (socket) =>
-          Deferred.succeed(incoming, socket).pipe(Effect.andThen(Effect.never)), { implementation: "script" })
+        yield* context.routeWebSocket(
+          "**",
+          (socket) => Deferred.succeed(incoming, socket).pipe(Effect.andThen(Effect.never)),
+          { implementation: "script" }
+        )
         const bridge = getBridge()
         assert.isTrue(bridge.receive(
           realm,
           Effect.succeed(JSON.stringify({ token: bridge.token, type: "create", id: "1", url: "ws://example.com/" })),
           { _tag: "Worker", realm },
           {
-            isAlive: () =>
-              true
+            isAlive: () => true
           }
         ))
         const socket = yield* Deferred.await(incoming)

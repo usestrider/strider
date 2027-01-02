@@ -205,10 +205,10 @@ it.effect("drops navigable origin bookkeeping on frame and page removal without 
       reason: new Target.PageClosed({ by: "command" }),
       evidence: "test"
     })
-    assert.deepStrictEqual({ afterFrameRemoval, afterPageRemoval: [...entry.storageSources!.origins.keys()] }, {
-      afterFrameRemoval: [page],
-      afterPageRemoval: []
-    })
+    assert.deepStrictEqual(
+      { afterFrameRemoval, afterPageRemoval: [...entry.storageSources!.origins.keys()] },
+      { afterFrameRemoval: [page], afterPageRemoval: [] }
+    )
     assert.lengthOf(history, 3)
   })))
 

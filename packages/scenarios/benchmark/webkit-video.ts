@@ -33,14 +33,15 @@ for (let offset = 0; offset + 16 <= auxv.length; offset += 16) {
   if (auxv.readBigUInt64LE(offset) === 17n) clockTicksPerSecond = Number(auxv.readBigUInt64LE(offset + 8))
 }
 if (clockTicksPerSecond === undefined) throw new Error("Missing Linux AT_CLKTCK")
-const html = (animated: boolean) =>
-  `<body style="margin:0;background:white"><button onclick="window.clicks++">Increment</button><canvas width="800" height="500"></canvas><script>
+const html = (
+  animated: boolean
+) => `<body style="margin:0;background:white"><button onclick="window.clicks++">Increment</button><canvas width="800" height="500"></canvas><script>
 window.clicks=0;window.raf=[];window.timers=[];let prev=performance.now(),tp=prev;const c=document.querySelector('canvas'),x=c.getContext('2d');
 function draw(t){window.raf.push(t-prev);prev=t;${
-    animated
-      ? "x.fillStyle='white';x.fillRect(0,0,800,500);x.fillStyle='#0645ad';x.fillRect((t/4)%700,50,100,100);x.fillStyle='black';x.font='24px sans-serif';x.fillText('Frame '+Math.floor(t)+' — small text 0123456789',20,250);"
-      : ""
-  }requestAnimationFrame(draw)}requestAnimationFrame(draw);
+  animated
+    ? "x.fillStyle='white';x.fillRect(0,0,800,500);x.fillStyle='#0645ad';x.fillRect((t/4)%700,50,100,100);x.fillStyle='black';x.font='24px sans-serif';x.fillText('Frame '+Math.floor(t)+' — small text 0123456789',20,250);"
+    : ""
+}requestAnimationFrame(draw)}requestAnimationFrame(draw);
 setInterval(()=>{let t=performance.now();window.timers.push(t-tp);tp=t},20);</script>`
 const cpuTicks = () => {
   const found: Record<string, number> = {}

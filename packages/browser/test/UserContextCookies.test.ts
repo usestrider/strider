@@ -29,12 +29,12 @@ describe("UserContext.withCookies", () => {
     run(Effect.gen(function*() {
       const context = yield* Browser.newContext()
       for (
-        const [name, value, path, secure] of [["session", "root", "/", false], ["session", "app", "/app", false], [
-          "elsewhere",
-          "no",
-          "/other",
-          false
-        ], ["tls", "no", "/", true]] as const
+        const [name, value, path, secure] of [
+          ["session", "root", "/", false],
+          ["session", "app", "/app", false],
+          ["elsewhere", "no", "/other", false],
+          ["tls", "no", "/", true]
+        ] as const
       ) {
         yield* context.cookies.set({
           name,

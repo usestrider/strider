@@ -1302,8 +1302,10 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             const thrown = yield* UncaughtException.next(page).pipe(Deadline.within("2 seconds"))
             const logged = yield* ConsoleMessage.next(page, { text: "after-error" }).pipe(Deadline.within("2 seconds"))
             const release = yield* Deferred.make<void>()
-            yield* Dialog.handle(page, (dialog) =>
-              Deferred.await(release).pipe(Effect.andThen(Dialog.dismissAll(dialog))))
+            yield* Dialog.handle(
+              page,
+              (dialog) => Deferred.await(release).pipe(Effect.andThen(Dialog.dismissAll(dialog)))
+            )
             const opened = yield* Dialog.next(page)
             const navigation = yield* page.goto(url).pipe(Effect.forkScoped)
             const results = yield* opened.pipe(
@@ -1314,9 +1316,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               Effect.ensuring(
                 Deferred.succeed(release, undefined).pipe(
                   Effect.andThen(
-                    page.status.waitFor((status) =>
-                      status._tag === "Open" && Option.isNone(status.prompt)
-                    ).pipe(
+                    page.status.waitFor((status) => status._tag === "Open" && Option.isNone(status.prompt)).pipe(
                       Deadline.within("2 seconds"),
                       Effect.ignore
                     )
@@ -1744,9 +1744,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             const check = Effect.fnUntraced(function*(label: string, navigate: Effect.Effect<unknown, unknown>) {
               yield* page.evaluateInMainWorld((text) => console.log(text), label)
               yield* navigate
-              const history = yield* ConsoleMessage.history(page, { text: label }, {
-                sinceNavigation: true
-              })
+              const history = yield* ConsoleMessage.history(page, { text: label }, { sinceNavigation: true })
               assert.deepStrictEqual(history.entries, [])
             })
             yield* check("before reload", page.reload())
@@ -1789,8 +1787,10 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             const requested = "https://theverge.com/"
             const target = "https://www.theverge.com/"
             const page = yield* Browser.newPage()
-            yield* page.route(requested, () =>
-              Route.fulfill(HttpServerResponse.empty({ status: 301, headers: { location: target } })))
+            yield* page.route(
+              requested,
+              () => Route.fulfill(HttpServerResponse.empty({ status: 301, headers: { location: target } }))
+            )
             yield* page.route(target, () =>
               Route.fulfill(
                 HttpServerResponse.text(`<title>target</title><link rel="icon" href="data:,">`, {
@@ -1802,9 +1802,7 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 {
                   step,
                   url: yield* page.url,
-                  href: yield* page.evaluateInMainWorld(() =>
-                    location.href
-                  )
+                  href: yield* page.evaluateInMainWorld(() => location.href)
                 },
                 { step, url: target, href: target }
               )
@@ -1828,11 +1826,9 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           "reports back as restored when persisted pageshow starts another navigation",
           () =>
             Effect.scoped(Effect.gen(function*() {
-              const { origin, url } = yield* fixture(() =>
-                `<script>addEventListener("pageshow", (event) => {
+              const { origin, url } = yield* fixture(() => `<script>addEventListener("pageshow", (event) => {
                 if (event.persisted) location.href = "/empty.html?after";
-              })</script>`
-              )
+              })</script>`)
               const after = `${origin}/empty.html?after`
               const page = yield* SharedContext.newPage
               yield* page.goto(url, { waitUntil: "load" })
@@ -1874,10 +1870,11 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               yield* page.back()
 
               let restores = 0
-              const second = yield* PageNavigation.next(page, { url }, (navigation) =>
-                Effect.sync(() =>
-                  navigation._tag === "Restored" && ++restores === 2
-                ))
+              const second = yield* PageNavigation.next(
+                page,
+                { url },
+                (navigation) => Effect.sync(() => navigation._tag === "Restored" && ++restores === 2)
+              )
               const first = Option.getOrThrow(yield* page.back())
               const next = yield* second
               const { entries } = yield* PageNavigation.history(page)
@@ -1930,10 +1927,11 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             })
             yield* page.pipe(Expect.toHaveURL(`${origin}/second`))
             for (
-              const [direction, url] of [["back", `${origin}/first`], ["back", base], [
-                "forward",
-                `${origin}/first`
-              ]] as const
+              const [direction, url] of [
+                ["back", `${origin}/first`],
+                ["back", base],
+                ["forward", `${origin}/first`]
+              ] as const
             ) {
               const outcome = yield* page[direction]().pipe(Deadline.within("5 seconds"))
               assert(Option.isSome(outcome))
@@ -2649,13 +2647,16 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               const request = yield* NetworkRequest.next(page, { url: `${sent}*` })
               const response = yield* NetworkResponse.next(page, { url: `${sent}*` })
               yield* page.goto(`${sent}#hash`)
-              assert.deepStrictEqual({
-                page: yield* page.url,
-                request: (yield* request).url,
-                response: (yield* response).url,
-                routed: yield* Deferred.await(routed),
-                exactRouteMatched: yield* Deferred.isDone(exact)
-              }, { page: `${sent}#hash`, request: sent, response: sent, routed: sent, exactRouteMatched: true })
+              assert.deepStrictEqual(
+                {
+                  page: yield* page.url,
+                  request: (yield* request).url,
+                  response: (yield* response).url,
+                  routed: yield* Deferred.await(routed),
+                  exactRouteMatched: yield* Deferred.isDone(exact)
+                },
+                { page: `${sent}#hash`, request: sent, response: sent, routed: sent, exactRouteMatched: true }
+              )
             }))
           }),
         timeout
@@ -2703,8 +2704,10 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
               exact = true
               return Route.fallthrough
             })
-            yield* page.route(`${origin}/empty.html?original`, () =>
-              Route.fallthroughWith(HttpClientRequest.setUrl(`${sent}#new`)))
+            yield* page.route(
+              `${origin}/empty.html?original`,
+              () => Route.fallthroughWith(HttpClientRequest.setUrl(`${sent}#new`))
+            )
             yield* page.goto(`${origin}/empty.html?original`)
             assert.deepStrictEqual({ seen, exact }, { seen: [sent], exact: true })
           }))
@@ -2724,8 +2727,10 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             const routed = yield* Deferred.make<NetworkRequest.NetworkRequest>()
-            yield* page.route(`${origin}/json?from=worker`, ({ request }) =>
-              Deferred.succeed(routed, request).pipe(Effect.andThen(Route.continue)))
+            yield* page.route(
+              `${origin}/json?from=worker`,
+              ({ request }) => Deferred.succeed(routed, request).pipe(Effect.andThen(Route.continue))
+            )
             const fetched = yield* NetworkRequest.next(page, { url: `${origin}/json?from=worker` })
             yield* page.goto(url)
             const request = yield* fetched
@@ -4088,10 +4093,10 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             assert.strictEqual(yield* ask("worker", 2), 3)
             const history = yield* ConsoleMessage.history(page, { text: "before download" })
             const errors = yield* UncaughtException.history(page, { message: "before download" })
-            assert.deepStrictEqual({ messages: history.entries.length, exceptions: errors.entries.length }, {
-              messages: 1,
-              exceptions: 1
-            })
+            assert.deepStrictEqual(
+              { messages: history.entries.length, exceptions: errors.entries.length },
+              { messages: 1, exceptions: 1 }
+            )
             assert.deepStrictEqual(yield* page.workers, [worker])
             const startedSecond = yield* BrowserWorker.next(page)
             yield* page.evaluateInMainWorld(() => {
@@ -4198,10 +4203,13 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
             yield* page.getByText("Send").click()
             const [sent, received] = Array.from(yield* Fiber.join(collected))
             assert.deepStrictEqual([sent!.direction, sent!.payload], ["sent", { _tag: "Text", text: "ping" }])
-            assert.deepStrictEqual([received!.direction, received!.payload], ["received", {
-              _tag: "Text",
-              text: "ping"
-            }])
+            assert.deepStrictEqual(
+              [received!.direction, received!.payload],
+              ["received", {
+                _tag: "Text",
+                text: "ping"
+              }]
+            )
             yield* page.getByText("Close").click()
             assert.strictEqual((yield* socket.closed)._tag, "NetworkConnectionClosed")
           }))

@@ -537,10 +537,10 @@ describe("ConsolePreview.remote", () => {
         preview: {
           type: "object",
           overflow: false,
-          properties: [{ ...error("TypeError: a\n  …"), name: "a" }, {
-            ...error("Error: b\n    at http://x…"),
-            name: "b"
-          }]
+          properties: [
+            { ...error("TypeError: a\n  …"), name: "a" },
+            { ...error("Error: b\n    at http://x…"), name: "b" }
+          ]
         }
       }, "v8"),
       "{a: TypeError: a\n  …, b: Error: b}"

@@ -27,12 +27,15 @@ const stubs = (seen: Array<BrowserClock.BrowserClock>) => {
     seen.push(Context.get(Fiber.getCurrent()!.context, BrowserClock.CurrentClock))
   }
   const service = <A>(): A =>
-    new Proxy({}, {
-      get: () => () => {
-        note()
-        return Effect.die("stub")
+    new Proxy(
+      {},
+      {
+        get: () => () => {
+          note()
+          return Effect.die("stub")
+        }
       }
-    }) as A
+    ) as A
   const refuse = (): never => {
     note()
     throw new Error("stub")

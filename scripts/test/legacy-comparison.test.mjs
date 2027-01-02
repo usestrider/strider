@@ -64,10 +64,13 @@ test("compares every curated field while ignoring only derived hashes, browser s
 test("reports lost classifications, notes, requirements, overrides and provenance without writing", () =>
   fixture(({ dir, rows, compare }) => {
     for (
-      const [field, value] of [["status", "missing"], ["notes", "stale"], ["api", []], ["requirements", []], [
-        "browserOverrides",
-        {}
-      ]]
+      const [field, value] of [
+        ["status", "missing"],
+        ["notes", "stale"],
+        ["api", []],
+        ["requirements", []],
+        ["browserOverrides", {}]
+      ]
     ) {
       write(`${dir}/curated/rows/first.json`, { ...rows[0], [field]: value })
       const result = compare()

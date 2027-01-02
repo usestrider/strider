@@ -68,9 +68,14 @@ export const run = (options: {
     const scope = yield* Effect.scope
     const { fold } = options
     return yield* Effect.forever(
-      Effect.flatMap(Queue.take(fold.obligations), (obligation) =>
-        Effect.flatMap(Deferred.await(options.connected), (adapter) =>
-          decide(fold, adapter, obligation).pipe(Effect.forkIn(scope), Effect.asVoid)))
+      Effect.flatMap(
+        Queue.take(fold.obligations),
+        (obligation) =>
+          Effect.flatMap(
+            Deferred.await(options.connected),
+            (adapter) => decide(fold, adapter, obligation).pipe(Effect.forkIn(scope), Effect.asVoid)
+          )
+      )
     )
   }).pipe(Effect.scoped) as Effect.Effect<never>
 
@@ -161,13 +166,10 @@ const decidePrompt = Effect.fnUntraced(function*(
   // `beforeunload` is accepted under "dismiss", so closing never hangs (CONCEPTS.md §5)
   const accept = policy.value === "accept" || prompt.kind === "beforeunload"
   yield* fold.deciding(prompt.prompt, { _tag: "Policy", policy: policy.value })
-  yield* fold.autoResolved({ page, context }, {
-    _tag: "Dialog",
-    prompt,
-    decision: accept ? "accept" : "dismiss",
-    policy: policy.value,
-    at: Adapter.now()
-  })
+  yield* fold.autoResolved(
+    { page, context },
+    { _tag: "Dialog", prompt, decision: accept ? "accept" : "dismiss", policy: policy.value, at: Adapter.now() }
+  )
   const sent = yield* Effect.exit(
     adapter.resolve(obligation, accept ? { _tag: "Accept", promptText: Option.none() } : { _tag: "Dismiss" })
   )

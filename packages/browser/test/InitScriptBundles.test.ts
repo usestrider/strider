@@ -14,16 +14,20 @@ const setup = () => {
     options?: { after?: Array<Adapter.RegistrationId>; hostBridge?: Adapter.HostBridge }
   ) => {
     const id = `script-${next++}` as Adapter.RegistrationId
-    registry.add({ _tag: "Browser" }, {
-      _tag: "InitScript",
-      source,
-      world: { _tag: "Main" },
-      phase: "user",
-      workers: false,
-      timing: "beforeAuthorScript",
-      after: options?.after ?? [],
-      ...(options?.hostBridge === undefined ? {} : { hostBridge: options.hostBridge })
-    }, id)
+    registry.add(
+      { _tag: "Browser" },
+      {
+        _tag: "InitScript",
+        source,
+        world: { _tag: "Main" },
+        phase: "user",
+        workers: false,
+        timing: "beforeAuthorScript",
+        after: options?.after ?? [],
+        ...(options?.hostBridge === undefined ? {} : { hostBridge: options.hostBridge })
+      },
+      id
+    )
     return id
   }
   const bundle = () =>
