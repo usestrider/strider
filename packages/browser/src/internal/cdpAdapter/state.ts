@@ -1803,6 +1803,11 @@ export interface State extends Kit.Ending {
   readonly awaitingInitiator: Map<string, AwaitingInitiator>
   /** How many bodies each session is streaming, whose `Network.dataReceived` events are kept for them. */
   readonly streaming: Map<ProtocolClient.Session, number>
+  /**
+   * What fails each body stream reading on a session, run as its target's entry ends: its bytes come on that session
+   * alone, so a request that hasn't ended by then has no more to give it.
+   */
+  readonly streamsCut: Map<ProtocolClient.Session, Set<() => void>>
   /** Commits a frame's document body stream waits for, by loader id, until the document commits or its request ends. */
   readonly commits: Map<string, Deferred.Deferred<void>>
   /**
@@ -1830,8 +1835,11 @@ export interface State extends Kit.Ending {
    * each, however often the worker's own session is replaced.
    */
   readonly listenedWorkers: Set<string>
-  /** The listening sessions, each with its worker's target id. They are side sessions too (`sideSessions`). */
-  readonly listenerSessions: Map<ProtocolClient.Session, string>
+  /**
+   * The listening sessions, each with its worker's entry as it was set up, which names its target and page. They are
+   * side sessions too (`sideSessions`).
+   */
+  readonly listenerSessions: Map<ProtocolClient.Session, TargetEntry>
   /**
    * The `Network` ids of request chains credentials were sent for, by `credentialsScope`, each mapped to the target
    * holding interception while the chain can still challenge or redirect, or `undefined` once its response headers
@@ -2084,6 +2092,7 @@ export const make = (options: {
     pendingAttribution: new Map(),
     awaitingInitiator: new Map(),
     streaming: new Map(),
+    streamsCut: new Map(),
     commits: new Map(),
     bodyStreams: new Set(),
     sideSessions: new Set(),

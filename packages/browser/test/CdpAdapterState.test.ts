@@ -20155,6 +20155,31 @@ describe("CDP request sizes opt-in", () => {
         assert.deepStrictEqual(observed[0]!.responseBodyDecodedSize, Option.some(200))
       }).pipe(Effect.scoped))
   }
+  it.effect("wants a listening session's chunks only where its worker's page counts or streams them", () =>
+    Effect.gen(function*() {
+      const { state, target, page } = yield* withPage(session, false, false)
+      Object.assign(target, { page, kind: "worker", targetId: "W" })
+      const listening = { ...session, key: "beside-W" as Protocol.SessionKey } as ProtocolClient.Session
+      state.listenerSessions.set(listening, target)
+      state.targetsById.set("W", target)
+      const wanted = () => Network.eventScopes(state).get("Network.dataReceived")!(listening)
+      assert.isFalse(wanted())
+      state.bodyStreams.add(page)
+      assert.isTrue(wanted())
+      state.bodyStreams.clear()
+      state.streaming.set(target.session, 1)
+      assert.isTrue(wanted())
+      state.streaming.clear()
+      Object.assign(page.context, { requestSizes: new Map() })
+      assert.isTrue(wanted())
+      // Its own session having ended, as the iframe's page is cached
+      state.targetsById.delete("W")
+      target.ended = true
+      assert.isTrue(wanted())
+      page.context.disposed = true
+      assert.isFalse(wanted())
+    }).pipe(Effect.scoped))
+
   for (const enabled of [false, true]) {
     it.effect(`collects bytes only in its opted-in context (${enabled})`, () =>
       Effect.gen(function*() {
@@ -26490,6 +26515,10 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           }
           continue
         }
+        if (command.method === "Network.streamResourceContent") {
+          yield* reply({ bufferedData: "" })
+          continue
+        }
         if (command.method === "Runtime.evaluate") {
           const { awaitPromise } = command.params as { readonly awaitPromise?: boolean }
           if (awaitPromise === true && attaching.stopped?.includes(command.sessionId!) === true) continue
@@ -28313,6 +28342,53 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         })
       ))
   }
+
+  /** A stream of the body of the request in flight for `url`, once it has asked for the bytes on `session`. */
+  const streaming = Effect.fnUntraced(function*(h: Harness, url: string, session: string) {
+    const reading = yield* h.adapter.responseBodyChunks!(hopsTo(h, url)[0]!).pipe(Stream.runCollect, Effect.forkChild)
+    yield* h.settle
+    assert.include(to(h, session), "Network.streamResourceContent")
+    return reading
+  })
+  const chunk = (requestId: string) => ({ requestId, timestamp: 1, dataLength: 4, encodedDataLength: 4 })
+  const streamCut = (error: Adapter.AdapterError) => {
+    assert.strictEqual(error.reason._tag === "Unsupported" && error.reason.capability, "body.evicted")
+    assert.include(JSON.stringify(error), "can't be read to its end")
+  }
+
+  it.live("fails a stream of a worker's body whose chunk and end only its listening session hears", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* workerFetching(h)
+        yield* h.emit("Network.responseReceived", heldResponse(false), "worker")
+        const reading = yield* streaming(h, `${child}held`, "worker")
+        yield* detach(h, "worker", "child")
+        yield* leave(h)
+        yield* h.emit("Network.dataReceived", chunk("held"), "beside-W")
+        yield* h.emit("Network.loadingFinished", heldEnd, "beside-W")
+        yield* h.settle
+        endedOnce(h)
+        streamCut(yield* Fiber.join(reading).pipe(Effect.flip))
+      })
+    ))
+
+  it.live("fails a stream of an iframe's body that ends on the session asked for as it was cached", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* h.emit("Network.requestWillBeSent", childSent(`${child}held`), "child")
+        yield* h.settle
+        const reading = yield* streaming(h, `${child}held`, "child")
+        yield* route(h)
+        yield* leave(h)
+        yield* goBack(h)
+        yield* h.emit("Network.dataReceived", chunk("R1"), "kept-child")
+        yield* answered(h, "kept-child")
+        assert.deepStrictEqual(finished(h), hopsTo(h, `${child}held`))
+        streamCut(yield* Fiber.join(reading).pipe(Effect.flip))
+      })
+    ))
 
   it.live("reports a redirect of a worker's fetch heard only while its iframe is cached", () =>
     run((h) =>

@@ -202,6 +202,12 @@ const webSocketFrame = (
   })
 }
 
+/** Whether a page's chunks are counted or streamed, for the session of one of its targets. */
+const chunksWanted = (state: State, page: PageEntry | undefined, session: ProtocolClient.Session | undefined) =>
+  page !== undefined && !page.ended && !page.context.disposed &&
+  (page.context.requestSizes !== undefined || state.bodyStreams.has(page) ||
+    (session !== undefined && state.streaming.has(session)))
+
 /**
  * Chunk accounting belongs only to live sessions of an opted-in context: a page's, or a service or shared worker's.
  * The reader may see attachment state before the fold catches up. Launched browsers pause new targets;
@@ -212,7 +218,12 @@ const webSocketFrame = (
 export const eventScopes = (state: State): NonNullable<ProtocolClient.Fold["eventScopes"]> =>
   new Map([
     [Network.dataReceived.method, (session: ProtocolClient.Session) => {
-      if (state.listenerSessions.has(session)) return true
+      // A worker's listening session's chunks are counted as its own session's are, though that session has ended
+      const listened = state.listenerSessions.get(session)
+      if (listened !== undefined) {
+        const own = state.targetsById.get(listened.targetId)?.session
+        return chunksWanted(state, listened.page, own)
+      }
       const target = state.targets.get(session)
       if (target === undefined || target.ended) return false
       // A request that starts as durable messages turn on is kept only as its event folds
@@ -227,8 +238,7 @@ export const eventScopes = (state: State): NonNullable<ProtocolClient.Fold["even
         return context !== undefined && !context.disposed &&
           (context.requestSizes !== undefined || state.bodyStreams.has(context) || state.streaming.has(session))
       }
-      return !page.ended && !page.context.disposed &&
-        (page.context.requestSizes !== undefined || state.bodyStreams.has(page) || state.streaming.has(session))
+      return chunksWanted(state, page, session)
     }]
   ])
 
@@ -1141,8 +1151,6 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .on(Network.loadingFailed, (params, event) => {
       const { received, state, target } = event
       if (target === undefined || endHeard(state, target, params.requestId)) return
-      const beside = state.requests.get(requestKey(target, params.requestId))?.beside
-      if (event.listener === true && beside !== undefined) beside.ended = true
       // A request the browser blocks itself, as by a content security policy or as mixed content, has an empty
       // `errorText` and its cause in `blockedReason` (`csp`, `mixed-content`, …)
       const errorText = params.errorText === "" ? params.blockedReason ?? "" : params.errorText
@@ -1151,6 +1159,8 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       // redirects until the change ends
       if (!(params.canceled === true && state.carried.has(params.requestId))) Moving.failed(state, params.requestId)
       if (awaited(Network.loadingFailed.method, params.requestId, params, event)) return
+      const beside = state.requests.get(requestKey(target, params.requestId))?.beside
+      if (event.listener === true && beside !== undefined) beside.ended = true
       fail(state, target, params.requestId, errorText, params.canceled ?? false, received)
     })
     .on(Network.webSocketCreated, (params, { state, target }) => {
@@ -1516,9 +1526,25 @@ export const responseBodyChunks = (
       if (listeners.size === 0 && request.chunks === listeners) request.chunks = undefined
     }
     state.streaming.set(session, (state.streaming.get(session) ?? 0) + 1)
+    // Only this session was asked for the bytes: once it ends, an end another reports says nothing of the rest
+    const cut = () => {
+      if (Deferred.isDoneUnsafe(request.finished)) return
+      Queue.failCauseUnsafe(
+        queue,
+        Cause.fail(Kit.unsupported(
+          "body.evicted",
+          "The browser's session streaming the body ended before the request did, as where the page was left, so the " +
+            "body can't be read to its end"
+        ))
+      )
+    }
+    const cuts = state.streamsCut.get(session) ?? new Set()
+    state.streamsCut.set(session, cuts.add(cut))
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         unlisten()
+        cuts.delete(cut)
+        if (cuts.size === 0 && state.streamsCut.get(session) === cuts) state.streamsCut.delete(session)
         const count = (state.streaming.get(session) ?? 1) - 1
         if (count === 0) state.streaming.delete(session)
         else state.streaming.set(session, count)

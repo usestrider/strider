@@ -1652,6 +1652,8 @@ const endTarget = (state: State, target: TargetEntry, reason: Protocol.SessionEn
   state.buffer.later(restoreSettings(state, target))
   if (state.targetsById.get(target.targetId) === target) state.targetsById.delete(target.targetId)
   if (target.kind === "worker") settleWithoutWorkers(state, target)
+  // After what above ends its requests, which say why for themselves
+  for (const cut of state.streamsCut.get(session) ?? []) cut()
   if (target.kind === "page") {
     for (const kept of state.keptFrames.values()) {
       if (kept.page === target.page) state.keptFrames.delete(kept.targetId)

@@ -1040,7 +1040,7 @@ export const listenBeside = (state: State, target: TargetEntry) => {
   return Effect.gen(function*() {
     const session = yield* attachSide(state, target)
     if (session === undefined) return void state.listenedWorkers.delete(target.targetId)
-    state.listenerSessions.set(session, target.targetId)
+    state.listenerSessions.set(session, target)
     // It reads no bodies, so Chromium need keep none for it
     yield* Network.enable({ maxTotalBufferSize: 0, maxResourceBufferSize: 0 }).pipe(Protocol.on(session), Effect.ignore)
   }).pipe(
