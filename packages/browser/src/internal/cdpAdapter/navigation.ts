@@ -45,7 +45,7 @@ import {
 import { whileSwapping } from "./swapping.ts"
 import { cachedListening, restoreFrames, restoreWorkers } from "./targets.ts"
 import {
-  addFrame,
+  attachFrame,
   commit,
   endNavigation,
   endRefusedNavigation,
@@ -146,8 +146,9 @@ const keepUnlisted = <P>(
 }
 
 /**
- * Drops the `Page` events held about a frame whose commit adds it before they could fold. All were received before it,
- * about the documents it replaces. Messages and contexts are kept elsewhere, and still reported.
+ * Drops the `Page` events held about a frame as a commit of it is handled. Only events of a frame not yet listed are
+ * held, whether the commit lists it or its new session already has, so all were received before the commit, about the
+ * documents it replaces. Messages and contexts are kept elsewhere, and still reported.
  */
 const dropHeld = (page: PageEntry, frameId: string): void => {
   const unlisted = (page.restoring ?? page.incoming)?.unlisted
@@ -170,13 +171,6 @@ const keepForCommit = <P>(
   const incoming = frame.parent === undefined ? frame.page.incoming : undefined
   incoming?.kept.push(deferred(params, event, handler))
   return incoming !== undefined
-}
-
-/** Adds a frame, marking one the incoming document of a traversal added under the page, which its commit keeps. */
-const attachFrame = (state: State, frameId: string, parent: FrameEntry, target: TargetEntry): FrameEntry => {
-  const frame = addFrame(state, frameId, parent, target)
-  if (parent.parent === undefined && parent.page.incoming !== undefined) frame.incoming = true
-  return frame
 }
 
 export const register = (handlers: Kit.Handlers<Event>) =>
@@ -292,8 +286,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         const parent = frameOf(state, f.parentId)
         if (parent === undefined) return keepUnlisted(params, event, navigated, { frame: f.id, commits: f.loaderId })
         frame = attachFrame(state, f.id, parent, target)
-        dropHeld(frame.page, f.id)
       }
+      dropHeld(frame.page, f.id)
       // A frame that joined its parent's renderer committed there under its own session's interception, which ended
       // with that session. The parent's reaches only a document committed before the command
       if (
