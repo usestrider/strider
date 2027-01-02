@@ -362,10 +362,10 @@ export type ScreenshotOptions = ScreenshotFormat & {
    * `privacy.resistFingerprinting` preference, or canvas randomization under `privacy.fingerprintingProtection`,
    * alters what a canvas reads, or when the canvas can't make the image. Chromium fails a clip that needs expansion
    * with `InvalidInput` naming `area` if the clip is wholly outside the capture area or the area is too small to fit a
-   * pixel on a side that needs expansion. Chromium also draws an image of a clip that starts left of the page on a
-   * canvas, and fails it with `InvalidInput` naming `area` where that image would be more than 65535 pixels a side
-   * or 16384 × 16384 in all. Firefox gives a clip wholly outside the document as a transparent image, and
-   * fails one with `InvalidInput` naming `area` if a side would round to no image pixel.
+   * pixel on a side that needs expansion. Where a clip starts left of the page and reaches onto it, Chromium's image
+   * is joined on a canvas, and fails with `InvalidInput` naming `area` if it would be more than 65535 pixels a side
+   * or 16384 × 16384 in all. Firefox gives a clip wholly outside the document as a transparent image, and fails one
+   * with `InvalidInput` naming `area` if a side would round to no image pixel.
    *
    * @default "viewport"
    */
@@ -1342,10 +1342,10 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * Firefox or left of the page on Chromium, is instead bound to its document until it is completed. On Chromium,
    * once the capture was sent, the error returns only after an `omitBackground` capture's background is reset and the
    * next screenshot of the page may start, as a screenshot that succeeds does. This does not cancel the browser's
-   * pending command or retry. A caller may explicitly capture again. In a controlled overlap on Chromium 155.0.8059.79, an immediate second capture
-   * returned replacement-document pixels at the requested viewport dimensions. Completion and unchanged
-   * dimensions are not guaranteed for every invalidation. On a page that keeps replacing its document, most
-   * captures fail this way. Stock WebKit, subframe replacement, and hangs without a main-document commit keep the
+   * pending command or retry. A caller may explicitly capture again. In a controlled overlap on Chromium
+   * 155.0.8059.79, an immediate second capture returned replacement-document pixels at the requested viewport
+   * dimensions. Completion and unchanged dimensions are not guaranteed for every invalidation. On a page that keeps
+   * replacing its document, most captures fail this way. Stock WebKit, subframe replacement, and hangs without a main-document commit keep the
    * existing deadline.
    *
    * **Example** (Capturing one element)
