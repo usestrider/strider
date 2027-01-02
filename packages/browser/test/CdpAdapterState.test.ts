@@ -11494,6 +11494,7 @@ describe("CDP script calls into a page being left", () => {
     const { state, page, target } = yield* withPage(
       { ...session, drainObserved: Effect.suspend(() => (received(), Effect.void)) } as ProtocolClient.Session
     )
+    Object.assign(target, { page })
     const main = state.frames.get("T1")!
     const show = (frame: State.FrameEntry, loaderId: string) =>
       Tree.commit(
