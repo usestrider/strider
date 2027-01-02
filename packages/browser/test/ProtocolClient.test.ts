@@ -1015,37 +1015,6 @@ describe("ProtocolClient", () => {
       assert.deepStrictEqual(order, ["attach", "load 1", "end S1", "load 2", "end P"])
     }))
 
-  it.effect("waits for a session's last clear of contexts received, and no later event", () =>
-    Effect.gen(function*() {
-      const browser = yield* makeBrowser
-      const first = yield* Deferred.make<void>()
-      const second = yield* Deferred.make<void>()
-      const made = makeFold({ apply: ({ timestamp }) => Deferred.await(timestamp === 1 ? first : second) })
-      let control!: ProtocolClient.FoldControl
-      const client = yield* ProtocolClient.make(browser.transport, CdpWire.wire, {
-        fold: (value) => made.fold(control = value)
-      })
-      const clear = browser.receive({ method: "Runtime.executionContextsCleared", params: {} })
-      yield* browser.receive({ method: "Page.loadEventFired", params: { timestamp: 1 } })
-      yield* browser.delivered
-      // Events still queued, none of them a clear, leave nothing to wait for
-      assert.isUndefined(control.pendingClear(client.root))
-      yield* clear
-      yield* browser.delivered
-      const earlier = yield* control.pendingClear(client.root)!.pipe(Effect.forkChild({ startImmediately: true }))
-      yield* browser.receive({ method: "Page.loadEventFired", params: { timestamp: 2 } })
-      yield* clear
-      yield* browser.delivered
-      assert.isUndefined(earlier.pollUnsafe())
-      yield* Deferred.succeed(first, undefined)
-      yield* Fiber.join(earlier)
-      const later = yield* control.pendingClear(client.root)!.pipe(Effect.forkChild({ startImmediately: true }))
-      assert.isUndefined(later.pollUnsafe())
-      yield* Deferred.succeed(second, undefined)
-      yield* Fiber.join(later)
-      assert.isUndefined(control.pendingClear(client.root))
-    }).pipe(Effect.scoped))
-
   for (
     const { name, throughs } of [
       { name: "a snapshot that reaches past it", throughs: [1000] },

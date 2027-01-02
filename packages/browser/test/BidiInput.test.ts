@@ -100,7 +100,6 @@ const crossSiteFrame = Effect.fnUntraced(function*(
   const control: ProtocolClient.FoldControl = {
     sync: () => {},
     settled: () => Effect.void,
-    pendingClear: () => undefined,
     session: () => undefined,
     received: () => undefined,
     end: () => {},

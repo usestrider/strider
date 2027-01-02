@@ -1476,8 +1476,9 @@ const frameUnder = (realm: RealmEntry): FrameEntry | undefined => {
 
 /**
  * Whether a script call in the realm must wait: Chromium drops a page from its back/forward cache when script runs in
- * it, and an iframe or worker with a session of its own is usable until the page's commit is folded. A worker of an
- * iframe that commit removed waits for its own end.
+ * it, and an iframe or worker with a session of its own is usable until the page's commit is folded. It waits from the
+ * response for the page's next document, which comes before Chromium starts to switch, and where a navigation has no
+ * response, from the clear of the page's contexts. A worker of an iframe that commit removed waits for its own end.
  */
 const callHeld = (state: State, page: PageEntry, realm: RealmEntry): boolean => {
   if (realm.ended) return false
@@ -1486,7 +1487,9 @@ const callHeld = (state: State, page: PageEntry, realm: RealmEntry): boolean => 
     // The incoming document's own
     if (frame.incoming) return false
   }
-  return page.swapping === true && leavingDocument(state, page)
+  return Array.from(state.navigables.get(page.id)?.navigations.values() ?? []).some((navigation) =>
+    !navigation.sameDocument && !navigation.ended && (navigation.responded || page.swapping === true)
+  )
 }
 
 const runEvaluate = Effect.fnUntraced(function*(
@@ -1566,24 +1569,19 @@ const runEvaluate = Effect.fnUntraced(function*(
       }
       // The page's own session is moved to the incoming document, so only the others need holding
       const owner = realm.target.page
-      const awaitPage = owner === undefined || realm.target === owner.target ? undefined : Effect.gen(function*() {
-        const ended = state.buffer.waitFor(() => realm.ended ? true : undefined)
-        const ready = Effect.gen(function*() {
-          // Checked again after each wait, since another clear may have come
-          while (!realm.ended) {
-            // The page's contexts may be cleared by an event received and not yet folded
-            const clear = state.control.pendingClear(owner.target.session)
-            if (clear !== undefined) yield* Effect.raceFirst(clear, ended)
-            else if (callHeld(state, owner, realm)) {
-              yield* state.buffer.waitFor(() => callHeld(state, owner, realm) ? undefined : true)
-            } else return
-          }
-        })
-        if (Option.isNone(yield* ready.pipe(BrowserClock.until(at)))) {
-          const reason = new Protocol.NoReply({ method: "Runtime.callFunctionOn", timeout })
-          return yield* Effect.fail(failed(new Protocol.ProtocolError({ reason })))
-        }
-        if (realm.ended) return yield* Effect.fail(Kit.realmGone(realm, closingOf(state, realm)))
+      const awaitPage = owner === undefined || realm.target === owner.target ? undefined : Effect.suspend(() => {
+        // Nothing runs between this check and the send of a call that isn't held
+        if (!callHeld(state, owner, realm)) return Effect.void
+        return state.buffer.waitFor(() => callHeld(state, owner, realm) ? undefined : true).pipe(
+          BrowserClock.until(at),
+          Effect.flatMap((released) => {
+            if (Option.isNone(released)) {
+              const reason = new Protocol.NoReply({ method: "Runtime.callFunctionOn", timeout })
+              return Effect.fail(failed(new Protocol.ProtocolError({ reason })))
+            }
+            return realm.ended ? Effect.fail(Kit.realmGone(realm, closingOf(state, realm))) : Effect.void
+          })
+        )
       })
       const dispatch = (params: Runtime.CallFunctionOnParams) =>
         Runtime.callFunctionOn(params).pipe(

@@ -277,11 +277,6 @@ export interface FoldControl {
    */
   readonly settled: (session: Session) => Effect.Effect<void>
   /**
-   * `undefined` where no `Runtime.executionContextsCleared` received on the session is left to handle, and otherwise
-   * a wait for the last one received by now to be handled.
-   */
-  readonly pendingClear: (session: Session) => Effect.Effect<void> | undefined
-  /**
    * The session attached under a key, as the fold knows it: the last one attached by the message the worker is
    * handling or one before it, found until the fold has heard of its end. While an event folds, that message is the
    * event, whether it folds at once, live during a sync, or held and replayed after the sync succeeds or an end
