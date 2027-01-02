@@ -3812,8 +3812,11 @@ An evaluation calls the caller's function as it is written. An argument CDP can'
 
 ## A worker Chromium leaves stuck is warned about
 
-Chromium can leave a dedicated worker held for good where it started as its page was left, and only a reload of the
-restored page starts it again. Strider logs a warning where such a worker hasn't started 5 seconds after the restore.
-Rejected: reloading the page, which loses its state and sends its requests again, a submitted form's included; not
-holding new workers, which would let their first requests miss routes; and warning as the page is restored, when a
-worker still loading its script looks the same.
+Chromium can leave a dedicated worker held for good where it started as its page was left, and only a reload of that
+page starts it again. Strider logs a warning where a worker it takes to be a restored page's hasn't started 5 seconds
+after the restore. Chromium can name such a worker late, so the warning can miss one, or name one the page before
+started, and its text says so. Rejected: reloading the page, which loses its state and sends its requests again, a
+submitted form's included; not holding new workers, which would let their first requests miss routes; warning as the
+page is restored, when a worker still loading its script looks the same; and warning for both pages a late worker
+could belong to, which would warn falsely far more often, as when a page goes back from one whose own worker is
+starting.

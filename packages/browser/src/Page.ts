@@ -1046,9 +1046,10 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
    * after the traversal returns.
    *
    * On Chromium, a dedicated worker that was still starting as its page was left can be listed shortly after the
-   * traversal returns, or can stay stuck: it then answers nothing, and isn't listed. Where a restored page's worker
-   * hasn't started 5 seconds after the restore, a warning is logged; if its script isn't still loading, `page.reload`
-   * starts it again. To avoid both, wait for the worker's first message before leaving the page.
+   * traversal returns, or can stay stuck: it then answers nothing, and isn't listed. A warning names a worker that
+   * hasn't started 5 seconds after the restore; it can miss one, or name one that the page before started as it was
+   * left. If a worker of this page doesn't answer, and its script isn't still loading, `page.reload` starts it again.
+   * To avoid both, wait for the worker's first message before leaving the page.
    *
    * On Chromium, a page that was already open and running when Strider attached to it, as on connecting, lists the
    * workers it had once they have run a task and answered their setup, and this waits until then. Workers of documents
@@ -1594,9 +1595,10 @@ export interface Page extends ReadonlyPage {
    * after the traversal returns.
    *
    * On Chromium, a dedicated worker that was still starting as its page was left can be listed shortly after the
-   * traversal returns, or can stay stuck: it then answers nothing, and isn't listed. Where a restored page's worker
-   * hasn't started 5 seconds after the restore, a warning is logged; if its script isn't still loading, `page.reload`
-   * starts it again. To avoid both, wait for the worker's first message before leaving the page.
+   * traversal returns, or can stay stuck: it then answers nothing, and isn't listed. A warning names a worker that
+   * hasn't started 5 seconds after the restore; it can miss one, or name one that the page before started as it was
+   * left. If a worker of this page doesn't answer, and its script isn't still loading, `page.reload` starts it again.
+   * To avoid both, wait for the worker's first message before leaving the page.
    *
    * On Chromium, a page that was already open and running when Strider attached to it, as on connecting, lists the
    * workers it had once they have run a task and answered their setup, and this waits until then. Workers of documents
@@ -1762,8 +1764,8 @@ export interface Page extends ReadonlyPage {
    * back to, and to their workers.
    *
    * On Chromium, a dedicated worker that was still starting as a page was left can stay stuck once the page is
-   * restored. The call doesn't wait to find out: a warning is logged 5 seconds after the restore where the worker
-   * hasn't started. To avoid it, wait for the worker's first message before leaving the page.
+   * restored. The call doesn't wait to find out: 5 seconds after the restore, a warning can name a worker that hasn't
+   * started. To avoid it, wait for the worker's first message before leaving the page.
    *
    * **Example** (Going back to the cart)
    *
@@ -1810,8 +1812,8 @@ export interface Page extends ReadonlyPage {
    * forward to, and to their workers.
    *
    * On Chromium, a dedicated worker that was still starting as a page was left can stay stuck once the page is
-   * restored. The call doesn't wait to find out: a warning is logged 5 seconds after the restore where the worker
-   * hasn't started. To avoid it, wait for the worker's first message before leaving the page.
+   * restored. The call doesn't wait to find out: 5 seconds after the restore, a warning can name a worker that hasn't
+   * started. To avoid it, wait for the worker's first message before leaving the page.
    *
    * **Example** (Returning after going back)
    *

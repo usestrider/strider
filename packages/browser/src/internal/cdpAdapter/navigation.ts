@@ -116,8 +116,9 @@ const warnOfUnstartedWorkers = (state: State, document: DocumentEntry): void => 
       if (state.discovered.get(id) !== worker || worker.attached || worker.warned) return Effect.void
       worker.warned = true
       return Effect.logWarning(
-        `The worker ${id} of the restored page ${page} hasn't started. Chromium can leave a worker that was ` +
-          "starting as its page was left stuck; if its script isn't still loading, reloading the page starts it again."
+        `The worker ${id} hasn't started since the page ${page} was restored. The restored document started it, or ` +
+          "the one before it did as it was left, and Chromium can leave such a worker stuck. If a worker of this page " +
+          "doesn't answer, and its script isn't still loading, reloading the page starts it again."
       )
     }, { discard: true })
   })))
