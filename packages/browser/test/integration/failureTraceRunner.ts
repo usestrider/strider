@@ -1,8 +1,8 @@
 /** Default failure-only diagnostics for both integration projects. */
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { TestRunner } from "vitest"
 import type { RunnerTask, RunnerTestCase, RunnerTestFile, RunnerTestSuite } from "vitest"
+import { TestRunner } from "vitest"
 // oxlint-disable-next-line import/no-unassigned-import -- installs process-tracing hooks on load
 import "./traceProcesses.ts"
 import type { Entry, Origin } from "./failureTrace.ts"

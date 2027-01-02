@@ -127,14 +127,14 @@ describe("WebSocket shim admission and conversion", () => {
     const shared = vm.runInContext(
       `(() => {
         const first = (() => { const __strider_webSocketRouting__ = ${
-        join("strider-routing:secret")
-      }; return __strider_webSocketRouting__ })();
+          join("strider-routing:secret")
+        }; return __strider_webSocketRouting__ })();
         const second = (() => { const __strider_webSocketRouting__ = ${
-        join("strider-routing:secret")
-      }; return __strider_webSocketRouting__ })();
+          join("strider-routing:secret")
+        }; return __strider_webSocketRouting__ })();
         const third = (() => { const __strider_webSocketRouting__ = ${
-        join("strider-routing:secret")
-      }; return __strider_webSocketRouting__ })();
+          join("strider-routing:secret")
+        }; return __strider_webSocketRouting__ })();
         const wrong = ${find("strider-routing:guess")};
         return { wrong, same: first === second && second === third }
       })()`,

@@ -366,11 +366,10 @@ describe("Firefox window reuse", () => {
             yield* closed(world, yield* world.adapter.createPage(plain))
             assert.strictEqual((yield* settledOn(world.blanks, 1)).length, 1)
             // Another context's route makes the session bypass the cache
-            yield* world.adapter.declare({ _tag: "UserContext", context: routed }, {
-              _tag: "Intercept",
-              patterns: [`${served.origin}/json*`],
-              phases: ["request"]
-            })
+            yield* world.adapter.declare(
+              { _tag: "UserContext", context: routed },
+              { _tag: "Intercept", patterns: [`${served.origin}/json*`], phases: ["request"] }
+            )
             yield* world.adapter.createPage(plain)
             const create = world.wire.findIndex(({ message, sent }) =>
               sent && message.method === "browsingContext.create" && message.params.type === "tab" &&
@@ -409,14 +408,15 @@ describe("Firefox window reuse", () => {
             assert(ended.outcome._tag === "Committed")
             const document = ended.outcome.document
             // The page's inline script adds the beforeunload listener the close below runs into
-            yield* world.facts.when("DocumentReadiness", (fact) =>
-              fact.document === document && fact.readiness === "complete")
+            yield* world.facts.when(
+              "DocumentReadiness",
+              (fact) => fact.document === document && fact.readiness === "complete"
+            )
             const realm = yield* world.adapter.realm(document, { _tag: "Main" })
             yield* evaluate(world.adapter, realm, "() => document.title", true)
             const userContext = yield* userContextOf(world)
             yield* world.adapter.closePage(page, { runBeforeUnload: true })
-            const opened = yield* world.facts.when("ObligationOpened", (fact) =>
-              fact.subject._tag === "Prompt")
+            const opened = yield* world.facts.when("ObligationOpened", (fact) => fact.subject._tag === "Prompt")
             yield* world.adapter.resolve(opened.obligation, { _tag: "Dismiss" })
             yield* world.facts.when("PromptClosed")
             const [left] = yield* settled(world, userContext, 1)

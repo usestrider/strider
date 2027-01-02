@@ -49,13 +49,14 @@ const cookieError = (operation: string, reason: CookieJar.CookieJarErrorReason, 
 }
 
 /** An adapter's failure, as a cookie jar's: a context that ended is `TargetGone` (QUIRKS.md, Q131). */
-const cookieFailure = (runtime: Runtime.Runtime, operation: string, id: Diagnostics.OperationId) =>
-(
-  error: Adapter.AdapterError | Deadline.Timeout
-): CookieJar.CookieJarError | Target.TargetGone | Deadline.Timeout => {
-  const mapped = Operation.fromAdapter(error, id, runtime.backend)
-  return mapped._tag !== "Reason" ? mapped.error : cookieError(operation, mapped.reason, id)
-}
+const cookieFailure =
+  (runtime: Runtime.Runtime, operation: string, id: Diagnostics.OperationId) =>
+  (
+    error: Adapter.AdapterError | Deadline.Timeout
+  ): CookieJar.CookieJarError | Target.TargetGone | Deadline.Timeout => {
+    const mapped = Operation.fromAdapter(error, id, runtime.backend)
+    return mapped._tag !== "Reason" ? mapped.error : cookieError(operation, mapped.reason, id)
+  }
 
 /** A cookie as the adapter has it, as the `Cookie` schema says it. */
 export const fromAdapter = (cookie: Adapter.Cookie): CookieJar.Cookie =>
@@ -447,50 +448,51 @@ const storageError = (operation: string, reason: OriginStorage.OriginStorageErro
   new OriginStorage.OriginStorageError({ operation, reason, diagnostics: Operation.diagnostics(id) })
 
 /** An evaluation's failure, as origin storage's: what the page threw is the browser refusing. */
-const storageFailure = (operation: string, record: Operation.Record) =>
-(
-  failure: Evaluation.Failure
-): OriginStorage.OriginStorageError | Target.TargetGone | Deadline.Timeout => {
-  const id = record.id
-  if (failure._tag === "Gone") return failure.error
-  // The deadline is a Timeout, as everywhere else (QUIRKS.md, Q131): once the call was sent, a write may have happened
-  if (failure._tag === "Deadline") {
-    return record.timeout(
-      record.dispatch._tag === "MayHaveBeenSent"
-        ? Option.some("The page didn't answer before the deadline; a write may have happened")
-        : Option.fromUndefinedOr(failure.hint)
-    )
-  }
-  const reason = failure.reason
-  if (reason._tag === "EvaluationThrown") {
-    const { message, name } = reason.exception
-    if (name === "QuotaExceededError") {
+const storageFailure =
+  (operation: string, record: Operation.Record) =>
+  (
+    failure: Evaluation.Failure
+  ): OriginStorage.OriginStorageError | Target.TargetGone | Deadline.Timeout => {
+    const id = record.id
+    if (failure._tag === "Gone") return failure.error
+    // The deadline is a Timeout, as everywhere else (QUIRKS.md, Q131): once the call was sent, a write may have happened
+    if (failure._tag === "Deadline") {
+      return record.timeout(
+        record.dispatch._tag === "MayHaveBeenSent"
+          ? Option.some("The page didn't answer before the deadline; a write may have happened")
+          : Option.fromUndefinedOr(failure.hint)
+      )
+    }
+    const reason = failure.reason
+    if (reason._tag === "EvaluationThrown") {
+      const { message, name } = reason.exception
+      if (name === "QuotaExceededError") {
+        return storageError(
+          operation,
+          new Reason.InvalidInput({ input: "value", expected: "a value the origin's quota holds", hint: message }),
+          id
+        )
+      }
       return storageError(
         operation,
-        new Reason.InvalidInput({ input: "value", expected: "a value the origin's quota holds", hint: message }),
+        new Reason.BackendFailure({
+          kind: "Rejected",
+          method: operation,
+          hint: name === "SecurityError"
+            ? `The document's origin has no storage, as an opaque one hasn't (${message})`
+            : `${name}: ${message}`
+        }),
         id
       )
     }
     return storageError(
       operation,
-      new Reason.BackendFailure({
-        kind: "Rejected",
-        method: operation,
-        hint: name === "SecurityError"
-          ? `The document's origin has no storage, as an opaque one hasn't (${message})`
-          : `${name}: ${message}`
-      }),
+      reason._tag === "Unsupported" || reason._tag === "BackendFailure"
+        ? reason
+        : new Reason.BackendFailure({ kind: "Rejected", method: operation, hint: reason.message }),
       id
     )
   }
-  return storageError(
-    operation,
-    reason._tag === "Unsupported" || reason._tag === "BackendFailure"
-      ? reason
-      : new Reason.BackendFailure({ kind: "Rejected", method: operation, hint: reason.message }),
-    id
-  )
-}
 
 /** One area of the page's current document's origin storage, from the isolated world. */
 export const originStorage = (

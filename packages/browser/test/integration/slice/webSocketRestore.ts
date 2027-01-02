@@ -142,10 +142,11 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
           yield* page.routeWebSocket("**/ws-added", answering("added"), consent)
           yield* back(page)
           for (
-            const [path, expected] of [["/ws-kept", "got kept"], ["/ws-removed", "got ping"], [
-              "/ws-added",
-              "got added"
-            ]]
+            const [path, expected] of [
+              ["/ws-kept", "got kept"],
+              ["/ws-removed", "got ping"],
+              ["/ws-added", "got added"]
+            ]
           ) {
             const got = yield* inEach(ask, path!)
             assert.deepStrictEqual(got, [expected, expected, expected], path)

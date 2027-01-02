@@ -303,9 +303,14 @@ describe("strider help", () => {
       assert.include(yield* help("mcp", "--start", "--chromium", "/no/browser", "--keep"), "strider mcp")
     }))
   for (
-    const [group, commands] of [["page", ["new", "name"]], ["dialog", ["handle"]], ["state", ["save"]], ["export", [
-      "test"
-    ]]] as const
+    const [group, commands] of [
+      ["page", ["new", "name"]],
+      ["dialog", ["handle"]],
+      ["state", ["save"]],
+      ["export", [
+        "test"
+      ]]
+    ] as const
   ) {
     it.effect(`describes nested ${group} commands`, () =>
       Effect.gen(function*() {

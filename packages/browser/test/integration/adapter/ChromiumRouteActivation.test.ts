@@ -145,8 +145,10 @@ describe("Chromium route activation", () => {
           yield* Effect.sleep("30 millis")
           let routed = 0
           // Chromium answers no command on the page until the held navigation commits: the route returns before it
-          yield* page.route(`${origin}/json*`, () =>
-            Effect.sync(() => routed++).pipe(Effect.andThen(Route.fulfill(HttpServerResponse.text("routed")))))
+          yield* page.route(
+            `${origin}/json*`,
+            () => Effect.sync(() => routed++).pipe(Effect.andThen(Route.fulfill(HttpServerResponse.text("routed"))))
+          )
           const declared = now()
           yield* Effect.sleep(Duration.millis(Math.ceil(300 + 2 * slack)))
           const releasing = now()
@@ -160,9 +162,7 @@ describe("Chromium route activation", () => {
             return started > declared + slack && started < releasing - slack
           })
           assert.deepStrictEqual(
-            escaped.map((request) =>
-              request.path
-            ),
+            escaped.map((request) => request.path),
             [],
             "requests started after the route returned"
           )

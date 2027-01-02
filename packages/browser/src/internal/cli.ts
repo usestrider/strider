@@ -99,14 +99,16 @@ const sizeOf = (fs: FileSystem.FileSystem, dir: string): Effect.Effect<number> =
     fs.readDirectory(dir, { recursive: true }).pipe(Effect.orElseSucceed(() => [])),
     (entries) =>
       Effect.map(
-        Effect.forEach(entries, (entry) =>
-          Effect.map(fs.stat(`${dir}/${entry}`).pipe(Effect.option), (info) =>
-            Option.match(info, {
-              onNone: () => 0,
-              onSome: (info) => info.type === "File" ? Number(info.size) : 0
-            }))),
-        (sizes) =>
-          sizes.reduce((total, size) => total + size, 0)
+        Effect.forEach(
+          entries,
+          (entry) =>
+            Effect.map(fs.stat(`${dir}/${entry}`).pipe(Effect.option), (info) =>
+              Option.match(info, {
+                onNone: () => 0,
+                onSome: (info) => info.type === "File" ? Number(info.size) : 0
+              }))
+        ),
+        (sizes) => sizes.reduce((total, size) => total + size, 0)
       )
   )
 

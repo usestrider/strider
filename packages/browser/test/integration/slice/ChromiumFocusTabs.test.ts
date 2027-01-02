@@ -20,15 +20,18 @@ import { chromium } from "../browsers.ts"
 const recording = (created: Array<Record<string, unknown>>) =>
   BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
     const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: chromium.executable })
-    return yield* CdpAdapter.connect({
-      ...transport,
-      send: (message: string) => {
-        const command = JSON.parse(message)
-        if (command.method === "Target.createTarget") created.push(command.params)
-        return transport.send(message)
+    return yield* CdpAdapter.connect(
+      {
+        ...transport,
+        send: (message: string) => {
+          const command = JSON.parse(message)
+          if (command.method === "Target.createTarget") created.push(command.params)
+          return transport.send(message)
+        },
+        messages: transport.messages.pipe(Stream.map((message) => message))
       },
-      messages: transport.messages.pipe(Stream.map((message) => message))
-    }, { sink, ownership: "launched" })
+      { sink, ownership: "launched" }
+    )
   }))
 
 describe("Chromium page placement", () => {
@@ -46,10 +49,10 @@ describe("Chromium page placement", () => {
           const context = yield* adapter.createUserContext({ proxy: Option.none(), acceptInsecureCerts: false })
           const focusScope = yield* Scope.make()
           yield* Effect.addFinalizer(() => Scope.close(focusScope, Exit.void))
-          yield* adapter.declare({ _tag: "UserContext", context }, {
-            _tag: "Override",
-            override: { _tag: "FocusEmulation", enabled: true }
-          }).pipe(Effect.provideService(Scope.Scope, focusScope))
+          yield* adapter.declare(
+            { _tag: "UserContext", context },
+            { _tag: "Override", override: { _tag: "FocusEmulation", enabled: true } }
+          ).pipe(Effect.provideService(Scope.Scope, focusScope))
           const behind = yield* adapter.createPage(context)
           const navigation = yield* adapter.navigate(behind, `${served.origin}/hello`, {
             referrer: Option.none(),
@@ -61,10 +64,10 @@ describe("Chromium page placement", () => {
           yield* adapter.createPage(context)
           if (change === "release context override") yield* Scope.close(focusScope, Exit.void)
           else {
-            yield* adapter.declare({ _tag: "Page", page: behind }, {
-              _tag: "Override",
-              override: { _tag: "FocusEmulation", enabled: false }
-            })
+            yield* adapter.declare(
+              { _tag: "Page", page: behind },
+              { _tag: "Override", override: { _tag: "FocusEmulation", enabled: false } }
+            )
           }
           const result = yield* adapter.evaluate(realm, {
             functionDeclaration:
@@ -99,10 +102,12 @@ describe("Chromium page placement", () => {
             acceptInsecureCerts: false,
             focusEmulated: true
           })
-          yield* Effect.scoped(adapter.declare({ _tag: "UserContext", context }, {
-            _tag: "Override",
-            override: { _tag: "FocusEmulation", enabled: true }
-          }))
+          yield* Effect.scoped(
+            adapter.declare(
+              { _tag: "UserContext", context },
+              { _tag: "Override", override: { _tag: "FocusEmulation", enabled: true } }
+            )
+          )
           const behind = yield* adapter.createPage(context)
           const navigation = yield* adapter.navigate(behind, `${served.origin}/hello`, {
             referrer: Option.none(),

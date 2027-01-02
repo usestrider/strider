@@ -1,5 +1,5 @@
-import { AriaPattern, Expect } from "@usestrider/browser"
 import type { Locator, Page } from "@usestrider/browser"
+import { AriaPattern, Expect } from "@usestrider/browser"
 import { describe, expect, it } from "tstyche"
 
 declare const page: Page.ReadonlyPage

@@ -520,9 +520,11 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
                     page.snapshot().pipe(Effect.tap((current) => {
                       if (observedMissing) return Effect.void
                       observedMissing = true
-                      assert.isFalse([...current.refs.values()].some((each) =>
-                        each.role._tag === "Inferred" && each.role.evidence.includes("password")
-                      ))
+                      assert.isFalse(
+                        [...current.refs.values()].some((each) =>
+                          each.role._tag === "Inferred" && each.role.evidence.includes("password")
+                        )
+                      )
                       return page.evaluateInMainWorld(() => {
                         document.querySelector("iframe")!.contentDocument!.body.innerHTML =
                           "<input data-frame=late type=password>"
@@ -562,21 +564,23 @@ export const toolkit = (name: string, backend: Layer.Layer<Browser.Browser, unkn
                     page.snapshot().pipe(Effect.tap((current) => {
                       if (!first) return Effect.void
                       first = false
-                      assert.isFalse([...current.refs.values()].some((each) =>
-                        each.role._tag === "Inferred" && each.role.evidence.includes("password")
-                      ))
+                      assert.isFalse(
+                        [...current.refs.values()].some((each) =>
+                          each.role._tag === "Inferred" && each.role.evidence.includes("password")
+                        )
+                      )
                       // Reveal only after the generated target has observed the field's absence.
-                      return page.evaluateInMainWorld((html) =>
-                        document.body.insertAdjacentHTML("beforeend", html), field)
+                      return page.evaluateInMainWorld(
+                        (html) => document.body.insertAdjacentHTML("beforeend", html),
+                        field
+                      )
                     }))
                 })
             }
             const locator = yield* exportedLocator(query, replay)
             yield* locator.fill("private-late")
             assert.strictEqual(
-              yield* page.evaluateInMainWorld(() =>
-                document.querySelector("input")!.value
-              ),
+              yield* page.evaluateInMainWorld(() => document.querySelector("input")!.value),
               "private-late"
             )
           })),

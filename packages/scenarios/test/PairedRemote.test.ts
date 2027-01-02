@@ -6,10 +6,14 @@ import { expect, it } from "vitest"
 const driver = path.resolve(import.meta.dirname, "../src/benchmarks/compare-bin.ts")
 it("rejects unsupported browser and workload before touching checkouts", () => {
   for (
-    const args of [["--browser", "firefox"], ["--workload", "unknown"], ["--runs", "1"], ["--runs", "2"], [
-      "--runs",
-      "6"
-    ], ["--runs", "1001"]]
+    const args of [
+      ["--browser", "firefox"],
+      ["--workload", "unknown"],
+      ["--runs", "1"],
+      ["--runs", "2"],
+      ["--runs", "6"],
+      ["--runs", "1001"]
+    ]
   ) {
     // Without V8's background tasks: as it ends, Node can deadlock waiting for a thread still running one (see
     // spawnBin.ts)

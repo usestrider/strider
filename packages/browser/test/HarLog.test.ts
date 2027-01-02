@@ -146,10 +146,11 @@ describe("HarLog.text", () => {
   it.effect("writes a log as JSON.stringify indents it", () =>
     Effect.gen(function*() {
       for (
-        const entries of [[], [entry("https://a.test/", "one")], [
-          entry("https://a.test/", "one"),
-          entry("https://b.test/ ", "\"two\"\n")
-        ]]
+        const entries of [
+          [],
+          [entry("https://a.test/", "one")],
+          [entry("https://a.test/", "one"), entry("https://b.test/ ", "\"two\"\n")]
+        ]
       ) {
         const value = log(entries)
         const pieces = yield* Stream.runCollect(Stream.unwrap(HarLog.text(value)))

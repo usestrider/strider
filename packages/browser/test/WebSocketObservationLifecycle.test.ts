@@ -87,10 +87,12 @@ it.effect("makes refused socket creation observable to connection subscribers", 
       // Wait until the bounded backlog has drained, then append a FIFO sentinel after the failure.
       yield* Effect.yieldNow
       while (
-        !bridge.receive(realm, Effect.succeed(ready), { _tag: "Worker", realm }, {
-          isAlive: () => true,
-          release: Deferred.succeed(drained, undefined).pipe(Effect.asVoid)
-        })
+        !bridge.receive(
+          realm,
+          Effect.succeed(ready),
+          { _tag: "Worker", realm },
+          { isAlive: () => true, release: Deferred.succeed(drained, undefined).pipe(Effect.asVoid) }
+        )
       ) yield* Effect.yieldNow
       yield* Deferred.await(drained)
       assert.isTrue(Exit.isFailure(yield* Effect.exit(connections)))
@@ -114,8 +116,10 @@ it.effect("does not silently accept a new subscription after lifecycle observati
       ))
       yield* Deferred.await(drained)
       // The script permanently stops this observer's reports after its lifecycle credit runs out.
-      const later = yield* Events.collect(entry.events.connection, (connection) =>
-        connection.value.observedBy === "script")
+      const later = yield* Events.collect(
+        entry.events.connection,
+        (connection) => connection.value.observedBy === "script"
+      )
       assert.isTrue(Exit.isFailure(yield* Effect.exit(later)))
     })
   ))
@@ -182,17 +186,21 @@ it.effect("keeps lifecycle loss visible to later subscribers when the host refus
       // Wait until the bounded backlog has drained, then append a FIFO sentinel after the failure.
       yield* Effect.yieldNow
       while (
-        !bridge.receive(realm, Effect.succeed(ready), { _tag: "Worker", realm }, {
-          isAlive: () => true,
-          release: Deferred.succeed(drained, undefined).pipe(Effect.asVoid)
-        })
+        !bridge.receive(
+          realm,
+          Effect.succeed(ready),
+          { _tag: "Worker", realm },
+          { isAlive: () => true, release: Deferred.succeed(drained, undefined).pipe(Effect.asVoid) }
+        )
       ) yield* Effect.yieldNow
       yield* Deferred.await(drained)
       assert.isTrue(Exit.isFailure(yield* Effect.exit(connections)))
       // This is the script's only notice that it has stopped this observer permanently.
       // Refusing that notice must not let a later subscription silently wait for reports.
-      const later = yield* Events.collect(entry.events.connection, (connection) =>
-        connection.value.observedBy === "script")
+      const later = yield* Events.collect(
+        entry.events.connection,
+        (connection) => connection.value.observedBy === "script"
+      )
       const result = yield* Effect.exit(later)
       assert.isTrue(Exit.isFailure(result))
       assert.strictEqual(Option.getOrThrow(Exit.findErrorOption(result))._tag, "EventOverflow")
@@ -220,8 +228,10 @@ it.effect("keeps lifecycle loss visible to later subscribers when a report fails
         )
       )
       yield* Deferred.await(drained)
-      const later = yield* Events.collect(entry.events.connection, (connection) =>
-        connection.value.observedBy === "script")
+      const later = yield* Events.collect(
+        entry.events.connection,
+        (connection) => connection.value.observedBy === "script"
+      )
       const result = yield* Effect.exit(later)
       assert.isTrue(Exit.isFailure(result))
       assert.strictEqual(Option.getOrThrow(Exit.findErrorOption(result))._tag, "EventOverflow")

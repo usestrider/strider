@@ -260,9 +260,10 @@ const allowPreflight = HttpServerResponse.empty({
   }
 })
 
-const savedPrice = HttpServerResponse.jsonUnsafe({ saved: true }, {
-  headers: allowOrigin
-})
+const savedPrice = HttpServerResponse.jsonUnsafe(
+  { saved: true },
+  { headers: allowOrigin }
+)
 
 const mockPriceUpdate = Effect.fn("mockPriceUpdate")(function*(page: Page.Page) {
   yield* page.route(

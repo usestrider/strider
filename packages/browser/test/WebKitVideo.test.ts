@@ -363,10 +363,11 @@ describe("Shared video lifetime", () => {
       assert.match(yield* file, /^\/tmp\/strider-.*\.webm$/)
       assert.strictEqual(stills, 1)
       // The still from the start, at its capture, and again at the stop time
-      assert.deepStrictEqual(written.map((frame) => [frame.at, frame.format]), [[0, "jpeg"], [300e6, "jpeg"], [
-        300e6,
-        "jpeg"
-      ]])
+      assert.deepStrictEqual(written.map((frame) => [frame.at, frame.format]), [
+        [0, "jpeg"],
+        [300e6, "jpeg"],
+        [300e6, "jpeg"]
+      ])
     }))
 
   for (const kind of ["still", "polled"] as const) {

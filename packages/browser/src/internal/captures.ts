@@ -110,8 +110,13 @@ const elementBox = (
       const why = response._tag === "StaleRef"
         ? `its ref is stale (${response.why})`
         : `the engine answered ${response._tag}`
-      return invalid(operation, id, "area", "a locator that matches one element", (preset) =>
-        `${locator.diagnosticDescription[preset]}: ${why}`)
+      return invalid(
+        operation,
+        id,
+        "area",
+        "a locator that matches one element",
+        (preset) => `${locator.diagnosticDescription[preset]}: ${why}`
+      )
     }
     while (true) {
       let measured: {
@@ -148,8 +153,7 @@ const elementBox = (
         const hint = () =>
           Option.map(
             Option.fromNullishOr(record.history.at(-1)?.value as Engine.NotReady | undefined),
-            (reason) =>
-              LocatorImpl.explain(reason, checks.stable, false)
+            (reason) => LocatorImpl.explain(reason, checks.stable, false)
           )
         // What each round sampled, for the next to go on from: the page keeps none of it, so a capture that ends,
         // however it ends, leaves nothing there
@@ -243,8 +247,7 @@ const elementBox = (
                 ...Runtime.shownAt(answer.routed.hops, index)
               },
               id,
-              (request) =>
-                Runtime.sendToDocument(runtime, page, hop.document, request, id)
+              (request) => Runtime.sendToDocument(runtime, page, hop.document, request, id)
             ),
             (value) => ({ _tag: "Answer" as const, value })
           ),
@@ -267,9 +270,7 @@ const elementBox = (
           unmappable = { _tag: "NotStable", frame: moved }
           break
         }
-        corners = corners.map((corner) =>
-          Matrix.project(matrix, corner)
-        )
+        corners = corners.map((corner) => Matrix.project(matrix, corner))
         scroll = response.value.scroll
       }
       if (navigating) {

@@ -42,10 +42,10 @@ for (const library of ["playwright", "strider"] as const) {
                 document.querySelector('#out').textContent = JSON.stringify({target:e.target.id || e.target.tagName,x:e.clientX-r.left,y:e.clientY-r.top});
               });
               ${
-              kind === "own-aria"
-                ? "document.querySelector('#target').onclick = e => { e.preventDefault(); e.currentTarget.setAttribute('aria-checked', String(e.currentTarget.getAttribute('aria-checked') !== 'true')); };"
-                : ""
-            }
+                kind === "own-aria"
+                  ? "document.querySelector('#target').onclick = e => { e.preventDefault(); e.currentTarget.setAttribute('aria-checked', String(e.currentTarget.getAttribute('aria-checked') !== 'true')); };"
+                  : ""
+              }
             </script>`
           const name = `${association} ${kind} ${checked ? "check" : "uncheck"}`
           scenario(

@@ -1080,15 +1080,19 @@ describe("BiDi closePage", () => {
       )
       yield* settle
       const blank = "blank-P1" as BrowsingContext.BrowsingContext
-      events.apply("browsingContext.contextCreated", {
-        context: blank,
-        userContext: "default" as BrowserBidi.UserContext,
-        originalOpener: null,
-        url: "about:blank",
-        children: null,
-        clientWindow: "window" as BrowserBidi.ClientWindow,
-        parent: null
-      }, { state })
+      events.apply(
+        "browsingContext.contextCreated",
+        {
+          context: blank,
+          userContext: "default" as BrowserBidi.UserContext,
+          originalOpener: null,
+          url: "about:blank",
+          children: null,
+          clientWindow: "window" as BrowserBidi.ClientWindow,
+          parent: null
+        },
+        { state }
+      )
       yield* Deferred.succeed(answers.P1, undefined)
       yield* Fiber.join(first)
       // Dropped as its own creation answered, not left held until the last one does
@@ -1156,9 +1160,11 @@ describe("BiDi closePage", () => {
         Effect.forkChild
       )
       yield* Deferred.await(counting)
-      BidiContexts.register(Kit.handlers<BidiState.Event>()).apply("browsingContext.contextDestroyed", {
-        context: page.bidi
-      }, { state })
+      BidiContexts.register(Kit.handlers<BidiState.Event>()).apply(
+        "browsingContext.contextDestroyed",
+        { context: page.bidi },
+        { state }
+      )
       yield* Deferred.succeed(release, undefined)
       yield* Fiber.await(close)
       assert.deepStrictEqual(state.endedPages.get(page.id), new Target.PageClosed({ by: "script" }))
@@ -1226,10 +1232,11 @@ describe("BiDi closePage", () => {
       })
       state.systemAccess = { _tag: "Present", chrome: "chrome" as BrowsingContext.BrowsingContext }
       const lifetime = yield* Scope.make()
-      yield* BidiDeclare.declare(state, { _tag: "Page", page: page.id }, {
-        _tag: "Override",
-        override: { _tag: "JavaScriptEnabled", enabled: false }
-      }).pipe(Effect.provideService(Scope.Scope, lifetime))
+      yield* BidiDeclare.declare(
+        state,
+        { _tag: "Page", page: page.id },
+        { _tag: "Override", override: { _tag: "JavaScriptEnabled", enabled: false } }
+      ).pipe(Effect.provideService(Scope.Scope, lifetime))
       assert.strictEqual(page.scriptsWritten, false)
       const close = yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
       yield* Deferred.await(counting)
@@ -1256,10 +1263,11 @@ describe("BiDi closePage", () => {
       })
       state.systemAccess = { _tag: "Present", chrome: "chrome" as BrowsingContext.BrowsingContext }
       const lifetime = yield* Scope.make()
-      yield* BidiDeclare.declare(state, { _tag: "UserContext", context: page.context.id }, {
-        _tag: "Override",
-        override: { _tag: "JavaScriptEnabled", enabled: false }
-      }).pipe(Effect.provideService(Scope.Scope, lifetime))
+      yield* BidiDeclare.declare(
+        state,
+        { _tag: "UserContext", context: page.context.id },
+        { _tag: "Override", override: { _tag: "JavaScriptEnabled", enabled: false } }
+      ).pipe(Effect.provideService(Scope.Scope, lifetime))
       const tab = BidiTree.addNavigable(state, {
         context: "P2" as BrowsingContext.BrowsingContext,
         userContext: page.context.bidi,
@@ -1306,10 +1314,11 @@ describe("BiDi closePage", () => {
       const close = yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
       yield* Deferred.await(counting)
       const lifetime = yield* Scope.make()
-      yield* BidiDeclare.declare(state, { _tag: "Page", page: page.id }, {
-        _tag: "Override",
-        override: { _tag: "JavaScriptEnabled", enabled: false }
-      }).pipe(Effect.provideService(Scope.Scope, lifetime))
+      yield* BidiDeclare.declare(
+        state,
+        { _tag: "Page", page: page.id },
+        { _tag: "Override", override: { _tag: "JavaScriptEnabled", enabled: false } }
+      ).pipe(Effect.provideService(Scope.Scope, lifetime))
       yield* Deferred.fail(reply, refused("browsingContext.getTree"))
       yield* Deferred.await(writing)
       const release = yield* Scope.close(lifetime, Exit.void).pipe(Effect.forkChild({ startImmediately: true }))
@@ -1334,9 +1343,11 @@ describe("BiDi closePage", () => {
       const events = BidiObligations.register(Kit.handlers<BidiState.Event>())
       yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: true })
       yield* Deferred.await(prompted)
-      events.apply("browsingContext.userPromptOpened", { context: page.bidi, type: "beforeunload", message: "" }, {
-        state
-      })
+      events.apply(
+        "browsingContext.userPromptOpened",
+        { context: page.bidi, type: "beforeunload", message: "" },
+        { state }
+      )
       const close = yield* BidiContexts.closePage(state, page.id, { runBeforeUnload: false }).pipe(Effect.forkChild)
       yield* Deferred.await(forced)
       assert.isDefined(page.closing)
@@ -1528,10 +1539,14 @@ describe("BiDi closePage", () => {
             return Effect.succeed({ context: "BLANK" })
           })
           const lifetime = yield* Scope.make()
-          yield* BidiDeclare.declare(state, { _tag: "Page", page: page.id }, {
-            _tag: "Override",
-            override: { _tag: "Viewport", width: 640, height: 480, deviceScaleFactor: 1, mobile: false }
-          }).pipe(Effect.provideService(Scope.Scope, lifetime))
+          yield* BidiDeclare.declare(
+            state,
+            { _tag: "Page", page: page.id },
+            {
+              _tag: "Override",
+              override: { _tag: "Viewport", width: 640, height: 480, deviceScaleFactor: 1, mobile: false }
+            }
+          ).pipe(Effect.provideService(Scope.Scope, lifetime))
           sent.length = 0
           const error = yield* BidiContexts.closePage(state, page.id, {
             runBeforeUnload: false,

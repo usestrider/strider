@@ -376,21 +376,34 @@ const activate = (page: Model.PageEntry, state: State) => {
     }),
     action: (runtime, target, request, id, at, final, attempt, held) =>
       dispatch(
-        Runtime.sendCooperative<Execution.Failure, never>(runtime, target, request, id, at, (_route, last) =>
-          check(state, last, asTimeout, attempt === undefined ? undefined : { attempt }), {
-          final: final === true,
-          held
-        }),
+        Runtime.sendCooperative<Execution.Failure, never>(
+          runtime,
+          target,
+          request,
+          id,
+          at,
+          (_route, last) => check(state, last, asTimeout, attempt === undefined ? undefined : { attempt }),
+          {
+            final: final === true,
+            held
+          }
+        ),
         Runtime.sendAction(runtime, target, request, id, at, final === true, held)
       ),
     expect: (runtime, target, request, id, at) =>
       dispatch(
-        Runtime.sendCooperative<Execution.Failure, never>(runtime, target, request, id, at, (_route, last) =>
-          check(state, last, asDeadline, undefined)).pipe(
-            Effect.flatMap((answer) =>
-              "_tag" in answer ? Effect.die("Assertion unexpectedly restarted") : Effect.succeed(answer.response)
-            )
-          ),
+        Runtime.sendCooperative<Execution.Failure, never>(
+          runtime,
+          target,
+          request,
+          id,
+          at,
+          (_route, last) => check(state, last, asDeadline, undefined)
+        ).pipe(
+          Effect.flatMap((answer) =>
+            "_tag" in answer ? Effect.die("Assertion unexpectedly restarted") : Effect.succeed(answer.response)
+          )
+        ),
         Runtime.send(runtime, target, request, id, at)
       ),
     handle: (number) =>
@@ -405,15 +418,16 @@ const activate = (page: Model.PageEntry, state: State) => {
 }
 
 // Keep captured services in a separate lexical environment: a retained remove handle must not retain them.
-const captureCallback = <E, R>(
-  handler: (locator: Locator.Locator) => Effect.Effect<void, E, R>,
-  locator: Locator.Locator,
-  services: Context.Context<R>
-): () => Effect.Effect<void, unknown> =>
-() =>
-  Effect.contextWith((current: Context.Context<never>) =>
-    Effect.provideContext(Effect.suspend(() => handler(locator)), Context.merge(current, services))
-  )
+const captureCallback =
+  <E, R>(
+    handler: (locator: Locator.Locator) => Effect.Effect<void, E, R>,
+    locator: Locator.Locator,
+    services: Context.Context<R>
+  ): () => Effect.Effect<void, unknown> =>
+  () =>
+    Effect.contextWith((current: Context.Context<never>) =>
+      Effect.provideContext(Effect.suspend(() => handler(locator)), Context.merge(current, services))
+    )
 
 export const add = Effect.fnUntraced(function*<E, R>(
   owner: Owner,

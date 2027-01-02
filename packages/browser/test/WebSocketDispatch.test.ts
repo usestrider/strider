@@ -144,15 +144,19 @@ it("does not probe popup-replay deduplication during ordinary CDP context dispat
     throw new Error("ordinary dispatch probed popup replay")
   }
   const handlers = Evaluation.register(Kit.handlers<CdpState.Event>())
-  handlers.apply(Runtime.executionContextCreated.method, {
-    context: {
-      id: Runtime.ExecutionContextId.make(1),
-      uniqueId: "ordinary",
-      name: "",
-      origin: "https://example.com",
-      auxData: { frameId: "frame", isDefault: true }
-    }
-  }, { state, target, received: 0 })
+  handlers.apply(
+    Runtime.executionContextCreated.method,
+    {
+      context: {
+        id: Runtime.ExecutionContextId.make(1),
+        uniqueId: "ordinary",
+        name: "",
+        origin: "https://example.com",
+        auxData: { frameId: "frame", isDefault: true }
+      }
+    },
+    { state, target, received: 0 }
+  )
   assert.strictEqual(state.realmsByUnique.size, 1)
   assert.strictEqual(facts[0]?._tag, "RealmAdded")
 })

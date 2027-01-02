@@ -34,36 +34,39 @@ describe("Chromium capture invalidation", () => {
               startupWindow: true,
               executablePath: chromium.executable
             })
-            return yield* CdpAdapter.connect({
-              ...transport,
-              send: Effect.fnUntraced(function*(message: string) {
-                const command = JSON.parse(message)
-                wire.push({ direction: "send", ...command })
-                yield* transport.send(message)
-                if (force && command.method === "Page.captureScreenshot") {
-                  force = false
-                  const navigation = {
-                    id: -13,
-                    sessionId: command.sessionId,
-                    method: "Page.navigate",
-                    params: { url: replacement }
+            return yield* CdpAdapter.connect(
+              {
+                ...transport,
+                send: Effect.fnUntraced(function*(message: string) {
+                  const command = JSON.parse(message)
+                  wire.push({ direction: "send", ...command })
+                  yield* transport.send(message)
+                  if (force && command.method === "Page.captureScreenshot") {
+                    force = false
+                    const navigation = {
+                      id: -13,
+                      sessionId: command.sessionId,
+                      method: "Page.navigate",
+                      params: { url: replacement }
+                    }
+                    wire.push({ direction: "send", ...navigation })
+                    yield* transport.send(JSON.stringify(navigation))
                   }
-                  wire.push({ direction: "send", ...navigation })
-                  yield* transport.send(JSON.stringify(navigation))
-                }
-              }),
-              messages: transport.messages.pipe(Stream.tap((message) =>
-                Effect.sync(() => {
-                  const reply = JSON.parse(message)
-                  // Keep native reply receipt metadata without printing image payloads.
-                  wire.push({
-                    direction: "receive",
-                    ...reply,
-                    ...(reply.result?.data ? { result: { dataLength: reply.result.data.length } } : {})
+                }),
+                messages: transport.messages.pipe(Stream.tap((message) =>
+                  Effect.sync(() => {
+                    const reply = JSON.parse(message)
+                    // Keep native reply receipt metadata without printing image payloads.
+                    wire.push({
+                      direction: "receive",
+                      ...reply,
+                      ...(reply.result?.data ? { result: { dataLength: reply.result.data.length } } : {})
+                    })
                   })
-                })
-              ))
-            }, { sink, ownership: "launched" })
+                ))
+              },
+              { sink, ownership: "launched" }
+            )
           }))
           yield* Effect.gen(function*() {
             const page = yield* Browser.newPage({ emulation: { viewport: { width: 1100, height: 1000 } } })

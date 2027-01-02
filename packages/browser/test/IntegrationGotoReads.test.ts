@@ -505,7 +505,8 @@ Effect.gen(function*() {
                 statement,
                 (child) =>
                   ts.isCallExpression(child) && ts.isIdentifier(child.expression) &&
-                  child.expression.text === "evaluate" && child.arguments.some((argument) =>
+                  child.expression.text === "evaluate" &&
+                  child.arguments.some((argument) =>
                     ts.isStringLiteralLike(argument) &&
                     /document\.(?:body|title|querySelector|getElementById)/.test(argument.text)
                   )
@@ -515,11 +516,13 @@ Effect.gen(function*() {
                 findings.push(`${relative(root, path)}:${line}, markup read after NavigationEnded`)
               }
             }
-            ended = within(statement, (child) =>
-              ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression) &&
-              child.expression.name.text === "when" && child.arguments.some((argument) =>
-                ts.isStringLiteral(argument) && argument.text === "NavigationEnded"
-              )).length > 0
+            ended = within(
+              statement,
+              (child) =>
+                ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression) &&
+                child.expression.name.text === "when" &&
+                child.arguments.some((argument) => ts.isStringLiteral(argument) && argument.text === "NavigationEnded")
+            ).length > 0
           }
         }
         ts.forEachChild(node, walk)

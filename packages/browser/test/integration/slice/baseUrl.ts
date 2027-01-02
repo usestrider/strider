@@ -41,13 +41,13 @@ export const baseUrl = (name: string, backend: Layer.Layer<Browser.Browser, unkn
         Effect.gen(function*() {
           const { context } = yield* Based
           const page = yield* context.newPage
-          yield* page.route("api/:id", () =>
-            Route.fulfill(HttpServerResponse.text("<title>routed</title>", { contentType: "text/html" })))
+          yield* page.route(
+            "api/:id",
+            () => Route.fulfill(HttpServerResponse.text("<title>routed</title>", { contentType: "text/html" }))
+          )
           yield* page.goto("api/items", { waitUntil: "load" })
           assert.strictEqual(
-            yield* page.evaluateInMainWorld(() =>
-              document.title
-            ),
+            yield* page.evaluateInMainWorld(() => document.title),
             "routed"
           )
         }).pipe(Effect.scoped), timeout)

@@ -125,7 +125,8 @@ describe("Raw engine connection fixture", () => {
             const opened = yield* fixture.page
             context = opened.context
             if (resource === "page") yield* opened.adapter.createPage(opened.context)
-            else {yield* source.sinks[0]!({
+            else {
+              yield* source.sinks[0]!({
                 _tag: "RealmAdded",
                 realm: "leftover-worker" as Target.RealmId,
                 origin: "https://example.com",
@@ -136,7 +137,8 @@ describe("Raw engine connection fixture", () => {
                   page: resource === "worker with page" ? Option.some(opened.page) : Option.none(),
                   context: resource === "worker with context" ? Option.some(opened.context) : Option.none()
                 }
-              })}
+              })
+            }
           })).pipe(Effect.exit)
           assert.isTrue(Exit.isFailure(exit))
           assert.include(
@@ -310,10 +312,10 @@ describe("Raw engine connection fixture", () => {
             else if (resource === "context") {
               yield* world.adapter.createUserContext({ proxy: Option.none(), acceptInsecureCerts: false })
             } else {
-              yield* world.adapter.declare({ _tag: "UserContext", context }, {
-                _tag: "Override",
-                override: { _tag: "Offline", offline: true }
-              }).pipe(Scope.provide(kept))
+              yield* world.adapter.declare(
+                { _tag: "UserContext", context },
+                { _tag: "Override", override: { _tag: "Offline", offline: true } }
+              ).pipe(Scope.provide(kept))
             }
           })).pipe(Effect.exit)
           assert.include(
@@ -400,10 +402,10 @@ describe("Raw engine connection fixture", () => {
             const world = yield* fixture.conformance
             assert.deepStrictEqual(world.facts.facts, [])
             const opened = yield* world.newPage(own)
-            yield* world.adapter.declare({ _tag: "Page", page: opened.page }, {
-              _tag: "Override",
-              override: { _tag: "Offline", offline: true }
-            })
+            yield* world.adapter.declare(
+              { _tag: "Page", page: opened.page },
+              { _tag: "Override", override: { _tag: "Offline", offline: true } }
+            )
             return opened
           }))
         const first = yield* run(false)

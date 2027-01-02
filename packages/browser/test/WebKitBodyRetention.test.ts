@@ -102,11 +102,11 @@ const fixture = Effect.fnUntraced(function*(collect: boolean, via: "automation" 
   const collection = yield* Scope.make()
   yield* Effect.addFinalizer(() => Scope.close(collection, Exit.void))
   if (collect) {
-    yield* Declare.declare(state, { _tag: "Page", page: page.id }, {
-      _tag: "BodyCollection",
-      bodies: ["response"],
-      maxBytes: 1024
-    }).pipe(Effect.provideService(Scope.Scope, collection))
+    yield* Declare.declare(
+      state,
+      { _tag: "Page", page: page.id },
+      { _tag: "BodyCollection", bodies: ["response"], maxBytes: 1024 }
+    ).pipe(Effect.provideService(Scope.Scope, collection))
   }
   const target = { page, session, ended: false } as State.TargetEntry
   Object.assign(page, { target, main: frame })
@@ -300,11 +300,11 @@ describe("WebKit document body retention before navigation", () => {
         yield* f.release
         yield* f.navigate
         assert.strictEqual(calls, 0)
-        yield* Declare.declare(f.state, { _tag: "Page", page: f.request.frame!.page.id }, {
-          _tag: "BodyCollection",
-          bodies: ["response"],
-          maxBytes: 1024
-        })
+        yield* Declare.declare(
+          f.state,
+          { _tag: "Page", page: f.request.frame!.page.id },
+          { _tag: "BodyCollection", bodies: ["response"], maxBytes: 1024 }
+        )
         const waiting = yield* f.navigate.pipe(Effect.forkChild)
         yield* Effect.yieldNow
         assert.strictEqual(calls, 1)

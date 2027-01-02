@@ -45,9 +45,8 @@ export const browserStatuses = (row, currentBrowsers) => {
         const candidates = [capability, ...(requirement.alternatives ?? [])].map((name) => entries.get(name)).filter(
           Boolean
         )
-        const entry = candidates.find((entry) => entry.status === "supported") ?? candidates.find((entry) =>
-          entry.status === "partial"
-        ) ?? candidates[0]
+        const entry = candidates.find((entry) => entry.status === "supported") ??
+          candidates.find((entry) => entry.status === "partial") ?? candidates[0]
         if (!entry) {
           limitations.push(`Capability ${capability} is not reported.`)
           status = "missing"
