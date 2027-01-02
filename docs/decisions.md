@@ -1168,6 +1168,14 @@ with `InvalidInput` rather than return an altered image. Rejected: refusing a cl
 other browsers capture; leaving Firefox's smaller image; painting the rest in the page's background color, a guess
 wherever the background is an image or a gradient; and composing the image in Node, which needs a codec.
 
+Chromium reads a negative `x` in a capture's clip, measured from the left end of what the page scrolls to, as no
+position at all, and gives whatever the page is scrolled to, at a scale of 1. No parameter gets around it. So for a clip
+that starts left of the page, Strider captures the background alone, from far above the page, and the part on the page,
+and joins them on a canvas in its isolated world. What lies left of the page, a fixed element's part included, is the
+background color, as Chromium paints past the other edges. A clip wholly there is the background capture, with no
+canvas. Rejected: refusing such a clip, which an element hanging a pixel off the left would meet, and leaving
+Chromium's image, which is wrong with no error.
+
 Rejected: Playwright's clip, which without `fullPage` is measured from the viewport's corner, cut to the viewport, and
 refused when wholly outside it. The same numbers then capture another part of the page after a scroll, and an area out
 of view needs a scroll or `fullPage` first. `beyondViewport: false` cuts and refuses as that does, but its coordinates

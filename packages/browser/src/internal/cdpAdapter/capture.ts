@@ -396,7 +396,7 @@ export const screenshot = Effect.fnUntraced(
             if (guard !== undefined) yield* guard.check
             if (clip !== undefined) clip = { ...clip, x: clip.x + origin.x, y: clip.y + origin.y }
             if (clip !== undefined && clip.x < 0 && measured !== undefined) {
-              split = yield* LeftOfPage.split(clip, measured.pixelsPerCssPixel)
+              split = yield* LeftOfPage.split(clip, measured.pixelsPerCssPixel, origin.x)
               // Less than an image pixel left of the page: Chromium would drop a negative `x` altogether
               if (split === undefined) clip = { ...clip, x: 0 }
             }

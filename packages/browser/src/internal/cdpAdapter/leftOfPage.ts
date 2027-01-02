@@ -35,10 +35,17 @@ const refused = (expected: string, hint: string) =>
 
 /**
  * How to capture `clip`, measured from the edges of the area the page scrolls over, at `pixels` image pixels per CSS
- * pixel. `undefined` where every image column is on the page, so one capture does.
+ * pixel, on a page whose origin is `fromEdge` CSS pixels from its left edge. `undefined` where every image column is
+ * on the page, so one capture does.
  */
-export const split = (clip: DOM.Rect, pixels: number): Effect.Effect<Split | undefined, Adapter.AdapterError> => {
-  const column = Math.ceil(-clip.x * pixels - 0.01)
+export const split = (
+  clip: DOM.Rect,
+  pixels: number,
+  fromEdge: number
+): Effect.Effect<Split | undefined, Adapter.AdapterError> => {
+  // Millions of pixels from the edge, the measured distance can be a device pixel off, which is no column of the image
+  const error = Math.min(1, fromEdge * pixels * 2 ** -22)
+  const column = Math.ceil(-clip.x * pixels - 0.01 - error)
   if (!(column > 0)) return Effect.undefined
   const background = { ...clip, x: 0, y: farAbove - clip.height }
   const from = Math.max(0, clip.x + column / pixels)
