@@ -1322,9 +1322,10 @@ export interface ReadonlyPage extends ObservedPage, Locator.Queries<Locator.Read
    * page's scripts can see it.
    *
    * On Chromium, a page behind another page of its context, such as a popup's opener, is captured like one in
-   * front, without bringing it forward. Chromium leaves the capture of such a page unanswered unless a screencast is
-   * running, so Strider runs one of a single pixel for the length of the capture, apart from any screencast or video
-   * of yours. A page alone in its context is captured without one.
+   * front, without bringing it forward. Chromium can leave a still page's capture unanswered there unless a screencast
+   * is running, so Strider runs one of a single pixel for the length of the capture, apart from any screencast or
+   * video of yours. That goes for a page behind a crashed one too, which stays in front until it is closed. A page
+   * alone in its context is captured without one.
    *
    * **Gotchas**
    *

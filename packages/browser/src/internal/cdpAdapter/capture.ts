@@ -251,10 +251,10 @@ const sendHolding = Effect.fnUntraced(function*<A>(
 /**
  * Chromium copies a capture's image only once a frame it asks for has been presented
  * (`RenderWidgetHostImpl::GetSnapshotFromBrowser`), and a tab behind another presents none, so the capture of a still
- * page goes unanswered until something else redraws it. A screencast has Chromium take a hidden page's frames, so a
- * page whose context has another page is captured while one runs, a pixel in size. It runs on a second session: on the
- * page's own, Chromium would refuse it beside a screencast of the caller's, and stopping it would stop theirs. It can
- * go once Chromium's default capture no longer waits for presentation.
+ * page can be left unanswered until something else redraws it. A screencast has Chromium take a hidden page's frames,
+ * so a page whose context has another tab, a crashed one too, is captured while one runs, a pixel in size. It runs on
+ * a second session: on the page's own, Chromium would refuse it beside a screencast of the caller's, and stopping it
+ * would stop theirs. It can go once Chromium's default capture no longer waits for presentation.
  *
  * Starts the screencast, where the page needs one, and returns what stops it. Both commands are written and not
  * awaited, since an open dialog can hold their replies: the capture's own reply decides its result.
@@ -265,8 +265,9 @@ const holdFrames = Effect.fnUntraced(function*(
   restore: <X, E, Y>(effect: Effect.Effect<X, E, Y>) => Effect.Effect<X, E, Y>
 ) {
   const target = page.target
-  const shared = [...state.targets.values()].some((other) =>
-    other !== target && other.kind === "page" && !other.ended && other.page?.context === page.context
+  // Chromium's tabs, not the pages Strider can drive: a crashed tab stays in front of this one until it is closed
+  const shared = [...state.openTabs].some(([session, context]) =>
+    session !== target.session.key && context === page.context
   )
   // A connection already tearing down runs no more fibers
   const closed = () => state.cleanupScope.state._tag === "Closed"

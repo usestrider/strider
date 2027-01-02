@@ -1762,6 +1762,12 @@ export interface State extends Kit.Ending {
    * crashed session's end took out of `targetsById`.
    */
   readonly crashedTargets: Map<string, PageEntry>
+  /**
+   * The context of each tab Chromium has, by the page's own session, from its attach until Chromium reports that session
+   * detached. It outlasts the page where Strider ends that first, as for a crashed renderer, whose tab stays in its
+   * window, in front of the tabs behind it, until it is closed.
+   */
+  readonly openTabs: Map<Protocol.SessionKey, ContextEntry>
   readonly frames: Map<string, FrameEntry>
   readonly navigables: Map<L1Target.NavigableId, FrameEntry>
   readonly documents: Map<L1Target.DocumentId, DocumentEntry>
@@ -2040,6 +2046,7 @@ export const make = (options: {
     pages: new Map(),
     endedPages: new Map(),
     crashedTargets: new Map(),
+    openTabs: new Map(),
     frames: new Map(),
     navigables: new Map(),
     documents: new Map(),
