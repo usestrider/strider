@@ -149,7 +149,14 @@ const openTabs = (endpoint: string, tabs: ReadonlyArray<{ readonly url: string; 
         [...reads, ["tree", () => call("read", "browsingContext.getTree", {}, readLimit)] as const].map(
           ([name, answer]) =>
             answer().then(
-              (result) => `${name}: ${shortened(JSON.stringify(result.result ?? result))}`,
+              // Each long string, such as a URL, is cut by itself, so every tab in the tree shows
+              (result) =>
+                `${name}: ${
+                  JSON.stringify(
+                    result.result ?? result,
+                    (_, value) => typeof value === "string" && value.length > 60 ? `${value.slice(0, 60)}…` : value
+                  )
+                }`,
               (error: Error) => `${name}: ${error.message}`
             )
         )
