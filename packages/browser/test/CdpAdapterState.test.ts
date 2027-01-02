@@ -27211,7 +27211,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
      * Chromium can commit the next page before it reports the worker the old page's `pagehide` started. Both documents
      * have the same target and frame ids. Goes back and then forward, which restores the next page.
      */
-    const lateWorker = Effect.fnUntraced(function*(h: Harness, next: string) {
+    const lateWorker = Effect.fnUntraced(function*(h: Harness, next: string, startedBy = "T1") {
       const frame = frameInfo("T1", "L2", next)
       yield* h.emit("Page.frameStartedNavigating", {
         frameId: "T1",
@@ -27220,8 +27220,9 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         navigationType: "differentDocument"
       })
       yield* h.emit("Page.frameNavigated", { frame, type: "Navigation" })
-      yield* h.announce({ ...info, title: "", url: "", parentId: "T1" } as { readonly targetId: string })
-      yield* scriptRequest(h, `${url}worker.js`)
+      const worker = { ...info, title: "", url: "", parentId: "T1", parentFrameId: startedBy }
+      yield* h.announce(worker as { readonly targetId: string })
+      yield* scriptRequest(h, `${url}worker.js`, startedBy)
       yield* restorePage(h)
       h.trees.current = { frame }
       yield* h.emit("Page.frameStartedNavigating", {
@@ -27247,6 +27248,20 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           assert.deepStrictEqual(h.warnings, [])
         })
       ))
+
+    for (const [where, next] of [["another site", "https://other.test/"], ["one origin", `${url}next`]] as const) {
+      it.live(`doesn't warn on the next page of ${where} about a worker the left page's iframe started`, () =>
+        timed((h, pass) =>
+          Effect.gen(function*() {
+            h.trees.current = tree(node("same"))
+            yield* h.emit("Page.frameAttached", { frameId: "same", parentFrameId: "T1" })
+            yield* lateWorker(h, next, "same")
+            yield* pass(5_000)
+            assert.deepStrictEqual(h.ended().slice(-2), ["Restored", "Restored"])
+            assert.deepStrictEqual(h.warnings, [])
+          })
+        ))
+    }
 
     it.live("is warned about on the next page of one origin, which can't be told from the page that started it", () =>
       timed((h, pass) =>
