@@ -14288,6 +14288,8 @@ describe("CDP workers a running page already had", () => {
     /** The marks set and cleared, and the realms added, in order. */
     readonly log: () => ReadonlyArray<string>
     readonly drain: Effect.Effect<void>
+    /** Each command sent, as `sessionId:method`, a placement's posted task as `sessionId:postTask`. */
+    readonly sent: ReadonlyArray<string>
     /** The public API over the adapter's model. */
     readonly api: Context.Service.Shape<typeof Browser.Browser>
   }
@@ -14299,6 +14301,10 @@ describe("CDP workers a running page already had", () => {
       readonly rejected?: string | undefined
       /** A session that answers nothing, whose commands are given up after 200 ms. */
       readonly silent?: string | undefined
+      /** Leaves each worker's script loading: none is reported loaded as it attaches. */
+      readonly loading?: boolean | undefined
+      /** A worker session whose posted task throws. */
+      readonly throws?: string | undefined
     },
     body: (harness: Harness) => Effect.Effect<void>
   ) =>
@@ -14307,13 +14313,18 @@ describe("CDP workers a running page already had", () => {
         const browser = yield* makeBrowser
         const facts: Array<Adapter.Fact> = []
         const held = new Set(options.held)
+        const sent: Array<string> = []
         const pending = new Map<string, Array<{ readonly id: number; readonly sessionId?: string | undefined }>>()
         const send: Send = (method, params, sessionId) =>
           browser.receive({ method, params, ...(sessionId === undefined ? {} : { sessionId }) })
         yield* Effect.gen(function*() {
           while (true) {
             const command = yield* browser.next
-            const key = `${command.sessionId}:${command.method}`
+            const task = command.method === "Runtime.evaluate" &&
+              String((command as { readonly params?: { readonly expression?: string } }).params?.expression)
+                .includes("postTask")
+            const key = `${command.sessionId}:${task ? "postTask" : command.method}`
+            sent.push(key)
             if (command.sessionId !== undefined && command.sessionId === options.silent) continue
             if (held.has(key)) {
               pending.set(key, [...pending.get(key) ?? [], command])
@@ -14356,6 +14367,13 @@ describe("CDP workers a running page already had", () => {
                   }
                 }
               }
+              : task && command.sessionId === options.throws
+              ? {
+                result: { type: "object", subtype: "error" },
+                exceptionDetails: { exceptionId: 1, text: "Uncaught", lineNumber: 0, columnNumber: 0 }
+              }
+              : command.method === "Runtime.evaluate"
+              ? { result: task ? { type: "string", value: "ran" } : { type: "undefined" } }
               : {}
             yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
           }
@@ -14368,6 +14386,7 @@ describe("CDP workers a running page already had", () => {
         const api = yield* BrowserImpl.make(yield* model.attach(connection))
         yield* body({
           api,
+          sent,
           send,
           drain,
           attach: (sessionId, targetInfo, parent) =>
@@ -14379,7 +14398,12 @@ describe("CDP workers a running page already had", () => {
                 waitingForDebugger: false
               },
               parent
-            ),
+            ).pipe(Effect.andThen(
+              // Chromium sends it as a session attaches to a worker whose script has run
+              (targetInfo as { readonly type?: string }).type === "worker" && options.loading !== true
+                ? send("Inspector.workerScriptLoaded", {}, sessionId)
+                : Effect.void
+            )),
           answer: Effect.fnUntraced(function*(key) {
             held.delete(key)
             for (const command of pending.get(key) ?? []) {
@@ -14395,6 +14419,8 @@ describe("CDP workers a running page already had", () => {
                     }
                   }
                 }
+                : key.endsWith(":postTask")
+                ? { result: { type: "string", value: "ran" } }
                 : {}
               yield* browser.receive({ id: command.id, sessionId: command.sessionId, result })
             }
@@ -14668,6 +14694,103 @@ describe("CDP workers a running page already had", () => {
           yield* browser.attach("S1", page)
           yield* browser.drain
           assert.deepStrictEqual(browser.log(), [])
+        })
+    ))
+
+  /** A page with one worker already running, attached and with the page's tree read. */
+  const running = Effect.fnUntraced(function*(browser: Harness) {
+    yield* browser.attach("S1", page)
+    yield* browser.drain
+    yield* browser.attach("W", worker, "S1")
+    yield* browser.answer("S1:Page.getFrameTree")
+    yield* browser.drain
+  })
+  const listed = (browser: Harness) => browser.sent.includes("W:Runtime.enable")
+
+  it.effect("sets a worker up once a task posted in it has run", () =>
+    run({ discovered: [worker], held: ["S1:Page.getFrameTree"] }, (browser) =>
+      Effect.gen(function*() {
+        yield* running(browser)
+        assert.isTrue(listed(browser))
+        assert.isBelow(browser.sent.indexOf("W:postTask"), browser.sent.indexOf("W:Runtime.enable"))
+      })))
+
+  it.effect("lists no worker whose task has not run by the second evaluation after it, until it does", () =>
+    run({ discovered: [worker], held: ["S1:Page.getFrameTree", "W:postTask"] }, (browser) =>
+      Effect.gen(function*() {
+        yield* running(browser)
+        assert.strictEqual(browser.sent.filter((key) => key === "W:Runtime.evaluate").length, 2)
+        assert.isFalse(listed(browser), "as one of a document in the back/forward cache")
+        assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+        yield* browser.answer("W:postTask")
+        yield* browser.drain
+        assert.isTrue(listed(browser), "as one of a page that was itself frozen")
+      })))
+
+  it.effect("lists no worker whose task throws, and warns", () => {
+    const warnings: Array<unknown> = []
+    return run(
+      { discovered: [worker], held: ["S1:Page.getFrameTree"], throws: "W" },
+      (browser) =>
+        Effect.gen(function*() {
+          yield* running(browser)
+          assert.isFalse(listed(browser))
+          assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+          assert.include(String(warnings), "isn't listed: Uncaught")
+        })
+    ).pipe(Effect.provide(Logger.layer([Logger.make(({ message }) => void warnings.push(message))])))
+  })
+
+  it.effect("evaluates nothing in a worker whose script has yet to load", () =>
+    run({ discovered: [worker], held: ["S1:Page.getFrameTree"], loading: true }, (browser) =>
+      Effect.gen(function*() {
+        yield* running(browser)
+        assert.notInclude(browser.sent, "W:postTask")
+        assert.notInclude(browser.sent, "W:Runtime.evaluate")
+        yield* browser.send("Inspector.workerScriptLoaded", {}, "W")
+        yield* browser.drain
+        assert.isTrue(listed(browser))
+      })))
+
+  it.effect("waits no longer than a command for a worker that answers nothing, and lists it once it does", () =>
+    run(
+      { discovered: [worker], held: ["S1:Page.getFrameTree"], loading: true, silent: "none" },
+      (browser) =>
+        Effect.gen(function*() {
+          yield* running(browser)
+          assert.deepStrictEqual(browser.log(), ["pending"])
+          // The protocol client times its replies on the live clock
+          yield* BrowserClock.onLive(Effect.sleep("600 millis"))
+          yield* browser.drain
+          assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
+          yield* browser.send("Inspector.workerScriptLoaded", {}, "W")
+          yield* browser.drain
+          assert.isTrue(listed(browser))
+        })
+    ))
+
+  it.effect("waits for a worker's own worker where its setup as a cached one ends after the first is placed", () =>
+    run(
+      {
+        discovered: [worker, { ...worker, targetId: "W2", parentId: "W1" }],
+        held: ["S1:Page.getFrameTree", "W2:Network.enable", "W2:Runtime.enable"],
+        loading: true
+      },
+      (browser) =>
+        Effect.gen(function*() {
+          yield* running(browser)
+          yield* browser.attach("W2", { ...worker, targetId: "W2" }, "W")
+          yield* browser.drain
+          yield* browser.send("Inspector.workerScriptLoaded", {}, "W2")
+          yield* browser.send("Inspector.workerScriptLoaded", {}, "W")
+          yield* browser.drain
+          assert.include(browser.sent, "W2:Runtime.enable", "set up with the worker that started it")
+          yield* browser.answer("W2:Network.enable")
+          yield* browser.drain
+          assert.deepStrictEqual(browser.log(), ["pending"], "the second is not listed yet")
+          yield* browser.answer("W2:Runtime.enable")
+          yield* browser.drain
+          assert.deepStrictEqual(browser.log(), ["pending", "cleared"])
         })
     ))
 })
