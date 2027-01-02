@@ -61,7 +61,7 @@ export const stopWaiting = (state: State, target: TargetEntry) => {
   if (target.page !== undefined) remove(state, target.page, (id) => id === target.targetId)
 }
 
-/** A worker or iframe that ended, with every worker under it. */
+/** A worker or iframe that ended, or a worker found not to be listed, with every worker under it. */
 export const ended = (state: State, targetId: string) => {
   for (const page of state.pendingWorkers) {
     remove(state, page, (id) => {
@@ -87,7 +87,8 @@ export const answered = (state: State, parent: TargetEntry) => {
         if (child === undefined) return false
         const attached = state.targetsById.get(child)
         // A cached worker reports no realm until its document is restored
-        return attached === undefined || attached.cached === true
+        // One still being placed is waited for (`placeWorker` in `targets.ts`)
+        return attached === undefined || (attached.cached === true && attached.placing !== true)
       }
       child = each
     }
