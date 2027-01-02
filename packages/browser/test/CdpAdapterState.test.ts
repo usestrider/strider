@@ -28607,6 +28607,25 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("reports a kept call of a gone context once when the page clears its contexts", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* waitingOnChild(h)
+        // Kept behind the iframe's call, which waits for its pending realm
+        yield* h.emit("Runtime.consoleAPICalled", consoleCall("gone", 0, 8), "child")
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "away",
+          url: `${url}away`,
+          navigationType: "differentDocument"
+        })
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "child", targetId: "child" })
+        yield* h.settle
+        assert.deepStrictEqual(texts(h).filter((text) => text === "gone"), ["gone"])
+      })
+    ))
+
   it.live("orders a later iframe log behind messages still waiting on a realm after the tree is read", () =>
     run((h) =>
       Effect.gen(function*() {

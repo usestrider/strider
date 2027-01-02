@@ -370,7 +370,7 @@ const say = (
   received: number,
   contextId: number | undefined,
   waits: () => boolean,
-  report: () => void,
+  report: (kept: boolean) => void,
   takeRealm?: () => void
 ) => {
   const queue = keeper(target)
@@ -385,7 +385,7 @@ const say = (
     (target.kind === "page" && (waits() || behind())) ||
     (restored !== undefined && (target.frame === undefined || behind())) ||
     (target.kind === "iframe" && behind(target))
-  if (!keeps) return report()
+  if (!keeps) return report(false)
   ;(queue.orphans ??= []).push({
     of: target,
     received,
@@ -394,24 +394,24 @@ const say = (
     // The tree lists the frames before an out-of-process frame's message is reported
     waits: restored === undefined ? waits : () => awaitingTree(state, restored) || waits(),
     takeRealm,
-    fold: report
+    fold: () => report(true)
   })
 }
 
 /**
- * Emits a message's fact. A page's session has kept one whose realm isn't reported yet, so one reported even so, as its
- * contexts are cleared, names no realm: the model never hears of that one. Nor does one whose realm, of another
- * session, ended before it was reported.
+ * Emits a message's fact. A message that was kept is never handed to a realm that is still pending: it names no realm,
+ * and a console call keeps no arguments. It leaves the page's list that way only where its realm ended or the list was
+ * emptied early, and a pending realm that ends drops what it holds. Only a message never kept is held by its realm.
  */
 const deliver = (
   state: State,
-  target: TargetEntry,
+  kept: boolean,
   realm: RealmEntry | undefined,
   fact: Extract<Adapter.Fact, { readonly _tag: "ConsoleMessage" | "UncaughtException" }>
 ) => {
   if (realm === undefined) state.buffer.emit(fact)
-  else if (target.kind !== "page" && !(realm.pending && realm.ended)) state.buffer.emitFrom(realm, fact)
-  else state.buffer.emit(realm.pending ? { ...fact, realm: Option.none() } : fact)
+  else if (kept && realm.pending) state.buffer.emit({ ...fact, realm: Option.none() })
+  else state.buffer.emitFrom(realm, fact)
 }
 
 /** The categories of the `Log.entryAdded` sources that name one; the application cache's count as `storage`. */
@@ -533,11 +533,12 @@ const calledInGoneContext = (params: Runtime.ConsoleAPICalledParams, event: Even
   const page = target?.page
   if (target === undefined || page === undefined) return
   const at = Adapter.now()
-  const report = () => {
+  const report = (kept: boolean) => {
     if (callReportedBefore(target, params.timestamp, 0, event.received)) return
     const fact = goneCall(params, page.id, undefined, textOfGone(params), at)
-    // Outside a page's session, a realm not yet reported holds its calls, which this one was sent among
-    const holding = target.kind === "page" ? undefined : pendingRealm()
+    // A call never kept is held by a realm of its session not yet reported, which it was sent among. A kept one is
+    // never handed to a pending realm, which would drop it if it ended
+    const holding = kept ? undefined : pendingRealm()
     if (holding === undefined) state.buffer.emit(fact)
     else state.buffer.emitFrom(holding, fact)
   }
@@ -766,7 +767,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const takeRealm = () => {
         held ??= state.realmsByContext.get(key)
       }
-      const report = () => {
+      const report = (kept: boolean) => {
         takeRealm()
         const realm = held
         if (realm === undefined) {
@@ -782,8 +783,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         // Only where a subscriber asked for them does a message keep its arguments, each object as a handle: a
         // service or shared worker's messages where its context's subscriber did
         const where = realm.frame !== undefined ? placement(realm.frame.page) : placementOf(state, realm.target)
-        // None for a realm the model never hears of: a page's kept one, or one that ended still pending
-        const args = !(realm.pending && (target.kind === "page" || realm.ended)) && where !== undefined &&
+        // None for a kept call whose realm is still pending, which names no realm (`deliver`)
+        const args = !(kept && realm.pending) && where !== undefined &&
             state.registry.consoleArguments(where)
           ? {
             values: params.args.map((object): Adapter.RemoteValue => {
@@ -804,7 +805,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             release: (handles: ReadonlyArray<Adapter.HandleId>) => releaseHandles(state, handles)
           }
           : undefined
-        deliver(state, target, realm, {
+        deliver(state, kept, realm, {
           _tag: "ConsoleMessage",
           realm: Option.some(realm.id),
           args,
@@ -851,13 +852,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const page = target.page
       if (realm === undefined && page === undefined) return
       const at = Adapter.now()
-      const report = () => {
+      const report = (kept: boolean) => {
         if (reportedBefore(target, "entry", entry.timestamp, entryId(entry), event.received)) return
         // An entry names no frame: it is its session's, an out-of-process frame's or else the page's main frame's
         // A session that ended while its entry was kept has no frame of its own: the iframe's is listed by now
         const own = target.frame ?? (target.kind === "iframe" ? state.frames.get(target.targetId) : undefined)
         const frame = realm !== undefined ? undefined : own?.id ?? page!.id
-        deliver(state, target, realm, entryFact(entry, realm, page?.id, frame, at))
+        deliver(state, kept, realm, entryFact(entry, realm, page?.id, frame, at))
       }
       say(state, target, event.received, undefined, () => false, report)
     })
@@ -882,7 +883,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const takeRealm = () => {
         if (ofUnlisted !== undefined) held ??= state.realmsByContext.get(key!)
       }
-      const report = () => {
+      const report = (kept: boolean) => {
         takeRealm()
         const realm = held
         // Of a frame never listed. One listed without the context's document still has it reported
@@ -894,7 +895,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         if (objectId !== undefined) {
           state.buffer.later(Runtime.releaseObject({ objectId }).pipe(Protocol.on(target.session), Effect.ignore))
         }
-        deliver(state, target, realm, fact)
+        deliver(state, kept, realm, fact)
       }
       const waits = () =>
         held !== undefined
