@@ -15,17 +15,13 @@ import { newPage } from "./sharedContext.ts"
 const fixtureUrl = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
 const consent = { implementation: "script", timing: "bestEffort" } as const
 
-/**
- * Opens a socket at `path`, sends `ping`, and gives the first thing heard, once the socket has closed. A routed socket
- * still closing as its page is left can keep Chromium from restoring the page.
- */
+/** Opens a socket at `path`, sends `ping`, and gives the first thing heard. */
 const ask = (path: string) =>
   new Promise<string>((resolve) => {
     const socket = new WebSocket(`ws://${location.host}${path}`)
     socket.onopen = () => socket.send("ping")
-    let heard: string | undefined
-    socket.onmessage = (event) => (heard = `got ${event.data}`, socket.close())
-    socket.onclose = (event) => resolve(heard ?? `closed ${event.code}`)
+    socket.onmessage = (event) => (resolve(`got ${event.data}`), socket.close())
+    socket.onclose = (event) => resolve(`closed ${event.code}`)
     setTimeout(resolve, 2000, "no answer")
   })
 

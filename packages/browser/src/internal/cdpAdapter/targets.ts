@@ -2349,6 +2349,7 @@ const snapshot = Effect.fnUntraced(function*(
       const orphans = resynced === undefined ? undefined : target.orphans
       if (resynced !== undefined) {
         resynced.incoming = undefined
+        resynced.swapping = false
         target.orphans = undefined
       }
       installTree(state, target, result.frameTree, adopted, received)

@@ -29,6 +29,7 @@ import {
   endConnections,
   endObligations,
   type FrameEntry,
+  leavingDocument,
   keepEndedFramesIfDeclared,
   letGoOf,
   loseButton,
@@ -127,6 +128,8 @@ export const endNavigation = (
       forgetNavigation(state, navigation)
     }
   )
+  // The page stays on its document
+  if (frame.parent === undefined && !leavingDocument(state, frame.page)) frame.page.swapping = false
   releaseAfterTraversal(state, frame.page)
   // Realms held for a document the traversal didn't produce belong to the one that stayed
   if (frame.document !== undefined && !Array.from(frame.navigations.values()).some((pending) => pending.traversal)) {
@@ -321,6 +324,7 @@ export const endPage = (state: State, page: PageEntry, reason: L1Target.CloseRea
   releaseReserved(state, page.id)
   if (page.ended) return
   page.ended = true
+  page.swapping = false
   // `crashedTargets` can keep the page for some time
   page.endedEarly = undefined
   state.endedPages.set(page.id, reason)
@@ -395,6 +399,8 @@ export const commit = (
   received?: number | undefined
 ): DocumentEntry => {
   holdForDocument(state, navigation)
+  // The page shows the document it was leaving its own for
+  if (frame.parent === undefined) frame.page.swapping = false
   const old = frame.document
   // Releasing descendant responses during removal must not publish readiness for the document being replaced.
   if (old !== undefined) old.pendingReadiness = undefined
