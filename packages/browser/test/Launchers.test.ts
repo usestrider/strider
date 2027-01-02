@@ -3075,11 +3075,15 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
             }
           }
           let written: string | undefined
-          yield* session(profile, { prefs }, {
-            running: Effect.map(read(`${profile}/user.js`), (text) => {
-              written = text
-            })
-          })
+          yield* session(
+            profile,
+            { prefs },
+            {
+              running: Effect.map(read(`${profile}/user.js`), (text) => {
+                written = text
+              })
+            }
+          )
           assert.include(written, `user_pref("a.number", 1);`)
         }).pipe(Effect.scoped))
 
@@ -3173,10 +3177,14 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           const profile = yield* profileOf
           const before = `user_pref("a.overridden", 1);\n`
           yield* write(`${profile}/prefs.js`, before)
-          yield* session(profile, { prefs: { "a.overridden": 2 } }, {
-            running: session(profile, { prefs: { "a.overridden": 3 } }, {}).pipe(Effect.orDie, Effect.asVoid),
-            exiting: write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
-          })
+          yield* session(
+            profile,
+            { prefs: { "a.overridden": 2 } },
+            {
+              running: session(profile, { prefs: { "a.overridden": 3 } }, {}).pipe(Effect.orDie, Effect.asVoid),
+              exiting: write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
+            }
+          )
           assert.strictEqual(yield* read(`${profile}/prefs.js`), before)
           assert.isUndefined(yield* read(`${profile}/user.js`))
         }).pipe(Effect.scoped))
@@ -3187,16 +3195,22 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           const before = `user_pref("a.overridden", 1);\n`
           yield* write(`${profile}/prefs.js`, before)
           let left = ""
-          yield* session(profile, { prefs: { "a.overridden": 2 } }, {
-            running: Effect.map(read(`${profile}/user.js`), (text) => {
-              left = text ?? ""
-            })
-          })
+          yield* session(
+            profile,
+            { prefs: { "a.overridden": 2 } },
+            {
+              running: Effect.map(read(`${profile}/user.js`), (text) => {
+                left = text ?? ""
+              })
+            }
+          )
           // The program dies while Firefox is still running, before Firefox saves its preferences.
           yield* write(`${profile}/user.js`, left)
-          yield* session(profile, { prefs: { "a.overridden": 3 } }, {
-            exiting: write(`${profile}/prefs.js`, `user_pref("a.overridden", 3);\n`)
-          })
+          yield* session(
+            profile,
+            { prefs: { "a.overridden": 3 } },
+            { exiting: write(`${profile}/prefs.js`, `user_pref("a.overridden", 3);\n`) }
+          )
           assert.strictEqual(yield* read(`${profile}/prefs.js`), before)
           const afterFailedLaunch = yield* read(`${profile}/user.js`)
           // The surviving Firefox now exits and saves the killed program's launch preferences.
@@ -3209,12 +3223,16 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
       it.effect("closes when saved preferences contain a large block comment", () =>
         Effect.gen(function*() {
           const profile = yield* profileOf
-          const error = yield* session(profile, { prefs: { "a.overridden": 2 } }, {
-            exiting: write(
-              `${profile}/prefs.js`,
-              `/*${"a".repeat(16 * 1024 * 1024)}*/\nuser_pref("a.overridden", 2);\n`
-            )
-          })
+          const error = yield* session(
+            profile,
+            { prefs: { "a.overridden": 2 } },
+            {
+              exiting: write(
+                `${profile}/prefs.js`,
+                `/*${"a".repeat(16 * 1024 * 1024)}*/\nuser_pref("a.overridden", 2);\n`
+              )
+            }
+          )
           assert.strictEqual(error.reason._tag, "ProcessExited")
         }).pipe(Effect.scoped))
 
@@ -3260,9 +3278,11 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           yield* write(file, mine)
           yield* session(profile, {}, {})
           assert.strictEqual(yield* read(file), mine)
-          yield* session(profile, {}, {
-            running: Effect.flatMap(read(file), (text) => write(file, `${text}user_pref("a.added", 2);\n`))
-          })
+          yield* session(
+            profile,
+            {},
+            { running: Effect.flatMap(read(file), (text) => write(file, `${text}user_pref("a.added", 2);\n`)) }
+          )
           assert.strictEqual(yield* read(file), `user_pref("a.mine", 1);\nuser_pref("a.added", 2);\n`)
         }).pipe(Effect.scoped))
 
@@ -3274,21 +3294,29 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           yield* write(`${profile}/user.js`, `user_pref("a.mine", 1);\n`)
           const saved = `${header}user_pref("a.overridden", 5);\nuser_pref("a.unset", 6);\nuser_pref("b.session", 7);\n`
           let left = ""
-          yield* session(profile, { prefs: { "a.overridden": 5, "a.unset": 6 } }, {
-            running: Effect.map(read(`${profile}/user.js`), (text) => {
-              left = text ?? ""
-            })
-          })
+          yield* session(
+            profile,
+            { prefs: { "a.overridden": 5, "a.unset": 6 } },
+            {
+              running: Effect.map(read(`${profile}/user.js`), (text) => {
+                left = text ?? ""
+              })
+            }
+          )
           // What the folder holds when the program dies before it can take anything back
           yield* write(`${profile}/prefs.js`, saved)
           yield* write(`${profile}/user.js`, left)
           const restored = `${before}user_pref("b.session", 7);\n`
-          yield* session(profile, { headless: false }, {
-            running: Effect.gen(function*() {
-              assert.strictEqual(yield* read(`${profile}/prefs.js`), restored)
-              assert.notInclude(yield* read(`${profile}/user.js`), "a.overridden")
-            })
-          })
+          yield* session(
+            profile,
+            { headless: false },
+            {
+              running: Effect.gen(function*() {
+                assert.strictEqual(yield* read(`${profile}/prefs.js`), restored)
+                assert.notInclude(yield* read(`${profile}/user.js`), "a.overridden")
+              })
+            }
+          )
           assert.strictEqual(yield* read(`${profile}/prefs.js`), restored)
           // The second launch reported no endpoint, so the folder may be in use, and the record stays
           assert.strictEqual(yield* read(`${profile}/user.js`), left)
@@ -3299,12 +3327,16 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           const fs = yield* FileSystem.FileSystem
           const profile = yield* profileOf
           yield* write(`${profile}/prefs.js`, `user_pref("a.overridden", 1);\n`)
-          const error = yield* session(profile, { prefs: { "a.overridden": 2 } }, {
-            exiting: Effect.gen(function*() {
-              yield* write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
-              yield* fs.chmod(profile, 0o500)
-            })
-          }).pipe(Effect.ensuring(fs.chmod(profile, 0o700).pipe(Effect.orDie)))
+          const error = yield* session(
+            profile,
+            { prefs: { "a.overridden": 2 } },
+            {
+              exiting: Effect.gen(function*() {
+                yield* write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
+                yield* fs.chmod(profile, 0o500)
+              })
+            }
+          ).pipe(Effect.ensuring(fs.chmod(profile, 0o700).pipe(Effect.orDie)))
           assert(error._tag === "BrowserError")
           assert.strictEqual(error.reason._tag, "ProcessExited")
           const left = yield* read(`${profile}/user.js`)
@@ -3321,9 +3353,11 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           const mine = `user_pref("a.mine", 1);\n`
           const left = FirefoxLauncher.profileUserJs(mine, { "a.profile": 2 }, { "a.default": 3 })
           yield* write(file, left)
-          yield* session(profile, {}, {
-            running: Effect.flatMap(read(file), (text) => write(file, `${text}user_pref("a.added", 4);\n`))
-          })
+          yield* session(
+            profile,
+            {},
+            { running: Effect.flatMap(read(file), (text) => write(file, `${text}user_pref("a.added", 4);\n`)) }
+          )
           assert.strictEqual(yield* read(file), `${left}user_pref("a.added", 4);\n`)
         }).pipe(Effect.scoped))
 
@@ -3486,18 +3520,22 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           const fs = yield* FileSystem.FileSystem
           const profile = yield* profileOf
           yield* write(`${profile}/prefs.js`, `${header}user_pref("a.mine", 1);\n`)
-          yield* session(profile, {}, {
-            running: Effect.gen(function*() {
-              const userJs = yield* read(`${profile}/user.js`)
-              assert.include(userJs, `user_pref("browser.startup.page", 0);`)
-              assert.include(userJs, `user_pref("browser.startup.homepage", "about:blank");`)
-            }),
-            exiting: write(
-              `${profile}/prefs.js`,
-              `${header}user_pref("a.mine", 1);\nuser_pref("browser.startup.page", 0);\n` +
-                `user_pref("browser.startup.homepage", "about:blank");\n`
-            )
-          })
+          yield* session(
+            profile,
+            {},
+            {
+              running: Effect.gen(function*() {
+                const userJs = yield* read(`${profile}/user.js`)
+                assert.include(userJs, `user_pref("browser.startup.page", 0);`)
+                assert.include(userJs, `user_pref("browser.startup.homepage", "about:blank");`)
+              }),
+              exiting: write(
+                `${profile}/prefs.js`,
+                `${header}user_pref("a.mine", 1);\nuser_pref("browser.startup.page", 0);\n` +
+                  `user_pref("browser.startup.homepage", "about:blank");\n`
+              )
+            }
+          )
           assert.strictEqual(yield* read(`${profile}/prefs.js`), `${header}user_pref("a.mine", 1);\n`)
           assert.deepStrictEqual(yield* fs.readDirectory(profile), ["prefs.js"])
         }).pipe(Effect.scoped))
@@ -3511,25 +3549,33 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
             `user_pref("browser.startup.homepage", "about:blank");\n`
           yield* write(`${profile}/prefs.js`, before)
           let left = ""
-          yield* session(profile, {}, {
-            running: Effect.map(read(`${profile}/user.js`), (text) => {
-              left = text ?? ""
-            })
-          })
+          yield* session(
+            profile,
+            {},
+            {
+              running: Effect.map(read(`${profile}/user.js`), (text) => {
+                left = text ?? ""
+              })
+            }
+          )
           // Simulate a killed launch leaving Strider's startup defaults in both user.js and prefs.js
           yield* write(`${profile}/prefs.js`, saved)
           yield* write(`${profile}/user.js`, left)
-          yield* session(profile, {}, {
-            ready: true,
-            running: Effect.gen(function*() {
-              // Recovery restored prefs.js first, so the next launch still writes startupPagePrefs
-              assert.strictEqual(yield* read(`${profile}/prefs.js`), before)
-              const userJs = yield* read(`${profile}/user.js`)
-              assert.include(userJs, `user_pref("browser.startup.page", 0);`)
-              assert.include(userJs, `user_pref("browser.startup.homepage", "about:blank");`)
-            }),
-            exiting: write(`${profile}/prefs.js`, saved)
-          })
+          yield* session(
+            profile,
+            {},
+            {
+              ready: true,
+              running: Effect.gen(function*() {
+                // Recovery restored prefs.js first, so the next launch still writes startupPagePrefs
+                assert.strictEqual(yield* read(`${profile}/prefs.js`), before)
+                const userJs = yield* read(`${profile}/user.js`)
+                assert.include(userJs, `user_pref("browser.startup.page", 0);`)
+                assert.include(userJs, `user_pref("browser.startup.homepage", "about:blank");`)
+              }),
+              exiting: write(`${profile}/prefs.js`, saved)
+            }
+          )
           assert.strictEqual(yield* read(`${profile}/prefs.js`), before)
           assert.deepStrictEqual(yield* fs.readDirectory(profile), ["prefs.js"])
         }).pipe(Effect.scoped))
@@ -3539,9 +3585,11 @@ describe("Firefox's launch in a profile directory the caller keeps", () => {
           const fs = yield* FileSystem.FileSystem
           const profile = yield* profileOf
           yield* write(`${profile}/prefs.js`, `user_pref("a.overridden", 1);\n`)
-          const error = yield* session(profile, { prefs: { "a.overridden": 2 } }, {
-            exiting: write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`)
-          }).pipe(Effect.provideService(FileSystem.FileSystem, { ...fs, rename: () => Effect.die("a defect") }))
+          const error = yield* session(
+            profile,
+            { prefs: { "a.overridden": 2 } },
+            { exiting: write(`${profile}/prefs.js`, `user_pref("a.overridden", 2);\n`) }
+          ).pipe(Effect.provideService(FileSystem.FileSystem, { ...fs, rename: () => Effect.die("a defect") }))
           assert.strictEqual(error.reason._tag, "ProcessExited")
           assert.include(yield* read(`${profile}/user.js`), `user_pref("a.overridden", 2);`)
         }).pipe(Effect.scoped))

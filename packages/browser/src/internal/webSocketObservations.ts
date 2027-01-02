@@ -429,8 +429,7 @@ export const observe = (
     // Runs apart from its callers, so that interrupting one neither cuts it short nor lets another return early
     const remove = DeclarationCleanup.once(cleanup, teardown, runtime.model.scope)
     yield* Effect.addFinalizer(() => remove)
-    const declaring = (restored: boolean) => () =>
-      `(old) => {
+    const declaring = (restored: boolean) => () => `(old) => {
                   const holder = old ?? ${Shim.join(restoring.secret)};
                   ${restored ? `holder.reconnect(${JSON.stringify(token)}, ${JSON.stringify(name)});` : ""}
                   holder.observe(${JSON.stringify(name)}, ${JSON.stringify(token)}, ${JSON.stringify(transport)});

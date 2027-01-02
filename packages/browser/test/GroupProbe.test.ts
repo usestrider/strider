@@ -4,8 +4,8 @@
  */
 import { spawn } from "node:child_process"
 import { afterEach, assert, describe, it } from "vitest"
-import { settings, watch } from "./integration/groupProbe.ts"
 import type { Snapshot } from "./integration/groupProbe.ts"
+import { settings, watch } from "./integration/groupProbe.ts"
 
 type Kind = "group-left" | "group-empty"
 

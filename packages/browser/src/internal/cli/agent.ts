@@ -128,8 +128,9 @@ description: Use the Strider CLI to inspect and operate browser pages, manage br
 
 `
 
-const guide = (syntax: string) =>
-  `This guide describes the installed CLI. \`strider agent instructions\` prints it without starting a browser or connecting to a session. Re-run it after upgrading; \`--skill\` adds the metadata for a SKILL.md with the same guide.
+const guide = (
+  syntax: string
+) => `This guide describes the installed CLI. \`strider agent instructions\` prints it without starting a browser or connecting to a session. Re-run it after upgrading; \`--skill\` adds the metadata for a SKILL.md with the same guide.
 
 ## Starting and selecting a session
 
@@ -205,8 +206,8 @@ ${example(examples.login)}
 A state file contains cookies, localStorage, and IndexedDB, not sessionStorage or a whole browser profile. It contains plaintext credentials and belongs outside version control. The examples save to an explicit home-directory path. \`state save\` warns on stderr when Git could commit the file. Each \`--state FILE\` start loads an independent copy, so separate agents can reuse one login without sharing tabs. The source session may already have stopped. Refresh the file when the login expires; \`stop\` never saves it automatically.
 
 \`${
-    shellCommand(examples.fork[0])
-  }\` instead copies a still-running session's state without a file. It does not copy secret bindings. \`--user-data-dir PATH\` uses a persistent browser profile on Chromium and Firefox; two browsers cannot use that profile concurrently, and stock WebKit does not support \`--user-data-dir\`.
+  shellCommand(examples.fork[0])
+}\` instead copies a still-running session's state without a file. It does not copy secret bindings. \`--user-data-dir PATH\` uses a persistent browser profile on Chromium and Firefox; two browsers cannot use that profile concurrently, and stock WebKit does not support \`--user-data-dir\`.
 
 ## Existing tabs and cleanup
 
@@ -231,10 +232,10 @@ ${example(examples.attachEnv)}
 ## MCP and capture policy
 
 An MCP client can run \`${
-    shellCommand(examples.mcpStart[0])
-  }\` to start its own session, which ends when the server exits unless \`--keep\` is passed. \`${
-    shellCommand(examples.mcpShare[0])
-  }\` serves an existing session and uses its existing capture policy. Shell commands and MCP tools can act on the same named pages.
+  shellCommand(examples.mcpStart[0])
+}\` to start its own session, which ends when the server exits unless \`--keep\` is passed. \`${
+  shellCommand(examples.mcpShare[0])
+}\` serves an existing session and uses its existing capture policy. Shell commands and MCP tools can act on the same named pages.
 
 The default capture policy is \`local\`: screenshots, field text, and console text can reach the client. \`--capture strict\` on \`start\` or \`mcp --start\` denies screenshots and, unless \`--allow-video\` is given too, \`video start\`, masks editable fields in snapshots, and omits console text from the digest; other page text is still returned. The tools report structured failures and events with each result. This guide explains CLI syntax; MCP clients use their supplied tool schemas for arguments.
 

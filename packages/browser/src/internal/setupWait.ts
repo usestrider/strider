@@ -63,14 +63,19 @@ export const waitingUntil = (until: Until) => <A, E, R>(self: Effect.Effect<A, E
   Option.isNone(until) ? self : Effect.provideService(self, ProtocolClient.CommandFloor, until)
 
 /** `waitingUntil` for a session's sync, what runs after it too. */
-export const syncUntil = (until: Until) =>
-<E, R>(
-  self: Effect.Effect<ProtocolClient.Synced, E, R>
-): Effect.Effect<ProtocolClient.Synced, E, R> =>
-  Option.isNone(until) ?
-    self :
-    waitingUntil(until)(Effect.map(self, (synced) =>
-      synced.after === undefined ? synced : { ...synced, after: waitingUntil(until)(synced.after) }))
+export const syncUntil =
+  (until: Until) =>
+  <E, R>(
+    self: Effect.Effect<ProtocolClient.Synced, E, R>
+  ): Effect.Effect<ProtocolClient.Synced, E, R> =>
+    Option.isNone(until) ?
+      self :
+      waitingUntil(until)(
+        Effect.map(
+          self,
+          (synced) => synced.after === undefined ? synced : { ...synced, after: waitingUntil(until)(synced.after) }
+        )
+      )
 
 /** Who waits for a connection's new pages: its launch, and then its `newPage` calls. */
 export const make = () => {

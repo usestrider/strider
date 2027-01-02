@@ -74,12 +74,12 @@ describe("PNG interior regions", () => {
   it("rejects empty, fractional and out-of-bounds rectangles", () => {
     const png = encode(new Uint8Array(width * height * 3), 3)
     for (
-      const rect of [{ x: -1, y: 0, width: 1, height: 1 }, { x: 0, y: 0, width: 0, height: 1 }, {
-        x: 0.5,
-        y: 0,
-        width: 1,
-        height: 1
-      }, { x: 8, y: 9, width: 2, height: 1 }]
+      const rect of [
+        { x: -1, y: 0, width: 1, height: 1 },
+        { x: 0, y: 0, width: 0, height: 1 },
+        { x: 0.5, y: 0, width: 1, height: 1 },
+        { x: 8, y: 9, width: 2, height: 1 }
+      ]
     ) {
       expect(() => pngRegion(png, rect)).toThrow()
     }

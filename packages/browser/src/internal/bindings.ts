@@ -267,8 +267,11 @@ const exposed = new WeakMap<Model.ContextEntry, Registry>()
  * and the others are removed, except those newer than `issued`, whose install may reach the document first. A page,
  * or a binding, can replace any global, so this reads none by name.
  */
-const sweep = (prefix: string, issued: number, kept: ReadonlyArray<number>) =>
-  `const global = (function () { return this })()
+const sweep = (
+  prefix: string,
+  issued: number,
+  kept: ReadonlyArray<number>
+) => `const global = (function () { return this })()
 for (const key of ({}).constructor.getOwnPropertySymbols(global)) {
 try {
 const name = key.description
@@ -320,8 +323,7 @@ const documentsIn = (state: Model.PageState): ReadonlyArray<Target.DocumentId> =
  * The names a document gives the registry's bindings numbered in `numbers`, one `number name` to a line. It reads no
  * global by name, as `sweep` doesn't.
  */
-export const namesOf = (prefix: string, numbers: ReadonlyArray<number>) =>
-  `() => {
+export const namesOf = (prefix: string, numbers: ReadonlyArray<number>) => `() => {
 const global = (function () { return this })()
 let found = ""
 for (const key of ({}).constructor.getOwnPropertySymbols(global)) {

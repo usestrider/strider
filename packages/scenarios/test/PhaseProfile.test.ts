@@ -73,11 +73,10 @@ describe("phase profile summaries", () => {
   it("reports the median traced close of each library", () => {
     const traced = (library: PhaseSample["library"], close: number): PhaseSample => ({
       ...sample(library, { release: close, close: 1 }),
-      events: [{ at: 0, kind: "send", message: { id: 1, method: "Target.closeTarget" } }, {
-        at: close,
-        kind: "receive",
-        message: { id: 1 }
-      }]
+      events: [
+        { at: 0, kind: "send", message: { id: 1, method: "Target.closeTarget" } },
+        { at: close, kind: "receive", message: { id: 1 } }
+      ]
     })
     const text = closeReport([
       traced("strider", 30),

@@ -158,10 +158,11 @@ describe("pipe write attribution", () => {
     expect(() => verifyPipeWrites(capture())).not.toThrow()
     const bytes = Buffer.from(JSON.stringify(a) + "\0")
     const split = bytes.indexOf(Buffer.from("é")) + 1
-    const frames = pipeFrames([{ at: 2, data: bytes.subarray(0, split) }, { at: 3, data: bytes.subarray(split, -1) }, {
-      at: 4,
-      data: "\0"
-    }])
+    const frames = pipeFrames([
+      { at: 2, data: bytes.subarray(0, split) },
+      { at: 3, data: bytes.subarray(split, -1) },
+      { at: 4, data: "\0" }
+    ])
     expect(frames).toEqual([{ message: a, firstWrite: 2, lastWrite: 4, writeIndices: [0, 1, 2] }])
   })
   it("rejects missing, duplicate, wrong-session and mismatched writes", () => {

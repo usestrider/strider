@@ -60,9 +60,14 @@ it.effect("finishes refusing a socket after the deciding operation's deadline", 
         ), { implementation: "script" })
       const bridge = getBridge()
       const realm = Target.RealmId.make("R-refusal-deadline")
-      assert.isTrue(bridge.receive(realm, Effect.succeed(create(bridge.token, "1")), { _tag: "Worker", realm }, {
-        isAlive: () => true
-      }))
+      assert.isTrue(
+        bridge.receive(
+          realm,
+          Effect.succeed(create(bridge.token, "1")),
+          { _tag: "Worker", realm },
+          { isAlive: () => true }
+        )
+      )
       yield* Deferred.await(started)
       yield* Deferred.await(returned)
       // The decision has returned, but the browser has not acknowledged the refusal yet.
@@ -88,9 +93,12 @@ it.effect("fails the connection a handler fails, and frees the slot", () => {
       const bridge = getBridge()
       const realm = Target.RealmId.make("R-undecided")
       assert.isTrue(
-        bridge.receive(realm, Effect.succeed(create(bridge.token, "1")), { _tag: "Worker", realm }, {
-          isAlive: () => true
-        })
+        bridge.receive(
+          realm,
+          Effect.succeed(create(bridge.token, "1")),
+          { _tag: "Worker", realm },
+          { isAlive: () => true }
+        )
       )
       yield* Deferred.await(seen.failed)
       assert.lengthOf(sockets, 1)
@@ -102,9 +110,12 @@ it.effect("fails the connection a handler fails, and frees the slot", () => {
       // The slot and credit are free again: fourteen more sockets are admitted.
       for (let index = 0; index < 14; index++) {
         assert.isTrue(
-          bridge.receive(realm, Effect.succeed(create(bridge.token, `n${index}`)), { _tag: "Worker", realm }, {
-            isAlive: () => true
-          })
+          bridge.receive(
+            realm,
+            Effect.succeed(create(bridge.token, `n${index}`)),
+            { _tag: "Worker", realm },
+            { isAlive: () => true }
+          )
         )
       }
       yield* registration.remove
@@ -136,9 +147,12 @@ it.effect("fails a connection whose handler returns a decision it did not make f
       const realm = Target.RealmId.make("R-foreign")
       for (const id of ["first", "foreign", "cast"]) {
         assert.isTrue(
-          bridge.receive(realm, Effect.succeed(create(bridge.token, id)), { _tag: "Worker", realm }, {
-            isAlive: () => true
-          })
+          bridge.receive(
+            realm,
+            Effect.succeed(create(bridge.token, id)),
+            { _tag: "Worker", realm },
+            { isAlive: () => true }
+          )
         )
       }
       yield* Deferred.await(seen.failed)
@@ -175,9 +189,12 @@ it.effect("applies the handler deadline only to the decision", () => {
       const realm = Target.RealmId.make("R-decision")
       for (const id of ["opened", "late"]) {
         assert.isTrue(
-          bridge.receive(realm, Effect.succeed(create(bridge.token, id)), { _tag: "Worker", realm }, {
-            isAlive: () => true
-          })
+          bridge.receive(
+            realm,
+            Effect.succeed(create(bridge.token, id)),
+            { _tag: "Worker", realm },
+            { isAlive: () => true }
+          )
         )
       }
       yield* Effect.yieldNow
@@ -238,9 +255,14 @@ it.effect("allows the deciding handler to send after its decision budget has ela
         }), { implementation: "script" })
       const bridge = getBridge()
       const realm = Target.RealmId.make("R-late-send")
-      assert.isTrue(bridge.receive(realm, Effect.succeed(create(bridge.token, "1")), { _tag: "Worker", realm }, {
-        isAlive: () => true
-      }))
+      assert.isTrue(
+        bridge.receive(
+          realm,
+          Effect.succeed(create(bridge.token, "1")),
+          { _tag: "Worker", realm },
+          { isAlive: () => true }
+        )
+      )
       yield* Deferred.await(opened)
       yield* TestClock.adjust("1 minute")
       yield* Deferred.succeed(resume, undefined)

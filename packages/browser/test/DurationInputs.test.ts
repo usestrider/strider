@@ -50,10 +50,10 @@ const fixedClock = Effect.provideService(BrowserClock.CurrentClock, {
 })
 
 for (
-  const [name, wrap] of [["Deadline.within", Deadline.within], [
-    "Deadline.withDefaultBudget",
-    Deadline.withDefaultBudget
-  ]] as const
+  const [name, wrap] of [
+    ["Deadline.within", Deadline.within],
+    ["Deadline.withDefaultBudget", Deadline.withDefaultBudget]
+  ] as const
 ) {
   describe(name, () => {
     for (

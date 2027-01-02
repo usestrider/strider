@@ -640,23 +640,25 @@ export const exportState = (
       ? []
       : historyOf(entry, hosts, keyed).filter((source) => !listed.has(keyOf(source)))
     if (past.length > 0) {
-      yield* withSeedPage(context, operation, id, (seed) =>
-        Effect.forEach(past, (source, index) =>
-          Effect.gen(function*() {
-            const read = (failure: unknown) =>
-              seedFailure(failure, record, id, operation, "read", source.origin)
-            const document = yield* seedDocument(seed, source, {
-              path: `export/${index}`,
-              chain: source.chain,
-              fail: read
-            })
-            const text = yield* readDocument(runtime, document, seed.entry, true, id).pipe(
-              Effect.mapError((failure) =>
-                read(failure._tag === "Reason" ? failure.reason : failure)
+      yield* withSeedPage(
+        context,
+        operation,
+        id,
+        (seed) =>
+          Effect.forEach(past, (source, index) =>
+            Effect.gen(function*() {
+              const read = (failure: unknown) => seedFailure(failure, record, id, operation, "read", source.origin)
+              const document = yield* seedDocument(seed, source, {
+                path: `export/${index}`,
+                chain: source.chain,
+                fail: read
+              })
+              const text = yield* readDocument(runtime, document, seed.entry, true, id).pipe(
+                Effect.mapError((failure) => read(failure._tag === "Reason" ? failure.reason : failure))
               )
-            )
-            yield* keep(source, text)
-          }), { discard: true }))
+              yield* keep(source, text)
+            }), { discard: true })
+      )
     }
     const kept = cookies.map(Storage.fromAdapter).filter((cookie) =>
       hosts === undefined || hosts.some((host) =>
@@ -769,24 +771,25 @@ const originOf = Effect.fnUntraced(function*(
 })
 
 /** A private file system entry as the page read it, as a saved one: a file's base64 decoded. */
-const opfsEntry = (source: Source, id: Diagnostics.OperationId) =>
-(
-  entry: Read["files"][number]
-): Effect.Effect<typeof StorageState.OpfsEntry.Type, UserContext.UserContextError> => {
-  if (entry.data === null) return Effect.succeed({ _tag: "Directory", path: entry.path })
-  const decoded = Encoding.decode(entry.data)
-  return decoded._tag === "Success"
-    ? Effect.succeed({ _tag: "File", path: entry.path, data: Redacted.make(decoded.success) })
-    : Effect.fail(contextError(
-      new Reason.BackendFailure({
-        kind: "IncompatibleResponse",
-        method: "UserContext.exportStorageState",
-        hint: `${source.origin}: the page's file ${JSON.stringify(entry.path)} didn't read as base64`
-      }),
-      id,
-      "UserContext.exportStorageState"
-    ))
-}
+const opfsEntry =
+  (source: Source, id: Diagnostics.OperationId) =>
+  (
+    entry: Read["files"][number]
+  ): Effect.Effect<typeof StorageState.OpfsEntry.Type, UserContext.UserContextError> => {
+    if (entry.data === null) return Effect.succeed({ _tag: "Directory", path: entry.path })
+    const decoded = Encoding.decode(entry.data)
+    return decoded._tag === "Success"
+      ? Effect.succeed({ _tag: "File", path: entry.path, data: Redacted.make(decoded.success) })
+      : Effect.fail(contextError(
+        new Reason.BackendFailure({
+          kind: "IncompatibleResponse",
+          method: "UserContext.exportStorageState",
+          hint: `${source.origin}: the page's file ${JSON.stringify(entry.path)} didn't read as base64`
+        }),
+        id,
+        "UserContext.exportStorageState"
+      ))
+  }
 
 // ── Import ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -966,13 +969,14 @@ const toRead = (origin: typeof StorageState.OriginState.Type): Read => ({
 })
 
 /** A page's, route's or target's failure in the context's own setup, as a context's: a target that went, as BackendFailure. */
-const setupFailure = (operation: string, id: Diagnostics.OperationId) =>
-(
-  error: Route.RouteError | Page.PageError | Target.TargetGone | Deadline.Timeout
-): UserContext.UserContextError | Deadline.Timeout =>
-  Deadline.isTimeout(error)
-    ? error
-    : contextError(asReason(Target.isTargetGone(error) ? error : error.reason, operation), id, operation)
+const setupFailure =
+  (operation: string, id: Diagnostics.OperationId) =>
+  (
+    error: Route.RouteError | Page.PageError | Target.TargetGone | Deadline.Timeout
+  ): UserContext.UserContextError | Deadline.Timeout =>
+    Deadline.isTimeout(error)
+      ? error
+      : contextError(asReason(Target.isTargetGone(error) ? error : error.reason, operation), id, operation)
 
 /** A seed page's failure to reach or evaluate an origin: the deadline is the operation's Timeout; anything else fails it. */
 const seedFailure = (

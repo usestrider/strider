@@ -169,16 +169,18 @@ export const scriptTags = <R>(
       yield* page.evaluateInMainWorld(() => {
         Reflect.set(window, "inlineModule", new Promise((resolve) => Reflect.set(window, "markInline", resolve)))
       })
-      yield* page.addScriptTag({ source: "await Promise.resolve(); window.markInline(typeof import.meta)" }, {
-        type: "module"
-      })
+      yield* page.addScriptTag(
+        { source: "await Promise.resolve(); window.markInline(typeof import.meta)" },
+        { type: "module" }
+      )
       assert.strictEqual(
         yield* page.evaluateInMainWorld(() => Reflect.get(window, "inlineModule") as Promise<string>),
         "object"
       )
-      yield* page.addScriptTag({ url: script(served.origin, "window.urlModule = typeof import.meta") }, {
-        type: "module"
-      })
+      yield* page.addScriptTag(
+        { url: script(served.origin, "window.urlModule = typeof import.meta") },
+        { type: "module" }
+      )
       assert.strictEqual(yield* global(page, "urlModule"), "object")
     }).pipe(Effect.scoped))
 
@@ -209,10 +211,13 @@ export const scriptTags = <R>(
         Reflect.set(window, "moduleStarted", new Promise((resolve) => Reflect.set(window, "notifyStarted", resolve)))
         Reflect.set(window, "moduleFinished", new Promise((resolve) => Reflect.set(window, "notifyFinished", resolve)))
       })
-      yield* page.addScriptTag({
-        source:
-          "window.notifyStarted(); await new Promise(resolve => { window.releaseModule = resolve }); window.finished = true; window.notifyFinished(true)"
-      }, { type: "module" })
+      yield* page.addScriptTag(
+        {
+          source:
+            "window.notifyStarted(); await new Promise(resolve => { window.releaseModule = resolve }); window.finished = true; window.notifyFinished(true)"
+        },
+        { type: "module" }
+      )
       yield* page.evaluateInMainWorld(() => Reflect.get(window, "moduleStarted") as Promise<void>)
       assert.strictEqual(yield* page.evaluateInMainWorld(() => typeof Reflect.get(window, "releaseModule")), "function")
       assert.strictEqual(yield* global(page, "finished"), undefined, "the call returned while the module waits")

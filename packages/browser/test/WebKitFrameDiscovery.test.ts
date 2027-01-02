@@ -339,10 +339,10 @@ const makeHarness = Effect.fnUntraced(function*(options: {
 
   if (options.launched === true) {
     if (options.focus !== undefined) {
-      yield* connection.declare({ _tag: "UserContext", context: connection.defaultContext }, {
-        _tag: "Override",
-        override: { _tag: "FocusEmulation", enabled: true }
-      })
+      yield* connection.declare(
+        { _tag: "UserContext", context: connection.defaultContext },
+        { _tag: "Override", override: { _tag: "FocusEmulation", enabled: true } }
+      )
     }
     if (model !== undefined) {
       const api = yield* Browser.make(yield* model.attach(connection))

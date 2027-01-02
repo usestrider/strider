@@ -264,7 +264,8 @@ describe("BoundedAdapter", () => {
             if (outcome === "interrupt") yield* Fiber.interrupt(first)
             else {
               if (outcome === "ok") yield* Deferred.succeed(firstReply, undefined)
-              else {yield* Deferred.fail(
+              else {
+                yield* Deferred.fail(
                   firstReply,
                   new Adapter.AdapterError({
                     reason: {
@@ -281,7 +282,8 @@ describe("BoundedAdapter", () => {
                       })
                     }
                   })
-                )}
+                )
+              }
               yield* Fiber.join(first)
             }
             // Finish both fibers before asserting so an expected pre-fix failure leaves no wait behind.

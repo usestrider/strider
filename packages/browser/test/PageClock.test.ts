@@ -44,13 +44,10 @@ describe("PageClock broadcast", () => {
       const pages = ["first", "second"].map((id) => ({
         state: { get: Effect.succeed({ status: { _tag: "Open", document: { id }, url: id }, frames: [], workers: [] }) }
       })) as unknown as Array<Model.PageEntry>
-      const clock = Clock.make({
-        runtime,
-        scope: { _tag: "Browser" },
-        pages: () => pages,
-        name: "clock",
-        conflicting: Option.none
-      }, {})
+      const clock = Clock.make(
+        { runtime, scope: { _tag: "Browser" }, pages: () => pages, name: "clock", conflicting: Option.none },
+        {}
+      )
       yield* clock.install({ mode: "controlled", at: 1000 })
       const fiber = yield* Effect.forkChild(Effect.exit(clock.adjust(100)))
       yield* Deferred.await(started)
@@ -87,13 +84,10 @@ describe("PageClock broadcast", () => {
           })
         }
       }] as unknown as Array<Model.PageEntry>
-      const clock = Clock.make({
-        runtime,
-        scope: { _tag: "Browser" },
-        pages: () => pages,
-        name: "clock",
-        conflicting: Option.none
-      }, {})
+      const clock = Clock.make(
+        { runtime, scope: { _tag: "Browser" }, pages: () => pages, name: "clock", conflicting: Option.none },
+        {}
+      )
       yield* clock.install({ mode: "controlled", at: 1000 })
       const error = yield* Effect.flip(clock.adjust(100))
       assert(error._tag === "PageClockError" && error.reason._tag === "EvaluationThrown", String(error))
@@ -123,13 +117,10 @@ describe("PageClock duration input", () => {
             model: { adapter: { info: { product: "Fake", protocol: "fake" }, declare: () => Effect.void } },
             timelines: Clock.makeTimelines()
           } as unknown as Runtime.Runtime
-          const clock = Clock.make({
-            runtime,
-            scope: { _tag: "Browser" },
-            pages: () => [],
-            name: "clock",
-            conflicting: Option.none
-          }, {})
+          const clock = Clock.make(
+            { runtime, scope: { _tag: "Browser" }, pages: () => [], name: "clock", conflicting: Option.none },
+            {}
+          )
           if (operation === "adjust") yield* clock.install({ mode: "controlled", at: 1000 })
           const result = operation === "offset"
             ? yield* Effect.exit(clock.install({ mode: "offset", by: duration }))

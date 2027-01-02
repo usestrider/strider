@@ -340,9 +340,8 @@ describe("FileInput across a connection", () => {
                   return bytes
                 })
                 assert.strictEqual(Buffer.concat(decoded).toString(), contents)
-                const metadata = evaluations.find((call) =>
-                  call.functionDeclaration.includes("function finishFile")
-                )!.arguments
+                const metadata =
+                  evaluations.find((call) => call.functionDeclaration.includes("function finishFile"))!.arguments
                 assert.deepStrictEqual(metadata[1], { _tag: "Value", value: { type: "string", value: "caller.txt" } })
                 assert.deepStrictEqual(metadata[2], { _tag: "Value", value: { type: "string", value: "text/plain" } })
                 if (source === "bytes" || source === "missing-time") {

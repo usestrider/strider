@@ -2508,19 +2508,22 @@ export const callFunction: Protocol.CommandDef<"script.callFunction", CallFuncti
     {
       status: "stable",
       createsResource: true,
-      release: [{
-        method: "script.disown",
-        param: "handles",
-        from: "/result/handle",
-        list: true,
-        paramsFrom: { "/target/realm": "/realm" }
-      }, {
-        method: "script.disown",
-        param: "handles",
-        from: "/exceptionDetails/exception/handle",
-        list: true,
-        paramsFrom: { "/target/realm": "/realm" }
-      }]
+      release: [
+        {
+          method: "script.disown",
+          param: "handles",
+          from: "/result/handle",
+          list: true,
+          paramsFrom: { "/target/realm": "/realm" }
+        },
+        {
+          method: "script.disown",
+          param: "handles",
+          from: "/exceptionDetails/exception/handle",
+          list: true,
+          paramsFrom: { "/target/realm": "/realm" }
+        }
+      ]
     }
   )
 
@@ -2553,19 +2556,22 @@ export const evaluate: Protocol.CommandDef<"script.evaluate", EvaluateParameters
     {
       status: "stable",
       createsResource: true,
-      release: [{
-        method: "script.disown",
-        param: "handles",
-        from: "/result/handle",
-        list: true,
-        paramsFrom: { "/target/realm": "/realm" }
-      }, {
-        method: "script.disown",
-        param: "handles",
-        from: "/exceptionDetails/exception/handle",
-        list: true,
-        paramsFrom: { "/target/realm": "/realm" }
-      }]
+      release: [
+        {
+          method: "script.disown",
+          param: "handles",
+          from: "/result/handle",
+          list: true,
+          paramsFrom: { "/target/realm": "/realm" }
+        },
+        {
+          method: "script.disown",
+          param: "handles",
+          from: "/exceptionDetails/exception/handle",
+          list: true,
+          paramsFrom: { "/target/realm": "/realm" }
+        }
+      ]
     }
   )
 

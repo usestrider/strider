@@ -231,8 +231,7 @@ const isTopLevel = (ref: string): boolean => /^e\d+$/.test(ref)
  * where they render, and `<frame>` elements included. It waits for a snapshot with an iframe at that place, so its pipe
  * expression returns an effect of the locator.
  */
-const atFrame = (place: number, query: string | undefined): string =>
-  `pipe((page) => Effect.gen(function*() {
+const atFrame = (place: number, query: string | undefined): string => `pipe((page) => Effect.gen(function*() {
           let iframe = page.locator(":not(*)")
           yield* Expect.that(page.snapshot().pipe(Effect.map((snapshot) => {
             // The snapshot's iframes, depth-first
@@ -247,8 +246,8 @@ const atFrame = (place: number, query: string | undefined): string =>
             iframe = snapshot.ref(found.ref.value)
             return true
           })), Condition.make(${
-    quote(`an iframe at place ${place + 1} among the snapshot's iframes`)
-  }, (found) => found))
+            quote(`an iframe at place ${place + 1} among the snapshot's iframes`)
+          }, (found) => found))
           return ${query === undefined ? "iframe" : `page.frame(iframe).${query}`}
         }))`
 
@@ -305,8 +304,8 @@ export const queryOf = (
           yield* Expect.that(page.snapshot().pipe(Effect.flatMap((snapshot) => Effect.gen(function*() {
             let found = false
             let documentPrefix${
-        name === undefined
-          ? `
+              name === undefined
+                ? `
             // The nodes of the document of the snapshot's iframe at the recorded place, without its frames' trees
             const frames = []
             const walk = [snapshot.root]
@@ -320,18 +319,18 @@ export const queryOf = (
               candidates.push(node)
               if (!(node.role._tag === "Aria" && node.role.role === "iframe")) inside.push(...node.children)
             }`
-          : `
+                : `
             const candidates = snapshot.refs.values()`
-      }
+            }
             for (const node of candidates) {
               if (node.ref._tag !== "Some") continue
               const ref = node.ref.value
               if (node.role._tag === "Inferred" && node.role.evidence.includes("password") &&
                 ${
-        name === undefined
-          ? `node.name._tag === "None"`
-          : `node.name._tag !== "None" && node.name.value === ${quote(name)}`
-      }) {
+                  name === undefined
+                    ? `node.name._tag === "None"`
+                    : `node.name._tag !== "None" && node.name.value === ${quote(name)}`
+                }) {
                 const prefix = ref.slice(0, ref.indexOf("e"))
                 if (found && prefix !== documentPrefix) {
                   return yield* Effect.fail(new Error("Ambiguous password matches across documents: narrow the exported locator manually to one frame or document."))
@@ -344,12 +343,12 @@ export const queryOf = (
             }
             return found
           }))), Condition.make(${
-        quote(
-          name === undefined
-            ? `an unnamed password control in the document of the snapshot's iframe ${frame + 1}`
-            : "a password control with the recorded accessible name"
-        )
-      }, (found) => found))
+            quote(
+              name === undefined
+                ? `an unnamed password control in the document of the snapshot's iframe ${frame + 1}`
+                : "a password control with the recorded accessible name"
+            )
+          }, (found) => found))
           return matches
         }))`
     }

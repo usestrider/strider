@@ -265,8 +265,8 @@ const cells = grid.children
 const frame = (t) => { for (let i = 0; i < 200; i++) cells[(Math.floor(t) + i * 13) % cells.length].style.opacity = String((i % 10) / 10); requestAnimationFrame(frame) }
 if (new URLSearchParams(location.search).get("animation") !== "static") requestAnimationFrame(frame)
 if (!new URLSearchParams(location.search).has("armed")) setTimeout(() => { const ready = document.createElement("p"); ready.id = "ready"; ready.textContent = "Ready"; document.body.append(ready) }, ${
-        Number(url.searchParams.get("after") ?? "3000")
-      })
+  Number(url.searchParams.get("after") ?? "3000")
+})
 </script>`
     )
   }),

@@ -56,13 +56,12 @@ const scenario = (run: Effect.Effect<void>, read?: "missing" | "interrupt", page
       })),
       path: Option.none()
     } as unknown as Runtime.Runtime
-    const trace = yield* Trace.start(runtime, { _tag: "Page", entry: page }, {
-      screenshots: "off",
-      screencast: "off",
-      domSnapshots: false,
-      responseBodyLimit: undefined,
-      scriptBodies: false
-    }, yield* Effect.scope)
+    const trace = yield* Trace.start(
+      runtime,
+      { _tag: "Page", entry: page },
+      { screenshots: "off", screencast: "off", domSnapshots: false, responseBodyLimit: undefined, scriptBodies: false },
+      yield* Effect.scope
+    )
     yield* run
     yield* trace.exportTrace("/trace.zip")
     const entries = yield* Stream.make(exports[0]!).pipe(
@@ -316,12 +315,11 @@ for (const enclosing of [false, true]) {
 it.effect("keeps preconstructed guarded getter and method callers", () =>
   Effect.scoped(Effect.gen(function*() {
     const page = yield* Browser.newPage()
-    const guarded = Access.guard(page, {
-      level: "control",
-      target: { _tag: "Page", id: page.id },
-      released: () => false,
-      onRelease: () => Effect.void
-    }, { observed: new Set(), declarations: new Set() })
+    const guarded = Access.guard(
+      page,
+      { level: "control", target: { _tag: "Page", id: page.id }, released: () => false, onRelease: () => Effect.void },
+      { observed: new Set(), declarations: new Set() }
+    )
     const title = guarded.title
     const count = guarded.locator("#counter").count
     const fill = guarded.locator("#field").fill("value")
@@ -392,8 +390,7 @@ it("filters both source and distribution library frames before selecting the cal
   const prepare = Error.prepareStackTrace
   try {
     const root = new URL("../", import.meta.url).pathname
-    Error.prepareStackTrace = () =>
-      `Error
+    Error.prepareStackTrace = () => `Error
     at source (${root}src/internal/page.ts:1:1)
     at distribution (${root}dist/internal/access.js:2:2)
     at user (${file}:50:2)`

@@ -817,20 +817,21 @@ export const toHaveTitle = (page: Page.ReadonlyPage, expected: string | RegExp) 
 
 // ── The matchers' expectations: what each public matcher expects of its subject ──────────────────────────
 
-const stateOf = (
-  tag:
-    | "Attached"
-    | "Detached"
-    | "Visible"
-    | "Hidden"
-    | "Enabled"
-    | "Disabled"
-    | "Focused"
-    | "Editable"
-    | "Empty"
-) =>
-(matcherName: string, condition: string) =>
-(locator: Locator.ReadonlyLocator) => expectLocator(locator, { _tag: tag }, matcherName, condition)
+const stateOf =
+  (
+    tag:
+      | "Attached"
+      | "Detached"
+      | "Visible"
+      | "Hidden"
+      | "Enabled"
+      | "Disabled"
+      | "Focused"
+      | "Editable"
+      | "Empty"
+  ) =>
+  (matcherName: string, condition: string) =>
+  (locator: Locator.ReadonlyLocator) => expectLocator(locator, { _tag: tag }, matcherName, condition)
 
 export const toBeAttached = stateOf("Attached")("toBeAttached", "to be attached")
 export const toBeDetached = stateOf("Detached")("toBeDetached", "to be detached")
@@ -1028,25 +1029,26 @@ export const toHaveAccessibleName = (
   )
 }
 
-const toHaveAccessible = (
-  tag: "AccessibleDescription" | "AccessibleErrorMessage",
-  matcherName: string,
-  noun: string
-) =>
-(
-  locator: Locator.ReadonlyLocator,
-  expected: string | RegExp,
-  options?: { readonly ignoreCase?: boolean | undefined; readonly not?: boolean | undefined } | undefined
-) => {
-  const { expected: text, ignoreCase, shown } = accessibleText(expected, options?.ignoreCase)
-  const not = options?.not ?? false
-  return expectLocator(
-    locator,
-    { _tag: tag, expected: text, ignoreCase, not },
-    matcherName,
-    `${not ? "not " : ""}to have the accessible ${noun} ${shown}`
-  )
-}
+const toHaveAccessible =
+  (
+    tag: "AccessibleDescription" | "AccessibleErrorMessage",
+    matcherName: string,
+    noun: string
+  ) =>
+  (
+    locator: Locator.ReadonlyLocator,
+    expected: string | RegExp,
+    options?: { readonly ignoreCase?: boolean | undefined; readonly not?: boolean | undefined } | undefined
+  ) => {
+    const { expected: text, ignoreCase, shown } = accessibleText(expected, options?.ignoreCase)
+    const not = options?.not ?? false
+    return expectLocator(
+      locator,
+      { _tag: tag, expected: text, ignoreCase, not },
+      matcherName,
+      `${not ? "not " : ""}to have the accessible ${noun} ${shown}`
+    )
+  }
 
 /** Descriptions and error messages are computed only when these expectations run. */
 export const toHaveAccessibleDescription = toHaveAccessible(
@@ -1417,12 +1419,13 @@ export const toHaveJSProperty = (
                 }
               )
             ),
-            Effect.catchTag("LocatorError", (error) =>
-              Effect.succeed(Option.some({ observed: reasonObservation(error.reason), passed: false }))),
+            Effect.catchTag(
+              "LocatorError",
+              (error) => Effect.succeed(Option.some({ observed: reasonObservation(error.reason), passed: false }))
+            ),
             // A check the deadline cut off didn't finish: the observations are what the others saw
             Effect.catchIf(
-              (error) =>
-                Deadline.isTimeout(error) && record.left() <= 0,
+              (error) => Deadline.isTimeout(error) && record.left() <= 0,
               (error) => {
                 if (
                   Deadline.isTimeout(error) && Operation.isPendingNavigationTimeout(error) && Option.isSome(error.hint)

@@ -465,11 +465,10 @@ describe("integration cost", () => {
           file: "a.ts",
           executionMs: 9000,
           errors: [],
-          tests: [{ name: "a > one", outcome: one, durationMs: ms }, {
-            name: "a > two",
-            outcome: "passed",
-            durationMs: 3000
-          }]
+          tests: [
+            { name: "a > one", outcome: one, durationMs: ms },
+            { name: "a > two", outcome: "passed", durationMs: 3000 }
+          ]
         }])
       const fileRun = snapshot([{
         project: "integration",
@@ -528,11 +527,10 @@ describe("integration cost", () => {
           file: "packages/browser/test/integration/a.ts",
           executionMs: 1,
           errors: [],
-          tests: [{ name: "a > old", outcome: "passed", durationMs: 500 }, {
-            name: "a > two",
-            outcome: "passed",
-            durationMs: 2000
-          }]
+          tests: [
+            { name: "a > old", outcome: "passed", durationMs: 500 },
+            { name: "a > two", outcome: "passed", durationMs: 2000 }
+          ]
         }])
       }
     }

@@ -1279,19 +1279,19 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
                   HttpClientRequest.setBody(HttpBody.empty)
                 )
               ))
-            const echo = (yield* page.evaluateInMainWorld(() =>
-              fetch("/echo").then((response) => response.json())
-            )) as { readonly method: string; readonly body: string; readonly headers: Readonly<Record<string, string>> }
+            const echo =
+              (yield* page.evaluateInMainWorld(() => fetch("/echo").then((response) => response.json()))) as {
+                readonly method: string
+                readonly body: string
+                readonly headers: Readonly<Record<string, string>>
+              }
             assert.deepStrictEqual([echo.method, echo.body], ["GET", ""])
             const sent = yield* NetworkRequest.headersSent(page, yield* next)
-            yield* har.entries.waitFor((count) =>
-              count === 1
-            )
+            yield* har.entries.waitFor((count) => count === 1)
             yield* har.exportHar(out, { include: ["requestBodies"] })
             const entry = JSON.parse(fs.readFileSync(out, "utf8")).log.entries[0]
             const length = entry.request.headers.find(
-              (header: { name: string; value: string }) =>
-                header.name.toLowerCase() === "content-length"
+              (header: { name: string; value: string }) => header.name.toLowerCase() === "content-length"
             )?.value
             assert.deepStrictEqual(
               { accessor: sent["content-length"], har: length },
@@ -1411,17 +1411,16 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
                   HttpClientRequest.bodyText("changed")
                 )
               ))
-            const echo = (yield* page.evaluateInMainWorld(() =>
-              fetch("/echo?from", { method: "POST", body: "original" }).then((response) => response.json())
-            )) as {
-              readonly method: string
-              readonly url: string
-              readonly body: string
-            }
+            const echo =
+              (yield* page.evaluateInMainWorld(() =>
+                fetch("/echo?from", { method: "POST", body: "original" }).then((response) => response.json())
+              )) as {
+                readonly method: string
+                readonly url: string
+                readonly body: string
+              }
             assert.deepStrictEqual([echo.method, echo.url, echo.body], ["POST", "/echo?from", "original"])
-            yield* har.entries.waitFor((count) =>
-              count === 1
-            )
+            yield* har.entries.waitFor((count) => count === 1)
             yield* har.exportHar(out, { include: ["requestBodies"] })
             const entry = JSON.parse(fs.readFileSync(out, "utf8")).log.entries[0]
             assert.deepStrictEqual(
@@ -1725,10 +1724,10 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             const source = new URL(import.meta.url).pathname
             const sourceLines = fs.readFileSync(source, "utf8").split("\n")
             for (
-              const [step, expression] of [[click, "page.getByRole(\"button\", { name: \"Buy\" }).click()"], [
-                events.find((event) => event.type === "before" && event.title === "Page.title"),
-                "page.title"
-              ]] as const
+              const [step, expression] of [
+                [click, "page.getByRole(\"button\", { name: \"Buy\" }).click()"],
+                [events.find((event) => event.type === "before" && event.title === "Page.title"), "page.title"]
+              ] as const
             ) {
               const line = sourceLines.findIndex((line) => line.trim() === `yield* ${expression}`)
               const column = expression === "page.title"
@@ -1747,10 +1746,12 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             assert.include(thrown.params.error.error.message, "boom")
             const network = lines(files.get("trace.network"))
             // Firefox writes the URL with its quotes escaped
-            assert.isDefined(network.find((line) =>
-              line.type === "resource-snapshot" && new URL(line.snapshot.request.url).pathname === "/fixture" &&
-              line.snapshot.response.status === 200
-            ))
+            assert.isDefined(
+              network.find((line) =>
+                line.type === "resource-snapshot" && new URL(line.snapshot.request.url).pathname === "/fixture" &&
+                line.snapshot.response.status === 200
+              )
+            )
           }),
         timeout
       )
@@ -1893,23 +1894,24 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               yield* page.goto(`${origin}/fixture?html=${encodeURIComponent("<title>Fulfilled</title>")}`)
-              yield* page.route(jsonUrl, () =>
-                Route.fulfill(HttpServerResponse.text(json, { contentType: "application/json" })))
+              yield* page.route(
+                jsonUrl,
+                () => Route.fulfill(HttpServerResponse.text(json, { contentType: "application/json" }))
+              )
               yield* page.route(gzipUrl, () =>
                 Route.fulfill(HttpServerResponse.uint8Array(gzipSync(gzipped), {
                   contentType: "text/plain",
                   headers: { "content-encoding": "gzip" }
                 })))
-              yield* page.route(cssUrl, () =>
-                Route.fulfill(HttpServerResponse.text(css, { status: 404, contentType: "text/css" })))
+              yield* page.route(
+                cssUrl,
+                () => Route.fulfill(HttpServerResponse.text(css, { status: 404, contentType: "text/css" }))
+              )
               const har = yield* Har.record(page, { content: "embed" })
               const trace = yield* Trace.record(page, { network: true })
               for (const url of [jsonUrl, gzipUrl]) {
                 const ended = yield* NetworkRequestEnd.next(page, { url })
-                yield* page.evaluateInMainWorld((url) =>
-                  fetch(url).then((response) =>
-                    response.text()
-                  ), url)
+                yield* page.evaluateInMainWorld((url) => fetch(url).then((response) => response.text()), url)
                 yield* ended
               }
               const ended = yield* NetworkRequestEnd.next(page, { url: cssUrl })
@@ -2392,37 +2394,37 @@ export const recordings = (name: string, backend: Layer.Layer<Browser.Browser, u
             assert.notInclude(JSON.stringify(snapshots), "__strider_secret__")
             assert.notInclude(JSON.stringify(snapshots), "hunter2")
             assert.isDefined(
-              find(tree(after), (node) =>
-                node[0] === "template" && node[1]["__playwright_shadow_root_"] === "open" && textOf(node) === "shadow")
+              find(
+                tree(after),
+                (node) =>
+                  node[0] === "template" && node[1]["__playwright_shadow_root_"] === "open" && textOf(node) === "shadow"
+              )
             )
             assert.isDefined(
-              find(tree(after), (node) =>
-                node[0] === "template" && String(node[1]["__playwright_style_sheet_"]).includes("font-weight"))
+              find(
+                tree(after),
+                (node) => node[0] === "template" && String(node[1]["__playwright_style_sheet_"]).includes("font-weight")
+              )
             )
             assert.include(
               textOf(
-                find(tree(after), (node) =>
-                  node[0] === "STYLE")!
+                find(tree(after), (node) => node[0] === "STYLE")!
               ),
               "color"
             )
             // The iframe points at its frame's own snapshot, for the same call and phase
-            const iframe = find(tree(after), (node) =>
-              node[0] === "IFRAME")!
+            const iframe = find(tree(after), (node) => node[0] === "IFRAME")!
             const frameId = String(iframe[1].src).replace("/snapshot/", "")
             const framed = snapshots.find((each) =>
               each.callId === click.callId && each.phase === "after" && each.frameId === frameId
             )
             assert.isDefined(framed, String(iframe[1].src))
-            assert.isDefined(find(expand(snapshots, framed), (node) =>
-              node[0] === "P" && node[1].id === "inner"))
+            assert.isDefined(find(expand(snapshots, framed), (node) => node[0] === "P" && node[1].id === "inner"))
             // What didn't change since the frame's last capture is a reference to it
             assert.include(JSON.stringify(after.html), "[[")
             // A local export keeps the secret
             const kept = lines((yield* unzip(local)).get("trace.trace"))
-              .filter((event) =>
-                event.type === "frame-snapshot"
-              ).map((event) => event.snapshot)
+              .filter((event) => event.type === "frame-snapshot").map((event) => event.snapshot)
             assert.include(JSON.stringify(kept), "hunter2")
           }),
         timeout

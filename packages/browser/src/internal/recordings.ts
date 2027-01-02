@@ -181,17 +181,19 @@ export const zip = (
 ): Effect.Effect<Uint8Array, WriteFailure> =>
   // Effect marks Zip experimental: it loads here, when an archive is written, so programs that never write one don't
   // load it
-  Effect.promise(() => import("effect/encoding/Zip")).pipe(Effect.flatMap((Zip) =>
-    Stream.fromIterable(files.map((file) =>
-      Zip.file(file.path, file.content, {
-        method: /\.(png|jpe?g|gif|webp|zip|gz|woff2?)$/i.test(file.path) ? "Store" : "Deflate"
-      })
-    )).pipe(
-      Stream.pipeThroughChannel(Zip.encode()),
-      Stream.mkUint8Array,
-      Effect.mapError((error): WriteFailure => ({ path: "", hint: `The zip couldn't be encoded: ${error.message}` }))
+  Effect.promise(() => import("effect/encoding/Zip")).pipe(
+    Effect.flatMap((Zip) =>
+      Stream.fromIterable(files.map((file) =>
+        Zip.file(file.path, file.content, {
+          method: /\.(png|jpe?g|gif|webp|zip|gz|woff2?)$/i.test(file.path) ? "Store" : "Deflate"
+        })
+      )).pipe(
+        Stream.pipeThroughChannel(Zip.encode()),
+        Stream.mkUint8Array,
+        Effect.mapError((error): WriteFailure => ({ path: "", hint: `The zip couldn't be encoded: ${error.message}` }))
+      )
     )
-  ))
+  )
 
 /** A file extension for a MIME type, as Effect's `Mime` gives it; `bin` for one it doesn't know. */
 export const extension = (mimeType: string): string => Option.getOrElse(Mime.getExtension(mimeType), () => "bin")

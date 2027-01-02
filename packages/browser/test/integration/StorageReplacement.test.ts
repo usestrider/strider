@@ -67,10 +67,10 @@ for (const [name, backend] of backends) {
               url.pathname.includes("/cookies/")
             )
             assert.include(visits.map((url) => url.hostname), "example.com")
-            assert.deepEqual({
-              schemes: [...new Set(visits.map((url) => url.protocol))],
-              count: visits.length
-            }, { schemes: ["https:"], count: new Set(visits.map((url) => url.hostname)).size })
+            assert.deepEqual(
+              { schemes: [...new Set(visits.map((url) => url.protocol))], count: visits.length },
+              { schemes: ["https:"], count: new Set(visits.map((url) => url.hostname)).size }
+            )
           })), 60000)
         it.effect(
           "clears cookies accepted from a WebSocket-only host",

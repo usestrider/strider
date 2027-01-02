@@ -217,10 +217,14 @@ describe("strider", () => {
           assert.strictEqual((yield* run("page", "new", "--name", "main", "about:blank")).code, 0)
           const emit = () => run("-p", "main", "eval", "console.error('pending failure event')")
           assert.strictEqual((yield* emit()).code, 0)
-          const [answer] = yield* mcpTools(env, ["-s", "failure-digest", "mcp"], [{
-            name: "goto",
-            arguments: { page: "missing", url: "https://example.test/%typo%" }
-          }])
+          const [answer] = yield* mcpTools(
+            env,
+            ["-s", "failure-digest", "mcp"],
+            [{
+              name: "goto",
+              arguments: { page: "missing", url: "https://example.test/%typo%" }
+            }]
+          )
           assert.isTrue(answer.result.isError)
           const failure = JSON.parse(answer.result.content[0].text)
           assert.strictEqual(failure.error, "PageNotFound")
@@ -659,10 +663,11 @@ describe("strider", () => {
   )
 
   for (
-    const [backend, executable] of [["chromium", chromium.executable], ["firefox", firefox.executable], [
-      "webkit",
-      webkitgtk.executable
-    ]] as const
+    const [backend, executable] of [
+      ["chromium", chromium.executable],
+      ["firefox", firefox.executable],
+      ["webkit", webkitgtk.executable]
+    ] as const
   ) {
     for (const capture of ["local", "strict"]) {
       it.live(
@@ -1124,9 +1129,11 @@ describe("strider", () => {
           const route = "/opening"
           const finish = yield* served.hold(route)
           const url = served.origin + route
-          const opened = yield* mcpTools(env, ["-s", "renamed", "mcp"], [
-            { name: "newPage", arguments: { name: "shop", url } }
-          ]).pipe(Effect.forkChild)
+          const opened = yield* mcpTools(
+            env,
+            ["-s", "renamed", "mcp"],
+            [{ name: "newPage", arguments: { name: "shop", url } }]
+          ).pipe(Effect.forkChild)
           yield* served.requested(route)
           const renamed = yield* run("-p", "shop", "page", "name", "original")
           assert.strictEqual(renamed.code, 0, renamed.err)
@@ -1322,10 +1329,17 @@ describe("strider", () => {
         assert.notStrictEqual(missing.code, 0)
         assert.include(missing.err, "PageNotFound")
         // A page an MCP client opens is the session's, and the test's too
-        const opened = yield* mcp(env, ["-s", "shop", "mcp"], [
-          ...handshake,
-          { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "newPage", arguments: { name: "side", url } } }
-        ], 2)
+        const opened = yield* mcp(
+          env,
+          ["-s", "shop", "mcp"],
+          [...handshake, {
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "newPage", arguments: { name: "side", url } }
+          }],
+          2
+        )
         assert.include(JSON.stringify(opened.find((answer) => answer.id === 2)?.result), "side")
         // A secret in a URL, put in as the command runs
         const html = (before: string, after: string) =>
@@ -2288,12 +2302,22 @@ describe("strider", () => {
           }
           assert.isAbove(fs.readdirSync(downloads).length, 0)
           // strider mcp serves the session's tools to a client over standard input and output
-          const answers = yield* mcp(env, ["-s", "tools", "mcp"], [
-            ...handshake,
-            { jsonrpc: "2.0", id: 2, method: "tools/list" },
-            { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pages", arguments: {} } },
-            { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "screenshot", arguments: { page: "shop" } } }
-          ], 4)
+          const answers = yield* mcp(
+            env,
+            ["-s", "tools", "mcp"],
+            [
+              ...handshake,
+              { jsonrpc: "2.0", id: 2, method: "tools/list" },
+              { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pages", arguments: {} } },
+              {
+                jsonrpc: "2.0",
+                id: 4,
+                method: "tools/call",
+                params: { name: "screenshot", arguments: { page: "shop" } }
+              }
+            ],
+            4
+          )
           const listedTools = answers.find((answer) => answer.id === 2)?.result?.tools?.map((tool: any) => tool.name)
           assert.includeMembers(listedTools ?? [], ["click", "find", "control"])
           // A screenshot crosses once, as an image: its structured result leaves the bytes out, as its schema does
@@ -2381,10 +2405,12 @@ describe("strider", () => {
               ["history", { page: "form", kind: "console", level: "error" }]
             ] as const
           ) {
-            const answers = yield* mcp(env, ["-s", "strict", "mcp"], [
-              ...handshake,
-              { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: args } }
-            ], 2)
+            const answers = yield* mcp(
+              env,
+              ["-s", "strict", "mcp"],
+              [...handshake, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: args } }],
+              2
+            )
             const answer = answers.find((answer) => answer.id === 2)
             assert.isUndefined(answer?.error, JSON.stringify(answer))
             const result = answer?.result
@@ -2507,10 +2533,14 @@ describe("strider", () => {
                   ? ["public-field-label", "public-heading", "public-nearby"]
                   : [...contents, "public-field-label", "public-heading", "public-nearby"]
                 const queries = [...contents, "public-field-label", "public-heading", "public-nearby"]
-                const [snapshotAnswer, ...findAnswers] = yield* mcpTools(env, ["-s", capture, "mcp"], [
-                  { name: "snapshot", arguments: { page: "names" } },
-                  ...queries.map((query) => ({ name: "find", arguments: { page: "names", query } }))
-                ])
+                const [snapshotAnswer, ...findAnswers] = yield* mcpTools(
+                  env,
+                  ["-s", capture, "mcp"],
+                  [
+                    { name: "snapshot", arguments: { page: "names" } },
+                    ...queries.map((query) => ({ name: "find", arguments: { page: "names", query } }))
+                  ]
+                )
                 const mcpSnapshot = snapshotAnswer?.result
                 assert.isNotTrue(mcpSnapshot?.isError, JSON.stringify(snapshotAnswer))
                 const mcpShown = queries.filter((query) => JSON.stringify(mcpSnapshot).includes(query))
@@ -2588,12 +2618,17 @@ describe("strider", () => {
                 }
                 assert.match(exceptions.out, /uncaught.*at [0-9]/)
               } else assert.include(exceptions.out, "exception-private")
-              const clickedAnswers = yield* mcp(env, ["-s", capture, "mcp"], [...handshake, {
-                jsonrpc: "2.0",
-                id: 2,
-                method: "tools/call",
-                params: { name: "click", arguments: { page: "form", target: "role=button[name=\"Throw\"]" } }
-              }], 2)
+              const clickedAnswers = yield* mcp(
+                env,
+                ["-s", capture, "mcp"],
+                [...handshake, {
+                  jsonrpc: "2.0",
+                  id: 2,
+                  method: "tools/call",
+                  params: { name: "click", arguments: { page: "form", target: "role=button[name=\"Throw\"]" } }
+                }],
+                2
+              )
               const clickedResult = clickedAnswers.find((answer) => answer.id === 2)?.result
               assert.isNotTrue(clickedResult?.isError, JSON.stringify(clickedAnswers))
               if (capture === "strict") {
@@ -2601,12 +2636,17 @@ describe("strider", () => {
                   assert.notInclude(JSON.stringify(clickedResult), text)
                 }
               }
-              const historyAnswers = yield* mcp(env, ["-s", capture, "mcp"], [...handshake, {
-                jsonrpc: "2.0",
-                id: 2,
-                method: "tools/call",
-                params: { name: "history", arguments: { page: "form", kind: "exception" } }
-              }], 2)
+              const historyAnswers = yield* mcp(
+                env,
+                ["-s", capture, "mcp"],
+                [...handshake, {
+                  jsonrpc: "2.0",
+                  id: 2,
+                  method: "tools/call",
+                  params: { name: "history", arguments: { page: "form", kind: "exception" } }
+                }],
+                2
+              )
               const historyResult = JSON.stringify(historyAnswers.find((answer) => answer.id === 2)?.result)
               if (capture === "strict") {
                 for (const text of ["exception-private", "exception-name-private", "exception-stack-private"]) {

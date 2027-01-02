@@ -130,10 +130,11 @@ it.effect("releases a locale quietly when its page has already closed", () =>
     const { page, session, state } = yield* make()
     const target = page("P1")
     const lifetime = yield* Scope.make()
-    yield* Declare.declare(state, { _tag: "Page", page: target.id }, {
-      _tag: "Override",
-      override: { _tag: "Locale", locale: "fr" }
-    }).pipe(Scope.provide(lifetime))
+    yield* Declare.declare(
+      state,
+      { _tag: "Page", page: target.id },
+      { _tag: "Override", override: { _tag: "Locale", locale: "fr" } }
+    ).pipe(Scope.provide(lifetime))
     Tree.removeNavigable(state, target, new Target.PageClosed({ by: "command" }), "test")
     // Firefox rejects a locale reset for a tab it no longer has with "no such frame".
     session.rejects = (entry) => entry.method === "emulation.setLocaleOverride"
@@ -150,15 +151,17 @@ it.effect("does not reset the default context's locale when releasing a removed 
   Effect.gen(function*() {
     const { state, sent } = yield* make()
     const context = yield* Contexts.createUserContext(state, options)
-    yield* Declare.declare(state, { _tag: "UserContext", context: state.defaultContext }, {
-      _tag: "Override",
-      override: { _tag: "Locale", locale: "de-DE" }
-    })
+    yield* Declare.declare(
+      state,
+      { _tag: "UserContext", context: state.defaultContext },
+      { _tag: "Override", override: { _tag: "Locale", locale: "de-DE" } }
+    )
     const lifetime = yield* Scope.make()
-    yield* Declare.declare(state, { _tag: "UserContext", context }, {
-      _tag: "Override",
-      override: { _tag: "Locale", locale: "fr" }
-    }).pipe(Scope.provide(lifetime))
+    yield* Declare.declare(
+      state,
+      { _tag: "UserContext", context },
+      { _tag: "Override", override: { _tag: "Locale", locale: "fr" } }
+    ).pipe(Scope.provide(lifetime))
     yield* Contexts.removeUserContext(state, context)
     sent.length = 0
     yield* Scope.close(lifetime, Exit.void)
@@ -870,10 +873,11 @@ it.effect("fails a page's declaration as gone when Firefox refuses its command b
     const { state, session, page } = yield* make()
     const closing = page("closing")
     session.rejects = (entry) => entry.method === "network.setExtraHeaders"
-    const failure = yield* Declare.declare(state, { _tag: "Page", page: closing.id }, {
-      _tag: "Override",
-      override: { _tag: "ExtraHeaders", headers: { "x-gone": "yes" } }
-    }).pipe(Effect.flip)
+    const failure = yield* Declare.declare(
+      state,
+      { _tag: "Page", page: closing.id },
+      { _tag: "Override", override: { _tag: "ExtraHeaders", headers: { "x-gone": "yes" } } }
+    ).pipe(Effect.flip)
     assert.strictEqual((failure as Adapter.AdapterError).reason?._tag, "Gone", String(failure))
   }).pipe(Effect.scoped))
 
@@ -903,11 +907,11 @@ for (const closed of [true, false]) {
             })
           ))
       }
-      const exit = yield* Declare.declare(state, { _tag: "UserContext", context }, {
-        _tag: "Intercept",
-        patterns: ["https://example.test/*"],
-        phases: ["response"]
-      }).pipe(Effect.exit)
+      const exit = yield* Declare.declare(
+        state,
+        { _tag: "UserContext", context },
+        { _tag: "Intercept", patterns: ["https://example.test/*"], phases: ["response"] }
+      ).pipe(Effect.exit)
       assert.isTrue(sent.some((entry) => entry.method === "network.setCacheBehavior" && "contexts" in entry.params!))
       assert.strictEqual(Exit.isSuccess(exit), closed, String(exit))
     }).pipe(Effect.scoped))
@@ -918,11 +922,11 @@ it.effect("fails a page route as gone when its own cache command finds no page",
     const { state, session, page, sent } = yield* make()
     const closing = page("closing")
     session.rejects = (entry) => entry.method === "network.setCacheBehavior" && "contexts" in entry.params
-    const exit = yield* Declare.declare(state, { _tag: "Page", page: closing.id }, {
-      _tag: "Intercept",
-      patterns: ["https://example.test/*"],
-      phases: ["response"]
-    }).pipe(Effect.exit)
+    const exit = yield* Declare.declare(
+      state,
+      { _tag: "Page", page: closing.id },
+      { _tag: "Intercept", patterns: ["https://example.test/*"], phases: ["response"] }
+    ).pipe(Effect.exit)
     assert.isTrue(sent.some(session.rejects))
     assert.strictEqual(Option.getOrUndefined(Exit.findErrorOption(exit))?.reason._tag, "Gone")
   }).pipe(Effect.scoped))

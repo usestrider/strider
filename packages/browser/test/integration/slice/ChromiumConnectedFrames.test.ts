@@ -104,10 +104,10 @@ describe("Chromium connected frames", () => {
         const main = fixtureUrl(origin, `<h1>Frames</h1>${frame(sameSite)}${frame(outer)}`)
         const expected: Shape = {
           url: main,
-          children: [{ url: sameSite, children: [] }, {
-            url: outer,
-            children: [{ url: nested, children: [] }, { url: back, children: [] }]
-          }]
+          children: [
+            { url: sameSite, children: [] },
+            { url: outer, children: [{ url: nested, children: [] }, { url: back, children: [] }] }
+          ]
         }
 
         const { endpoint } = yield* startable.start
@@ -246,21 +246,21 @@ describe("Chromium connected frames", () => {
           [seen, ...seen.children],
           (each) => tab.frameById(each.id)
         )
-        const readiness = Effect.forEach(connected, (each) =>
-          Effect.map(each.status, (status) =>
-            status._tag === "Attached"
-              ? Option.match(status.document, {
-                onNone: () =>
-                  "none",
-                onSome: (d) => d.readiness
-              })
-              : status._tag))
+        const readiness = Effect.forEach(
+          connected,
+          (each) =>
+            Effect.map(each.status, (status) =>
+              status._tag === "Attached"
+                ? Option.match(status.document, {
+                  onNone: () => "none",
+                  onSome: (d) => d.readiness
+                })
+                : status._tag)
+        )
         assert.deepStrictEqual(yield* readiness, ["loading", "loading", "loading"])
 
         for (const child of frames) {
-          yield* child.evaluateInMainWorld(() =>
-            document.close()
-          )
+          yield* child.evaluateInMainWorld(() => document.close())
         }
         yield* loaded.evaluateInMainWorld(() => document.close())
         for (const each of connected) yield* loadedDocument(each)
@@ -365,8 +365,10 @@ describe("Chromium connected frames", () => {
           Effect.flip
         )
         const exported = yield* Effect.scoped(
-          Effect.flatMap(page.context.control, (context) =>
-            context.exportStorageState.pipe(Deadline.within("2 seconds"), Effect.flip))
+          Effect.flatMap(
+            page.context.control,
+            (context) => context.exportStorageState.pipe(Deadline.within("2 seconds"), Effect.flip)
+          )
         )
         assert(
           Locator.isLocatorError(resolved) && resolved.reason._tag === "PromptBlocking",
@@ -392,9 +394,7 @@ describe("Chromium connected frames", () => {
               document.querySelector("iframe")!.src = url
             }, 0)
           }, url)
-          yield* control.status.waitFor((status) =>
-            status._tag === "Open" && Option.isSome(status.prompt)
-          )
+          yield* control.status.waitFor((status) => status._tag === "Open" && Option.isSome(status.prompt))
           return tab
         })
         const alerting = `<script>alert("x")</script>`

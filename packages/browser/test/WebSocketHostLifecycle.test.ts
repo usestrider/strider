@@ -179,12 +179,16 @@ it.effect("rejects late dead-realm payloads and duplicate destruction without re
       const context = yield* Browser.newContext()
       const captured = yield* Deferred.make<WebSocketRoute.Connection>()
       const replacement = yield* Deferred.make<WebSocketRoute.Connection>()
-      const registration = yield* context.routeWebSocket("**", (socket) =>
-        Deferred.succeed(socket.id.endsWith(":replacement") ? replacement : captured, socket).pipe(
-          Effect.andThen(socket.fail)
-        ), {
-        implementation: "script"
-      })
+      const registration = yield* context.routeWebSocket(
+        "**",
+        (socket) =>
+          Deferred.succeed(socket.id.endsWith(":replacement") ? replacement : captured, socket).pipe(
+            Effect.andThen(socket.fail)
+          ),
+        {
+          implementation: "script"
+        }
+      )
       const bridge = getBridge()
       const old = Target.RealmId.make("R-old")
       const next = Target.RealmId.make("R-next")
@@ -193,22 +197,15 @@ it.effect("rejects late dead-realm payloads and duplicate destruction without re
         Effect.succeed(
           JSON.stringify({ token: bridge.token, type: "create", id, url: "ws://example.com/", protocols: [] })
         )
-      assert.isTrue(bridge.receive(old, payload("1"), { _tag: "Worker", realm: old }, {
-        isAlive: () =>
-          alive
-      }))
+      assert.isTrue(bridge.receive(old, payload("1"), { _tag: "Worker", realm: old }, { isAlive: () => alive }))
       const previous = yield* Deferred.await(captured)
       alive = false
       bridge.ended(old)
       bridge.ended(old)
-      assert.isFalse(bridge.receive(old, payload("late"), { _tag: "Worker", realm: old }, {
-        isAlive: () =>
-          alive
-      }))
-      assert.isTrue(bridge.receive(next, payload("replacement"), { _tag: "Worker", realm: next }, {
-        isAlive: () =>
-          true
-      }))
+      assert.isFalse(bridge.receive(old, payload("late"), { _tag: "Worker", realm: old }, { isAlive: () => alive }))
+      assert.isTrue(
+        bridge.receive(next, payload("replacement"), { _tag: "Worker", realm: next }, { isAlive: () => true })
+      )
       const current = yield* Deferred.await(replacement)
       bridge.ended(old)
       assert.strictEqual(yield* current.status, "connecting")
@@ -284,8 +281,11 @@ it.effect("releases a stalled payload at the route budget and proceeds to anothe
     Effect.gen(function*() {
       const context = yield* Browser.newContext()
       const received = yield* Deferred.make<WebSocketRoute.Connection>()
-      const registration = yield* context.routeWebSocket("**", (socket) =>
-        Deferred.succeed(received, socket).pipe(Effect.andThen(socket.fail)), { implementation: "script" })
+      const registration = yield* context.routeWebSocket(
+        "**",
+        (socket) => Deferred.succeed(received, socket).pipe(Effect.andThen(socket.fail)),
+        { implementation: "script" }
+      )
       const bridge = getBridge()
       const stuck = Target.RealmId.make("R-stalled")
       const next = Target.RealmId.make("R-progress")
@@ -296,8 +296,7 @@ it.effect("releases a stalled payload at the route budget and proceeds to anothe
           _tag: "Worker",
           realm: stuck
         }, {
-          isAlive: () =>
-            true,
+          isAlive: () => true,
           release: Effect.sync(() => {
             released++
           })
@@ -312,8 +311,7 @@ it.effect("releases a stalled payload at the route budget and proceeds to anothe
           ),
           { _tag: "Worker", realm: next },
           {
-            isAlive: () =>
-              true
+            isAlive: () => true
           }
         )
       )
@@ -350,10 +348,12 @@ it.effect("retires a missing WebKit payload context before its realm-end notific
           })
         ).pipe(Effect.mapError(Kit.realmFailure({ id: realm, ended: false, pending: false, held: [] })))
         assert.isTrue(
-          getBridge().receive(realm, payload, { _tag: "Worker", realm }, {
-            isAlive: () => true,
-            release: Deferred.succeed(released, undefined).pipe(Effect.asVoid)
-          })
+          getBridge().receive(
+            realm,
+            payload,
+            { _tag: "Worker", realm },
+            { isAlive: () => true, release: Deferred.succeed(released, undefined).pipe(Effect.asVoid) }
+          )
         )
         yield* Deferred.await(released)
         assert.deepStrictEqual(errors, [], "a discarded context is not a failed WebSocket bridge")
@@ -1162,16 +1162,18 @@ it.effect("preserves the realm end reported by the adapter during registration r
     (getBridge) =>
       Effect.gen(function*() {
         const context = yield* Browser.newContext()
-        const registration = yield* context.routeWebSocket("**", (socket) =>
-          socket.open({}).pipe(Effect.tap(() => Deferred.succeed(opened, socket))), { implementation: "script" })
+        const registration = yield* context.routeWebSocket(
+          "**",
+          (socket) => socket.open({}).pipe(Effect.tap(() => Deferred.succeed(opened, socket))),
+          { implementation: "script" }
+        )
         const bridge = getBridge()
         assert.isTrue(bridge.receive(
           realm,
           Effect.succeed(JSON.stringify({ token: bridge.token, type: "create", id: "1", url: "ws://example.com/" })),
           { _tag: "Worker", realm },
           {
-            isAlive: () =>
-              true
+            isAlive: () => true
           }
         ))
         const socket = yield* Deferred.await(opened)
@@ -1203,16 +1205,18 @@ it.effect("keeps the announced close reason when an in-flight send gets a later 
     (getBridge) =>
       Effect.gen(function*() {
         const context = yield* Browser.newContext()
-        yield* context.routeWebSocket("**", (socket) =>
-          socket.open({}).pipe(Effect.tap(() => Deferred.succeed(opened, socket))), { implementation: "script" })
+        yield* context.routeWebSocket(
+          "**",
+          (socket) => socket.open({}).pipe(Effect.tap(() => Deferred.succeed(opened, socket))),
+          { implementation: "script" }
+        )
         const bridge = getBridge()
         assert.isTrue(bridge.receive(
           realm,
           Effect.succeed(JSON.stringify({ token: bridge.token, type: "create", id: "1", url: "ws://example.com/" })),
           { _tag: "Worker", realm },
           {
-            isAlive: () =>
-              true
+            isAlive: () => true
           }
         ))
         const socket = yield* Deferred.await(opened)
@@ -1703,11 +1707,16 @@ it.effect("keeps the page's close reason when a message handler loses another co
         const otherScope = yield* Scope.fork(yield* Effect.scope)
         const other = yield* Browser.newContext().pipe(Scope.provide(otherScope))
         const started = yield* Deferred.make<void>()
-        const { bridge, events, page } = yield* openPageSocket(getBridge, emit, realm, () =>
-          Deferred.succeed(started, undefined).pipe(
-            Effect.andThen(other.pages.waitFor((pages) => pages.length > 0)),
-            Effect.asVoid
-          ))
+        const { bridge, events, page } = yield* openPageSocket(
+          getBridge,
+          emit,
+          realm,
+          () =>
+            Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(other.pages.waitFor((pages) => pages.length > 0)),
+              Effect.asVoid
+            )
+        )
         assert.isTrue(bridge.receive(
           realm,
           Effect.succeed(JSON.stringify({
@@ -1721,8 +1730,7 @@ it.effect("keeps the page's close reason when a message handler loses another co
           })),
           { _tag: "Frame", page: page.id, frame: page.id },
           {
-            isAlive: () =>
-              true
+            isAlive: () => true
           }
         ))
         yield* Deferred.await(started)
@@ -1734,8 +1742,7 @@ it.effect("keeps the page's close reason when a message handler loses another co
         assert(Target.isTargetGone(end))
         assert.deepStrictEqual(end.reason, reason)
       }),
-    () =>
-      Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+    () => Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
   ))
 
 it.effect("keeps the closed browser's reason when a message handler fails about the browser", () =>
@@ -1746,18 +1753,23 @@ it.effect("keeps the closed browser's reason when a message handler fails about 
         const browser = yield* Browser.Browser
         const started = yield* Deferred.make<void>()
         const closed = yield* Deferred.make<void>()
-        const { bridge, events, page } = yield* openPageSocket(getBridge, emit, realm, () =>
-          Deferred.succeed(started, undefined).pipe(
-            Effect.andThen(Deferred.await(closed)),
-            Effect.andThen(Effect.fail(
-              new Target.TargetGone({
-                target: { _tag: "Browser" },
-                // Unlike the owner's, so the events show which was kept
-                reason: new Target.ConnectionLost({}),
-                diagnostics: Operation.diagnosticsNow()
-              })
-            ))
-          ))
+        const { bridge, events, page } = yield* openPageSocket(
+          getBridge,
+          emit,
+          realm,
+          () =>
+            Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Deferred.await(closed)),
+              Effect.andThen(Effect.fail(
+                new Target.TargetGone({
+                  target: { _tag: "Browser" },
+                  // Unlike the owner's, so the events show which was kept
+                  reason: new Target.ConnectionLost({}),
+                  diagnostics: Operation.diagnosticsNow()
+                })
+              ))
+            )
+        )
         assert.isTrue(bridge.receive(
           realm,
           Effect.succeed(JSON.stringify({
@@ -1781,8 +1793,7 @@ it.effect("keeps the closed browser's reason when a message handler fails about 
         assert(Target.isTargetGone(end))
         assert.deepStrictEqual(end.reason, reason)
       }),
-    () =>
-      Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
+    () => Effect.succeed({ _tag: "Value", value: { type: "undefined" } })
   ))
 
 it.effect("goes on to the next document when the browser rejects a route's removal from one", () => {

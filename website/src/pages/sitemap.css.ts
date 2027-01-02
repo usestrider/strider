@@ -4,14 +4,12 @@ import type { APIRoute } from "astro"
 import { type CssVariable, fontData } from "astro:assets"
 
 const faces = (family: string, cssVariable: CssVariable) =>
-  fontData[cssVariable].map(({ src, style, weight }) =>
-    `@font-face {
+  fontData[cssVariable].map(({ src, style, weight }) => `@font-face {
   font-family: "${family}";
   src: ${src.map(({ format, url }) => `url("${url}") format("${format}")`).join(", ")};
   font-style: ${style};
   font-weight: ${weight};
-}`
-  )
+}`)
 
 const css = `${
   [

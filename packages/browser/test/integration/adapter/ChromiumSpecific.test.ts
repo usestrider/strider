@@ -122,16 +122,19 @@ describe("Chromium adapter, CDP only", () => {
           const capturing = yield* Deferred.make<void>()
           const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
             const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
-            return yield* CdpAdapter.connect({
-              ...transport,
-              send: Effect.fnUntraced(function*(message: string) {
-                const wire = JSON.parse(message)
-                yield* transport.send(message)
-                if (wire.method === "Page.captureScreenshot") {
-                  yield* Deferred.succeed(capturing, undefined)
-                }
-              })
-            }, { sink, ownership: "launched" })
+            return yield* CdpAdapter.connect(
+              {
+                ...transport,
+                send: Effect.fnUntraced(function*(message: string) {
+                  const wire = JSON.parse(message)
+                  yield* transport.send(message)
+                  if (wire.method === "Page.captureScreenshot") {
+                    yield* Deferred.succeed(capturing, undefined)
+                  }
+                })
+              },
+              { sink, ownership: "launched" }
+            )
           }))
           yield* Effect.gen(function*() {
             const page = yield* Browser.newPage()
@@ -591,11 +594,10 @@ describe("Chromium adapter, CDP only", () => {
             const realm = yield* adapter.realm(ended.outcome.document, { _tag: "Main" })
             const start = `${served.origin}/r-start`
             const end = `${served.origin}/json`
-            yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-              _tag: "Intercept",
-              patterns: [start],
-              phases: ["request"]
-            })
+            yield* adapter.declare(
+              { _tag: "UserContext", context: adapter.defaultContext },
+              { _tag: "Intercept", patterns: [start], phases: ["request"] }
+            )
             const fetched = yield* adapter.evaluate(realm, {
               functionDeclaration: "() => fetch('/r-start').then((response) => response.text())",
               arguments: [],
@@ -603,16 +605,17 @@ describe("Chromium adapter, CDP only", () => {
               result: "value",
               userActivation: false
             }).pipe(Effect.forkChild)
-            const paused = yield* facts.when("ObligationOpened", (fact) =>
-              fact.subject._tag === "PausedRequest" && fact.subject.request.url === start)
+            const paused = yield* facts.when(
+              "ObligationOpened",
+              (fact) => fact.subject._tag === "PausedRequest" && fact.subject.request.url === start
+            )
             yield* adapter.resolve(paused.obligation, {
               _tag: "Fulfill",
               status: 302,
               headers: { location: end },
               body: new Uint8Array()
             })
-            const redirected = yield* facts.when("ResponseReceived", (fact) =>
-              fact.response.url === start)
+            const redirected = yield* facts.when("ResponseReceived", (fact) => fact.response.url === start)
             const landed = yield* facts.when("ResponseReceived", (fact) => fact.response.url === end)
             assert.deepStrictEqual(
               [redirected, landed].map(({ response }) => [response.url, response.status, response.servedBy]),
@@ -632,18 +635,21 @@ describe("Chromium adapter, CDP only", () => {
       const loggedBackend = (log: Array<{ readonly sent: boolean; readonly wire: any }>) =>
         BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
           const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
-          return yield* CdpAdapter.connect({
-            ...transport,
-            send: (message: string) =>
-              Effect.suspend(() => {
-                log.push({ sent: true, wire: JSON.parse(message) })
-                return transport.send(message)
-              }),
-            messages: transport.messages.pipe(Stream.map((message) => {
-              log.push({ sent: false, wire: JSON.parse(message) })
-              return message
-            }))
-          }, { sink, ownership: "launched" })
+          return yield* CdpAdapter.connect(
+            {
+              ...transport,
+              send: (message: string) =>
+                Effect.suspend(() => {
+                  log.push({ sent: true, wire: JSON.parse(message) })
+                  return transport.send(message)
+                }),
+              messages: transport.messages.pipe(Stream.map((message) => {
+                log.push({ sent: false, wire: JSON.parse(message) })
+                return message
+              }))
+            },
+            { sink, ownership: "launched" }
+          )
         }))
 
       for (const mode of ["debugger", "busy loop"] as const) {
@@ -1114,19 +1120,20 @@ describe("Chromium adapter, CDP only", () => {
             const thrown = yield* UncaughtException.next(page.context)
             yield* page.evaluateInMainWorld(() => (globalThis as any).worker.postMessage("throw"))
             const error = yield* thrown
-            assert.deepStrictEqual([error.name, error.message, error.origin._tag], [
-              "WorkerError",
-              "worker-error",
-              "Worker"
-            ])
+            assert.deepStrictEqual(
+              [error.name, error.message, error.origin._tag],
+              ["WorkerError", "worker-error", "Worker"]
+            )
             const event = log.find(({ sent, wire }) =>
               !sent && wire.method === "Runtime.exceptionThrown" && wire.params.exceptionDetails.exception?.objectId
             )
             assert.isDefined(event)
-            assert.isTrue(log.some(({ sent, wire }) =>
-              sent && wire.method === "Runtime.releaseObject" && wire.sessionId === event!.wire.sessionId &&
-              wire.params.objectId === event!.wire.params.exceptionDetails.exception.objectId
-            ))
+            assert.isTrue(
+              log.some(({ sent, wire }) =>
+                sent && wire.method === "Runtime.releaseObject" && wire.sessionId === event!.wire.sessionId &&
+                wire.params.objectId === event!.wire.params.exceptionDetails.exception.objectId
+              )
+            )
           })).pipe(Effect.provide(loggedBackend(log)))
         }), timeout)
 
@@ -1342,37 +1349,40 @@ describe("Chromium adapter, CDP only", () => {
             let releaseId: number | undefined
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
               const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
-              return yield* CdpAdapter.connect({
-                ...transport,
-                send: Effect.fnUntraced(function*(message: string) {
-                  const wire = JSON.parse(message)
-                  if (wire.method === "Input.dispatchMouseEvent") {
-                    if (wire.params.type === "mousePressed") pressId = wire.id
-                    if (wire.params.type === "mouseReleased" && !pressCompleted) {
-                      // Deliver an overlapping release only once the press handler is suspended in its dialog.
-                      releaseQueued = true
-                      releaseId = wire.id
-                      yield* Deferred.await(opened)
-                      yield* transport.send(message)
-                      return
+              return yield* CdpAdapter.connect(
+                {
+                  ...transport,
+                  send: Effect.fnUntraced(function*(message: string) {
+                    const wire = JSON.parse(message)
+                    if (wire.method === "Input.dispatchMouseEvent") {
+                      if (wire.params.type === "mousePressed") pressId = wire.id
+                      if (wire.params.type === "mouseReleased" && !pressCompleted) {
+                        // Deliver an overlapping release only once the press handler is suspended in its dialog.
+                        releaseQueued = true
+                        releaseId = wire.id
+                        yield* Deferred.await(opened)
+                        yield* transport.send(message)
+                        return
+                      }
                     }
-                  }
-                  if (wire.method === "Page.handleJavaScriptDialog" && releaseQueued) {
-                    yield* Deferred.await(released)
-                  }
-                  yield* transport.send(message)
-                }),
-                messages: transport.messages.pipe(Stream.mapEffect((message) => {
-                  const wire = JSON.parse(message)
-                  if (wire.id === pressId && pressId !== undefined) pressCompleted = true
-                  if (wire.id === releaseId && releaseId !== undefined) {
-                    return Effect.as(Deferred.succeed(released, undefined), message)
-                  }
-                  return wire.method === "Page.javascriptDialogOpening"
-                    ? Effect.as(Deferred.succeed(opened, undefined), message)
-                    : Effect.succeed(message)
-                }))
-              }, { sink, ownership: "launched" })
+                    if (wire.method === "Page.handleJavaScriptDialog" && releaseQueued) {
+                      yield* Deferred.await(released)
+                    }
+                    yield* transport.send(message)
+                  }),
+                  messages: transport.messages.pipe(Stream.mapEffect((message) => {
+                    const wire = JSON.parse(message)
+                    if (wire.id === pressId && pressId !== undefined) pressCompleted = true
+                    if (wire.id === releaseId && releaseId !== undefined) {
+                      return Effect.as(Deferred.succeed(released, undefined), message)
+                    }
+                    return wire.method === "Page.javascriptDialogOpening"
+                      ? Effect.as(Deferred.succeed(opened, undefined), message)
+                      : Effect.succeed(message)
+                  }))
+                },
+                { sink, ownership: "launched" }
+              )
             }))
             yield* Effect.gen(function*() {
               const page = yield* Browser.newPage()
@@ -1401,30 +1411,33 @@ describe("Chromium adapter, CDP only", () => {
             let pressAcknowledged = false
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
               const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
-              return yield* CdpAdapter.connect({
-                ...transport,
-                send: Effect.fnUntraced(function*(message: string) {
-                  const wire = JSON.parse(message)
-                  if (wire.method === "Input.dispatchMouseEvent") {
-                    if (sent.length === 0) {
-                      yield* Deferred.succeed(entered, undefined)
-                      yield* Deferred.await(proceed)
+              return yield* CdpAdapter.connect(
+                {
+                  ...transport,
+                  send: Effect.fnUntraced(function*(message: string) {
+                    const wire = JSON.parse(message)
+                    if (wire.method === "Input.dispatchMouseEvent") {
+                      if (sent.length === 0) {
+                        yield* Deferred.succeed(entered, undefined)
+                        yield* Deferred.await(proceed)
+                      }
+                      if (wire.params.type === "mousePressed") pressId = wire.id
+                      if (wire.params.type === "mouseReleased") assert.isTrue(pressAcknowledged)
+                      ids.add(wire.id)
+                      sent.push(wire.params.type)
                     }
-                    if (wire.params.type === "mousePressed") pressId = wire.id
-                    if (wire.params.type === "mouseReleased") assert.isTrue(pressAcknowledged)
-                    ids.add(wire.id)
-                    sent.push(wire.params.type)
-                  }
-                  yield* transport.send(message)
-                  if (sent.length === 2) yield* Deferred.succeed(allSent, undefined)
-                }),
-                messages: transport.messages.pipe(Stream.mapEffect(Effect.fnUntraced(function*(message) {
-                  const wire = JSON.parse(message)
-                  if (ids.has(wire.id)) yield* Deferred.await(allSent)
-                  if (wire.id === pressId && pressId !== undefined) pressAcknowledged = true
-                  return message
-                })))
-              }, { sink, ownership: "launched" })
+                    yield* transport.send(message)
+                    if (sent.length === 2) yield* Deferred.succeed(allSent, undefined)
+                  }),
+                  messages: transport.messages.pipe(Stream.mapEffect(Effect.fnUntraced(function*(message) {
+                    const wire = JSON.parse(message)
+                    if (ids.has(wire.id)) yield* Deferred.await(allSent)
+                    if (wire.id === pressId && pressId !== undefined) pressAcknowledged = true
+                    return message
+                  })))
+                },
+                { sink, ownership: "launched" }
+              )
             }))
             yield* Effect.gen(function*() {
               const page = yield* Browser.newPage()
@@ -1458,23 +1471,26 @@ describe("Chromium adapter, CDP only", () => {
             let check = false
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
               const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
-              return yield* CdpAdapter.connect({
-                ...transport,
-                send: (message) =>
-                  Effect.suspend(() => {
-                    const wire = JSON.parse(message)
-                    if (wire.method === "Input.setInterceptDrags") interceptionEnabled = wire.params.enabled
-                    if (check && wire.method === "Input.dispatchMouseEvent") {
-                      assert.strictEqual(pending.size, 0)
-                      pending.add(wire.id)
-                    }
-                    return transport.send(message)
-                  }),
-                messages: transport.messages.pipe(Stream.map((message) => {
-                  pending.delete(JSON.parse(message).id)
-                  return message
-                }))
-              }, { sink, ownership: "launched" })
+              return yield* CdpAdapter.connect(
+                {
+                  ...transport,
+                  send: (message) =>
+                    Effect.suspend(() => {
+                      const wire = JSON.parse(message)
+                      if (wire.method === "Input.setInterceptDrags") interceptionEnabled = wire.params.enabled
+                      if (check && wire.method === "Input.dispatchMouseEvent") {
+                        assert.strictEqual(pending.size, 0)
+                        pending.add(wire.id)
+                      }
+                      return transport.send(message)
+                    }),
+                  messages: transport.messages.pipe(Stream.map((message) => {
+                    pending.delete(JSON.parse(message).id)
+                    return message
+                  }))
+                },
+                { sink, ownership: "launched" }
+              )
             }))
             yield* Effect.gen(function*() {
               const page = yield* Browser.newPage()
@@ -1500,15 +1516,18 @@ describe("Chromium adapter, CDP only", () => {
             const sent: Array<string> = []
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
               const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
-              return yield* CdpAdapter.connect({
-                ...transport,
-                send: (message) =>
-                  Effect.suspend(() => {
-                    const wire = JSON.parse(message)
-                    if (wire.method === "Input.dispatchMouseEvent") sent.push(wire.params.type)
-                    return transport.send(message)
-                  })
-              }, { sink, ownership: "launched" })
+              return yield* CdpAdapter.connect(
+                {
+                  ...transport,
+                  send: (message) =>
+                    Effect.suspend(() => {
+                      const wire = JSON.parse(message)
+                      if (wire.method === "Input.dispatchMouseEvent") sent.push(wire.params.type)
+                      return transport.send(message)
+                    })
+                },
+                { sink, ownership: "launched" }
+              )
             }))
             yield* Effect.gen(function*() {
               const page = yield* Browser.newPage()
@@ -1563,18 +1582,23 @@ describe("Chromium adapter, CDP only", () => {
             let rejected = false
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
               const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
-              return yield* CdpAdapter.connect({
-                ...transport,
-                send: Effect.fnUntraced(function*(message: string) {
-                  const wire = JSON.parse(message)
-                  if (!rejected && wire.method === "Input.dispatchMouseEvent" && wire.params.type === "mouseReleased") {
-                    rejected = true
-                    wire.params.type = "invalid-release-type"
-                    return yield* transport.send(JSON.stringify(wire))
-                  }
-                  yield* transport.send(message)
-                })
-              }, { sink, ownership: "launched" })
+              return yield* CdpAdapter.connect(
+                {
+                  ...transport,
+                  send: Effect.fnUntraced(function*(message: string) {
+                    const wire = JSON.parse(message)
+                    if (
+                      !rejected && wire.method === "Input.dispatchMouseEvent" && wire.params.type === "mouseReleased"
+                    ) {
+                      rejected = true
+                      wire.params.type = "invalid-release-type"
+                      return yield* transport.send(JSON.stringify(wire))
+                    }
+                    yield* transport.send(message)
+                  })
+                },
+                { sink, ownership: "launched" }
+              )
             }))
             yield* Effect.gen(function*() {
               const page = yield* Browser.newPage()
@@ -1636,23 +1660,28 @@ describe("Chromium adapter, CDP only", () => {
       const recordingDrags = (order: Array<string>) =>
         BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
           const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
-          return yield* CdpAdapter.connect({
-            ...transport,
-            send: (message) =>
-              Effect.suspend(() => {
-                const wire = JSON.parse(message)
-                if (wire.method === "Input.dispatchMouseEvent") order.push(`mouse ${wire.params.type}`)
-                else if (wire.method === "Input.dispatchDragEvent") order.push(`drag ${wire.params.type}`)
-                else if (wire.method === "Input.setInterceptDrags") {
-                  order.push(`setInterceptDrags ${wire.params.enabled}`)
+          return yield* CdpAdapter.connect(
+            {
+              ...transport,
+              send: (message) =>
+                Effect.suspend(() => {
+                  const wire = JSON.parse(message)
+                  if (wire.method === "Input.dispatchMouseEvent") order.push(`mouse ${wire.params.type}`)
+                  else if (wire.method === "Input.dispatchDragEvent") order.push(`drag ${wire.params.type}`)
+                  else if (wire.method === "Input.setInterceptDrags") {
+                    order.push(`setInterceptDrags ${wire.params.enabled}`)
+                  }
+                  return transport.send(message)
+                }),
+              messages: transport.messages.pipe(Stream.map((message) => {
+                if (message.includes("\"Input.dragIntercepted\"")) {
+                  order.push("dragIntercepted")
                 }
-                return transport.send(message)
-              }),
-            messages: transport.messages.pipe(Stream.map((message) => {
-              if (message.includes("\"Input.dragIntercepted\"")) order.push("dragIntercepted")
-              return message
-            }))
-          }, { sink, ownership: "launched" })
+                return message
+              }))
+            },
+            { sink, ownership: "launched" }
+          )
         }))
       const dragFixture =
         `<script>window.log=''</script><div id="source" draggable="true" ondragstart="log+='1'" style="position:absolute;left:10px;top:10px;width:60px;height:60px;background:red">Source</div><div id="target" ondragenter="log+='2'" ondragover="event.preventDefault();log+='3'" ondrop="event.preventDefault();log+='4'" style="position:absolute;left:300px;top:10px;width:60px;height:60px;background:gray">Target</div>`
@@ -1671,50 +1700,53 @@ describe("Chromium adapter, CDP only", () => {
               `<script>window.log=''</script><span id="source" style="position:absolute;left:10px;top:10px;font:20px sans-serif">Source</span><script>const source=document.getElementById('source');source.addEventListener('dragstart',()=>log+='1');const range=document.createRange();range.selectNodeContents(source);const sel=getSelection();sel.removeAllRanges();sel.addRange(range)</script><div id="target" ondragenter="log+='2'" ondragover="event.preventDefault();log+='3'" ondrop="event.preventDefault();log+='4'" style="position:absolute;left:300px;top:10px;width:60px;height:60px;background:gray">Target</div>`
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
               const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
-              return yield* CdpAdapter.connect({
-                ...transport,
-                send: Effect.fnUntraced(function*(message: string) {
-                  const wire = JSON.parse(message)
-                  if (wire.method === "DOM.resolveNode") {
-                    resolveCommandId = wire.id
-                  }
-                  if (wire.method === "DOM.describeNode" && wire.params.pierce === true) {
-                    describeObject = wire.params.objectId
-                  }
-                  if (
-                    wire.method === "Runtime.releaseObject" &&
-                    (wire.params.objectId === resolveObject || wire.params.objectId === describeObject)
-                  ) {
-                    droppedReleaseIds.add(wire.id)
-                    releasedObjects.add(wire.params.objectId)
-                  }
-                  // Keep the native dragTo gesture inside its existing deadline.
-                  if (
-                    wire.method === "Input.dispatchMouseEvent" &&
-                    wire.params.type === "mouseMoved" && wire.params.buttons === 1
-                  ) {
-                    yield* holdForSelectedTextDrag
-                  }
-                  yield* transport.send(message)
-                }),
-                messages: transport.messages.pipe(
-                  Stream.tap((message) =>
-                    Effect.sync(() => {
-                      const wire = JSON.parse(message)
-                      if (
-                        resolveCommandId !== undefined && wire.id === resolveCommandId &&
-                        wire.result?.object?.objectId !== undefined
-                      ) {
-                        resolveObject = wire.result.object.objectId
-                      }
-                    })
-                  ),
-                  Stream.filter((message) => {
+              return yield* CdpAdapter.connect(
+                {
+                  ...transport,
+                  send: Effect.fnUntraced(function*(message: string) {
                     const wire = JSON.parse(message)
-                    return !droppedReleaseIds.has(wire.id)
-                  })
-                )
-              }, { sink, ownership: "launched" })
+                    if (wire.method === "DOM.resolveNode") {
+                      resolveCommandId = wire.id
+                    }
+                    if (wire.method === "DOM.describeNode" && wire.params.pierce === true) {
+                      describeObject = wire.params.objectId
+                    }
+                    if (
+                      wire.method === "Runtime.releaseObject" &&
+                      (wire.params.objectId === resolveObject || wire.params.objectId === describeObject)
+                    ) {
+                      droppedReleaseIds.add(wire.id)
+                      releasedObjects.add(wire.params.objectId)
+                    }
+                    // Keep the native dragTo gesture inside its existing deadline.
+                    if (
+                      wire.method === "Input.dispatchMouseEvent" &&
+                      wire.params.type === "mouseMoved" && wire.params.buttons === 1
+                    ) {
+                      yield* holdForSelectedTextDrag
+                    }
+                    yield* transport.send(message)
+                  }),
+                  messages: transport.messages.pipe(
+                    Stream.tap((message) =>
+                      Effect.sync(() => {
+                        const wire = JSON.parse(message)
+                        if (
+                          resolveCommandId !== undefined && wire.id === resolveCommandId &&
+                          wire.result?.object?.objectId !== undefined
+                        ) {
+                          resolveObject = wire.result.object.objectId
+                        }
+                      })
+                    ),
+                    Stream.filter((message) => {
+                      const wire = JSON.parse(message)
+                      return !droppedReleaseIds.has(wire.id)
+                    })
+                  )
+                },
+                { sink, ownership: "launched" }
+              )
             }))
             yield* Effect.gen(function*() {
               const page = yield* Browser.newPage()
@@ -1998,29 +2030,32 @@ describe("Chromium adapter, CDP only", () => {
               let announcement: string | undefined
               let released = false
               // Deliver Chromium's real announcement only once the release is written.
-              return yield* CdpAdapter.connect({
-                ...transport,
-                send: (message) =>
-                  Effect.suspend(() => {
-                    const wire = JSON.parse(message)
-                    if (wire.method === "Input.dispatchMouseEvent" && wire.params.type === "mouseReleased") {
-                      released = true
+              return yield* CdpAdapter.connect(
+                {
+                  ...transport,
+                  send: (message) =>
+                    Effect.suspend(() => {
+                      const wire = JSON.parse(message)
+                      if (wire.method === "Input.dispatchMouseEvent" && wire.params.type === "mouseReleased") {
+                        released = true
+                      }
+                      return transport.send(message)
+                    }),
+                  messages: transport.messages.pipe(Stream.flatMap((message) => {
+                    if (!released && JSON.parse(message).method === "Input.dragIntercepted") {
+                      announcement = message
+                      return Stream.empty
                     }
-                    return transport.send(message)
-                  }),
-                messages: transport.messages.pipe(Stream.flatMap((message) => {
-                  if (!released && JSON.parse(message).method === "Input.dragIntercepted") {
-                    announcement = message
-                    return Stream.empty
-                  }
-                  if (released && announcement !== undefined) {
-                    const late = announcement
-                    announcement = undefined
-                    return Stream.make(late, message)
-                  }
-                  return Stream.succeed(message)
-                }))
-              }, { sink, ownership: "launched" })
+                    if (released && announcement !== undefined) {
+                      const late = announcement
+                      announcement = undefined
+                      return Stream.make(late, message)
+                    }
+                    return Stream.succeed(message)
+                  }))
+                },
+                { sink, ownership: "launched" }
+              )
             }))
             yield* Effect.gen(function*() {
               const page = yield* Browser.newPage()
@@ -2231,26 +2266,29 @@ describe("Chromium adapter, CDP only", () => {
                 }),
                 Effect.forkScoped
               )
-              return yield* CdpAdapter.connect({
-                ...transport,
-                send: (message) =>
-                  Effect.suspend(() => {
-                    const wire = JSON.parse(message)
-                    if (wire.method === "Input.dispatchMouseEvent") {
-                      order.push(`mouse ${wire.params.type}`)
-                      if (wire.params.type === "mouseReleased") {
-                        return transport.send(message).pipe(
-                          Effect.tap(() => Deferred.succeed(releaseDrag, undefined))
-                        )
+              return yield* CdpAdapter.connect(
+                {
+                  ...transport,
+                  send: (message) =>
+                    Effect.suspend(() => {
+                      const wire = JSON.parse(message)
+                      if (wire.method === "Input.dispatchMouseEvent") {
+                        order.push(`mouse ${wire.params.type}`)
+                        if (wire.params.type === "mouseReleased") {
+                          return transport.send(message).pipe(
+                            Effect.tap(() => Deferred.succeed(releaseDrag, undefined))
+                          )
+                        }
+                      } else if (wire.method === "Input.dispatchDragEvent") order.push(`drag ${wire.params.type}`)
+                      else if (wire.method === "Input.setInterceptDrags") {
+                        order.push(`setInterceptDrags ${wire.params.enabled}`)
                       }
-                    } else if (wire.method === "Input.dispatchDragEvent") order.push(`drag ${wire.params.type}`)
-                    else if (wire.method === "Input.setInterceptDrags") {
-                      order.push(`setInterceptDrags ${wire.params.enabled}`)
-                    }
-                    return transport.send(message)
-                  }),
-                messages: Stream.fromQueue(inbox)
-              }, { sink, ownership: "launched" })
+                      return transport.send(message)
+                    }),
+                  messages: Stream.fromQueue(inbox)
+                },
+                { sink, ownership: "launched" }
+              )
             }))
             const fixture =
               `<script>window.log=''</script><div id="host" style="position:absolute;left:10px;top:10px;width:60px;height:60px"></div><script>host.attachShadow({mode:'closed'}).innerHTML=\`<div id="source" draggable="true" ondragstart="window.log+='1'" style="width:60px;height:60px;background:red">Source</div>\`</script><div id="target" ondragenter="log+='2'" ondragover="event.preventDefault();log+='3'" ondrop="event.preventDefault();log+='4'" style="position:absolute;left:300px;top:10px;width:60px;height:60px;background:gray">Target</div>`
@@ -2655,27 +2693,30 @@ describe("Chromium adapter, CDP only", () => {
                   startupWindow: true,
                   executablePath: executable
                 })
-                return yield* CdpAdapter.connect({
-                  ...transport,
-                  send: (message) =>
-                    Effect.suspend(() => {
-                      const wire = JSON.parse(message)
-                      if (wire.method === "Input.dispatchMouseEvent") {
-                        assert.strictEqual(
-                          pending.size,
-                          0,
-                          "the preceding input must be acknowledged before the next send"
-                        )
-                        pending.add(wire.id)
-                        sent.push(wire.params.type)
-                      }
-                      return transport.send(message)
-                    }),
-                  messages: transport.messages.pipe(Stream.map((message) => {
-                    pending.delete(JSON.parse(message).id)
-                    return message
-                  }))
-                }, { sink, ownership: "launched" })
+                return yield* CdpAdapter.connect(
+                  {
+                    ...transport,
+                    send: (message) =>
+                      Effect.suspend(() => {
+                        const wire = JSON.parse(message)
+                        if (wire.method === "Input.dispatchMouseEvent") {
+                          assert.strictEqual(
+                            pending.size,
+                            0,
+                            "the preceding input must be acknowledged before the next send"
+                          )
+                          pending.add(wire.id)
+                          sent.push(wire.params.type)
+                        }
+                        return transport.send(message)
+                      }),
+                    messages: transport.messages.pipe(Stream.map((message) => {
+                      pending.delete(JSON.parse(message).id)
+                      return message
+                    }))
+                  },
+                  { sink, ownership: "launched" }
+                )
               }))
               yield* Effect.gen(function*() {
                 const page = yield* Browser.newPage()
@@ -2727,31 +2768,34 @@ describe("Chromium adapter, CDP only", () => {
             const sent: Array<string> = []
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
               const { transport } = yield* ChromiumLauncher.launch({ startupWindow: true, executablePath: executable })
-              return yield* CdpAdapter.connect({
-                ...transport,
-                send: Effect.fnUntraced(function*(message: string) {
-                  const wire = JSON.parse(message)
-                  if (wire.method === "Input.dispatchMouseEvent") {
-                    sent.push(wire.params.type)
-                    if (wire.params.type === "mousePressed" && pressId === undefined) pressId = wire.id
-                    if (wire.params.type === "mouseReleased" && cleanupId === undefined) cleanupId = wire.id
-                  }
-                  yield* transport.send(message)
-                }),
-                messages: transport.messages.pipe(
-                  Stream.tap((message) => {
+              return yield* CdpAdapter.connect(
+                {
+                  ...transport,
+                  send: Effect.fnUntraced(function*(message: string) {
                     const wire = JSON.parse(message)
-                    return wire.id === cleanupId && cleanupId !== undefined
-                      ? Deferred.succeed(cleanupSent, undefined)
-                      : Effect.void
+                    if (wire.method === "Input.dispatchMouseEvent") {
+                      sent.push(wire.params.type)
+                      if (wire.params.type === "mousePressed" && pressId === undefined) pressId = wire.id
+                      if (wire.params.type === "mouseReleased" && cleanupId === undefined) cleanupId = wire.id
+                    }
+                    yield* transport.send(message)
                   }),
-                  Stream.filter((message) => {
-                    const wire = JSON.parse(message)
-                    return (pressId === undefined || wire.id !== pressId) &&
-                      (cleanupId === undefined || wire.id !== cleanupId)
-                  })
-                )
-              }, { sink, ownership: "launched" })
+                  messages: transport.messages.pipe(
+                    Stream.tap((message) => {
+                      const wire = JSON.parse(message)
+                      return wire.id === cleanupId && cleanupId !== undefined
+                        ? Deferred.succeed(cleanupSent, undefined)
+                        : Effect.void
+                    }),
+                    Stream.filter((message) => {
+                      const wire = JSON.parse(message)
+                      return (pressId === undefined || wire.id !== pressId) &&
+                        (cleanupId === undefined || wire.id !== cleanupId)
+                    })
+                  )
+                },
+                { sink, ownership: "launched" }
+              )
             }))
             yield* Effect.gen(function*() {
               const page = yield* Browser.newPage()
@@ -2803,47 +2847,50 @@ describe("Chromium adapter, CDP only", () => {
                   startupWindow: true,
                   executablePath: executable
                 })
-                return yield* CdpAdapter.connect({
-                  ...transport,
-                  send: Effect.fnUntraced(function*(message: string) {
-                    const wire = JSON.parse(message)
-                    if (wire.method === "Input.dispatchMouseEvent") {
-                      sent.push(wire.params.type)
-                      if (wire.params.type === "mousePressed" && pressId === undefined) pressId = wire.id
-                      if (wire.params.type === "mouseReleased" && cleanupId === undefined) {
-                        cleanupId = wire.id
-                        // Chromium rejects this command without delivering the mouse release.
-                        wire.params.type = "invalid-release-type"
-                        return yield* transport.send(JSON.stringify(wire))
+                return yield* CdpAdapter.connect(
+                  {
+                    ...transport,
+                    send: Effect.fnUntraced(function*(message: string) {
+                      const wire = JSON.parse(message)
+                      if (wire.method === "Input.dispatchMouseEvent") {
+                        sent.push(wire.params.type)
+                        if (wire.params.type === "mousePressed" && pressId === undefined) pressId = wire.id
+                        if (wire.params.type === "mouseReleased" && cleanupId === undefined) {
+                          cleanupId = wire.id
+                          // Chromium rejects this command without delivering the mouse release.
+                          wire.params.type = "invalid-release-type"
+                          return yield* transport.send(JSON.stringify(wire))
+                        }
                       }
-                    }
-                    yield* transport.send(message)
-                  }),
-                  messages: transport.messages.pipe(
-                    Stream.map((message) => {
-                      const wire = JSON.parse(message)
-                      if (wire.id === cleanupId && cleanupId !== undefined) cleanupRejected = wire.error !== undefined
-                      // The press reached the page, but its acknowledgment is replaced with a rejection.
-                      return failure !== "normal" && wire.id === pressId && pressId !== undefined
-                        ? JSON.stringify({
-                          id: wire.id,
-                          sessionId: wire.sessionId,
-                          error: { code: -32000, message: "test rejection after press" }
-                        })
-                        : message
+                      yield* transport.send(message)
                     }),
-                    Stream.tap((message) => {
-                      const wire = JSON.parse(message)
-                      return wire.id === cleanupId && cleanupId !== undefined
-                        ? Deferred.succeed(rejected, undefined)
-                        : Effect.void
-                    }),
-                    Stream.filter((message) =>
-                      (failure !== "unanswered cleanup" && failure !== "page closed") || cleanupId === undefined ||
-                      JSON.parse(message).id !== cleanupId
+                    messages: transport.messages.pipe(
+                      Stream.map((message) => {
+                        const wire = JSON.parse(message)
+                        if (wire.id === cleanupId && cleanupId !== undefined) cleanupRejected = wire.error !== undefined
+                        // The press reached the page, but its acknowledgment is replaced with a rejection.
+                        return failure !== "normal" && wire.id === pressId && pressId !== undefined
+                          ? JSON.stringify({
+                            id: wire.id,
+                            sessionId: wire.sessionId,
+                            error: { code: -32000, message: "test rejection after press" }
+                          })
+                          : message
+                      }),
+                      Stream.tap((message) => {
+                        const wire = JSON.parse(message)
+                        return wire.id === cleanupId && cleanupId !== undefined
+                          ? Deferred.succeed(rejected, undefined)
+                          : Effect.void
+                      }),
+                      Stream.filter((message) =>
+                        (failure !== "unanswered cleanup" && failure !== "page closed") || cleanupId === undefined ||
+                        JSON.parse(message).id !== cleanupId
+                      )
                     )
-                  )
-                }, { sink, ownership: "launched" })
+                  },
+                  { sink, ownership: "launched" }
+                )
               }))
               yield* Effect.gen(function*() {
                 const page = yield* Browser.newPage()
@@ -2929,42 +2976,45 @@ describe("Chromium adapter, CDP only", () => {
                   startupWindow: true,
                   executablePath: executable
                 })
-                return yield* CdpAdapter.connect({
-                  ...transport,
-                  send: Effect.fnUntraced(function*(message: string) {
-                    const wire = JSON.parse(message)
-                    if (wire.method === "Input.dispatchMouseEvent") {
-                      if (
-                        wire.params.type === (stop.startsWith("release") ? "mouseReleased" : "mousePressed") &&
-                        pendingId === undefined
-                      ) pendingId = wire.id
-                      sent.push(wire.params.type)
-                    }
-                    yield* transport.send(message)
-                  }),
-                  // Observe that Chromium answered before withholding the selected reply. In the release cases,
-                  // the page has already received mouseup; cancellation must not dispatch another one.
-                  messages: transport.messages.pipe(
-                    Stream.tap((message) =>
-                      pendingId !== undefined && JSON.parse(message).id === pendingId
-                        ? Deferred.succeed(blocked, undefined)
-                        : Effect.void
-                    ),
-                    Stream.filter((message) =>
-                      stop === "rejected" || pendingId === undefined || JSON.parse(message).id !== pendingId
-                    ),
-                    Stream.map((message) => {
+                return yield* CdpAdapter.connect(
+                  {
+                    ...transport,
+                    send: Effect.fnUntraced(function*(message: string) {
                       const wire = JSON.parse(message)
-                      return wire.id === pendingId && pendingId !== undefined
-                        ? JSON.stringify({
-                          id: wire.id,
-                          sessionId: wire.sessionId,
-                          error: { code: -32000, message: "test rejection after press" }
-                        })
-                        : message
-                    })
-                  )
-                }, { sink, ownership: "launched" })
+                      if (wire.method === "Input.dispatchMouseEvent") {
+                        if (
+                          wire.params.type === (stop.startsWith("release") ? "mouseReleased" : "mousePressed") &&
+                          pendingId === undefined
+                        ) pendingId = wire.id
+                        sent.push(wire.params.type)
+                      }
+                      yield* transport.send(message)
+                    }),
+                    // Observe that Chromium answered before withholding the selected reply. In the release cases,
+                    // the page has already received mouseup; cancellation must not dispatch another one.
+                    messages: transport.messages.pipe(
+                      Stream.tap((message) =>
+                        pendingId !== undefined && JSON.parse(message).id === pendingId
+                          ? Deferred.succeed(blocked, undefined)
+                          : Effect.void
+                      ),
+                      Stream.filter((message) =>
+                        stop === "rejected" || pendingId === undefined || JSON.parse(message).id !== pendingId
+                      ),
+                      Stream.map((message) => {
+                        const wire = JSON.parse(message)
+                        return wire.id === pendingId && pendingId !== undefined
+                          ? JSON.stringify({
+                            id: wire.id,
+                            sessionId: wire.sessionId,
+                            error: { code: -32000, message: "test rejection after press" }
+                          })
+                          : message
+                      })
+                    )
+                  },
+                  { sink, ownership: "launched" }
+                )
               }))
               yield* Effect.gen(function*() {
                 const page = yield* Browser.newPage()
@@ -3441,23 +3491,26 @@ describe("Chromium adapter, CDP only", () => {
             const { port, browserPath } = yield* DevToolsActivePort.read(launched.userDataDir)
             const other = yield* CdpConnection.make(yield* Transport.webSocket(`ws://127.0.0.1:${port}${browserPath}`))
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
-              return yield* CdpAdapter.connect({
-                ...transport,
-                messages: transport.messages.pipe(Stream.tap((message) => {
-                  const wire = JSON.parse(message)
-                  return wire.method === "Inspector.targetCrashed"
-                    ? Deferred.succeed(crashed, wire.sessionId)
-                    : Effect.void
-                })),
-                send: Effect.fnUntraced(function*(message: string) {
-                  const wire = JSON.parse(message)
-                  yield* transport.send(message)
-                  if (evaluating && wire.method === "Runtime.callFunctionOn") {
-                    evaluationSession = wire.sessionId
-                    yield* Deferred.succeed(dispatched, undefined)
-                  }
-                })
-              }, { sink, ownership: "launched" })
+              return yield* CdpAdapter.connect(
+                {
+                  ...transport,
+                  messages: transport.messages.pipe(Stream.tap((message) => {
+                    const wire = JSON.parse(message)
+                    return wire.method === "Inspector.targetCrashed"
+                      ? Deferred.succeed(crashed, wire.sessionId)
+                      : Effect.void
+                  })),
+                  send: Effect.fnUntraced(function*(message: string) {
+                    const wire = JSON.parse(message)
+                    yield* transport.send(message)
+                    if (evaluating && wire.method === "Runtime.callFunctionOn") {
+                      evaluationSession = wire.sessionId
+                      yield* Deferred.succeed(dispatched, undefined)
+                    }
+                  })
+                },
+                { sink, ownership: "launched" }
+              )
             }))
             yield* Effect.gen(function*() {
               const page = yield* Browser.newPage()

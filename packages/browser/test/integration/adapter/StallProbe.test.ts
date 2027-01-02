@@ -3,16 +3,16 @@
  * one that answers and then stops, a real Chromium stopped that way among them, and nothing for one that keeps answering
  * the probe.
  */
-import { spawn } from "node:child_process"
 import type { ChildProcess } from "node:child_process"
+import { spawn } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import * as path from "node:path"
 import type { Writable } from "node:stream"
 import { afterEach, assert, describe, it } from "vitest"
 import { chromium } from "../browsers.ts"
-import { limits, settings } from "../stallProbe.ts"
 import type { Capture } from "../stallProbe.ts"
+import { limits, settings } from "../stallProbe.ts"
 
 const thresholdMs = 500
 
