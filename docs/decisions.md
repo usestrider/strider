@@ -897,8 +897,8 @@ about session history.
 A load that started before a command was written is never that command's, by Firefox's stamp on its start: events can
 be read after the command was sent though they happened before it. Only a launched browser's clock is this machine's,
 so a connected one's is bounded by the smallest receipt time minus stamp seen, and a reply naming a load with an
-identity of its own ends the command as that load does, so a clock that
-makes the command's own load look earlier costs time, not a wrong page.
+identity of its own ends the command as that load does, so a clock that makes the command's own load look
+earlier costs time, not a wrong page.
 Rejected: taking the first start at the URL and moving the command later, by when the earlier load's requests and
 outcome are already recorded as the command's; waiting for the reply on every command, which on Linux adds about 40 ms
 to each `goto` and `reload`; telling a waiting command's start by its URL alone; reading every commit with no start as

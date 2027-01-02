@@ -22978,8 +22978,6 @@ describe("BidiAdapter state: which load a navigate command takes", () => {
       assert.deepStrictEqual(t.page.expected.list.map((expected) => expected.id), [second])
     }))
 
-  // Firefox can drop the command's load for an earlier load's document, and label that document's events with the
-  // identity it gave the command, which it never starts
   // The page's load starts between the command's send and Firefox handling it, and Firefox's start of the command's
   // load looks like a restart of it until that load sends a document request of its own
   it.effect("gives a command to a second document request's load after it looked like a restart", () =>
@@ -23053,6 +23051,8 @@ describe("BidiAdapter state: which load a navigate command takes", () => {
       t.ownDocument("B")
     }))
 
+  // Firefox can drop the command's load for an earlier load's document, and label that document's events with the
+  // identity it gave the command, which it never starts
   for (const reply of ["before", "after"] as const) {
     it.effect(`supersedes a reload Firefox drops for the page's document, its reply read ${reply} the load`, () =>
       Effect.gen(function*() {
