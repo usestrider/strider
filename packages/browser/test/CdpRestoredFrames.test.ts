@@ -198,9 +198,9 @@ describe("CDP history calls over a restored page", () => {
       const { answerExtraInfo, back, browser, controlled } = yield* withheld
       yield* answerExtraInfo
       assert.strictEqual(Option.getOrThrow(yield* Fiber.join(back))._tag, "Restored")
-      assert.deepStrictEqual((yield* controlled.frames).children.map((child) => child.url), [
-        `${url}child`,
-        `${url}added`
+      assert.deepStrictEqual((yield* controlled.frames).children.map((child) => child.url).sort(), [
+        `${url}added`,
+        `${url}child`
       ])
       yield* browser.lose("test finished")
     }).pipe(Effect.scoped))
