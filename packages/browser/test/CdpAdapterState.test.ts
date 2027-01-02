@@ -27054,9 +27054,9 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       h.emit("Target.attachedToTarget", { sessionId: "late-W", waitingForDebugger: false, targetInfo: info }).pipe(
         Effect.andThen(h.settle)
       )
-    const warning = (h: Harness) => {
+    const warning = (h: Harness, worker = "W") => {
       const page = h.facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.page] : [])[0]!
-      return `The worker W of the restored page ${page} hasn't started. Chromium can leave a worker that was ` +
+      return `The worker ${worker} of the restored page ${page} hasn't started. Chromium can leave a worker that was ` +
         "starting as its page was left stuck; if its script isn't still loading, reloading the page starts it again."
     }
 
@@ -27088,6 +27088,36 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           yield* restorePage(h)
           yield* pass(5_000)
           assert.deepStrictEqual(h.warnings, [warning(h)])
+        })
+      ))
+
+    it.live("is warned about where another worker started it", () =>
+      timed((h, pass) =>
+        Effect.gen(function*() {
+          // The worker that starts it attaches, and is detached as the page is left
+          yield* started(h)
+          yield* attach(h)
+          yield* h.announce({ ...info, targetId: "nested", parentId: "W" } as { readonly targetId: string })
+          yield* h.settle
+          yield* h.emit("Target.detachedFromTarget", { sessionId: "late-W", targetId: "W" })
+          yield* leavePage(h)
+          yield* restorePage(h)
+          yield* pass(5_000)
+          assert.deepStrictEqual(h.warnings, [warning(h, "nested")])
+        })
+      ))
+
+    it.live("is warned about in a cross-site iframe", () =>
+      timed((h, pass) =>
+        Effect.gen(function*() {
+          yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+          yield* h.attachIframe("child", "T1")
+          yield* h.settle
+          yield* started(h, "child")
+          yield* leave(h)
+          yield* goBack(h)
+          yield* pass(5_000)
+          assert.deepStrictEqual(h.warnings.filter((text) => text.includes("hasn't started")), [warning(h)])
         })
       ))
 
