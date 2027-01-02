@@ -1441,8 +1441,8 @@ export const response = (
  * **Gotchas**
  *
  * On Chromium, the end of a request from a page's own dedicated worker isn't reported if the server answers while
- * the page is in the back/forward cache. Nor may the end of a cross-site iframe's own request, as opposed to its
- * worker's, if the server answers just as its page is left, before the iframe's `pagehide` has run.
+ * the page is in the back/forward cache. The end of a cross-site iframe's own request (not its worker's) may not be
+ * reported either, if the server answers just as the page is left, before the iframe's `pagehide` has run.
  *
  * **Example** (Waiting for a download request to finish loading)
  *
