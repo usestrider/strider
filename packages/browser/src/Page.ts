@@ -1947,7 +1947,7 @@ export interface Page extends ReadonlyPage {
    * and one removed no longer does. Restored by a history traversal of Strider's, it catches up before that returns,
    * though the traversal can return first while a dialog is open or as the page is left again. After the page calls
    * `history.back()`, Chromium catches up soon after the restore, and on Firefox and stock WebKit the routes apply
-   * from the start, except in Firefox's iframes (below).
+   * from the start, except for what Firefox's iframes request in `pageshow` (below).
    *
    * **Gotchas**
    *
@@ -1985,8 +1985,7 @@ export interface Page extends ReadonlyPage {
    * open, the page has caught up.
    *
    * On Firefox, a restored page's iframes can miss the page's routes, kept or added: what they request in `pageshow`
-   * goes to the network, and after the page calls `history.back()`, so does what they request later. A route on the
-   * context takes these requests.
+   * goes to the network. A route on the context takes these requests.
    *
    * A request sent from a `pagehide` handler, such as an analytics beacon, can go past the routes. In every browser
    * they miss the ones sent as the page closes. On Chromium, such requests from a cross-site iframe can bypass routes

@@ -170,7 +170,7 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
           yield* removed.remove
           yield* dropped.remove
           yield* page.route("**/added", fulfilling("added"))
-          yield* page.routeWebSocket("**/ws-added", answering("added"), consent)
+          const added = yield* page.routeWebSocket("**/ws-added", answering("added"), consent)
           yield* back(page)
           for (const [path, expected] of [["/added", "added, added"], ["/removed", "server, server"]]) {
             assert.deepStrictEqual(yield* inEach(askHttp, path!), [expected, expected, expected], path)
@@ -184,6 +184,21 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
           ) {
             const got = yield* inEach(ask, path!)
             assert.deepStrictEqual(got, [expected, expected, expected], path)
+          }
+          // Again, restored by the page's own `history.back()`
+          yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+          yield* added.remove
+          yield* page.routeWebSocket("**/ws-later", answering("later"), consent)
+          yield* page.route("**/later", fulfilling("later"))
+          yield* backFromPage(page)
+          for (const [path, expected] of [["/ws-added", "got ping"], ["/ws-later", "got later"]]) {
+            const got = yield* inEach(ask, path!)
+            assert.deepStrictEqual(got, [expected, expected, expected], path)
+          }
+          // Chromium's HTTP routes catch up only some time after the restore
+          if (name === "Firefox") {
+            const expected = "later, later"
+            assert.deepStrictEqual(yield* inEach(askHttp, "/later"), [expected, expected, expected])
           }
         }).pipe(Effect.scoped))
 
