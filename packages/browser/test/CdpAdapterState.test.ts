@@ -27040,14 +27040,16 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         Effect.andThen(h.settle)
       )
     /** Runs on a browser clock that only `pass` moves. */
-    const timed = <A, E>(
-      test: (h: Harness, pass: (millis: number) => Effect.Effect<void>) => Effect.Effect<A, E, Scope.Scope>
-    ) =>
-      Effect.gen(function*() {
+    const timed = Effect.fnUntraced(
+      function*<A, E>(
+        test: (h: Harness, pass: (millis: number) => Effect.Effect<void>) => Effect.Effect<A, E, Scope.Scope>
+      ) {
         const clock = yield* TestClock.make()
         const h = yield* harness(BrowserClock.fromClock(clock))
         yield* test(h, (millis) => h.settle.pipe(Effect.andThen(clock.adjust(millis)), Effect.andThen(h.settle)))
-      }).pipe(Effect.scoped)
+      },
+      Effect.scoped
+    )
     const attach = (h: Harness) =>
       h.emit("Target.attachedToTarget", { sessionId: "late-W", waitingForDebugger: false, targetInfo: info }).pipe(
         Effect.andThen(h.settle)

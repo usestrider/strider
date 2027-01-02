@@ -3809,3 +3809,11 @@ An object, array, map, or set that a result holds in several places is one JavaS
 ## Chromium's arguments are decoded before the function is called
 
 An evaluation calls the caller's function as it is written. An argument CDP can't carry is decoded by an expression sent in `unserializableValue`, and one holding a handle, which an expression can't name, by a call of its own. The protocol documents that field for primitive values JSON can't hold and promises no more, so a Chromium that stopped evaluating it would refuse these calls. Rejected: wrapping the function in one that decodes, which puts a frame of the library's in every stack taken while it runs and moves the function's columns; a call of its own for every such argument, a round trip more for as little as an `undefined` field; and correcting a thrown Error's stack, which leaves the stacks the page reads and the console reports as they were.
+
+## A worker Chromium leaves stuck is warned about
+
+Chromium can leave a dedicated worker held for good where it started as its page was left, and only a reload of the
+restored page starts it again. Strider logs a warning where such a worker hasn't started 5 seconds after the restore.
+Rejected: reloading the page, which loses its state and sends its requests again, a submitted form's included; not
+holding new workers, which would let their first requests miss routes; and warning as the page is restored, when a
+worker still loading its script looks the same.

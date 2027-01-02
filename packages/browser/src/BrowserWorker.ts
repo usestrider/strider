@@ -12,6 +12,11 @@
  * surviving workers with fresh handles for their existing JavaScript state. A connection made after a page left a
  * document doesn't list that document's workers either.
  *
+ * On Chromium, a dedicated worker that was still starting as its page was left can stay stuck once the page is restored:
+ * it answers nothing, and no handle is reported for it. Strider logs a warning where a restored page's worker hasn't
+ * started 5 seconds after the restore; if its script isn't still loading, reloading the page starts it again. To avoid
+ * this, wait for the worker's first message before leaving the page.
+ *
  * A service worker lives until the browser ends it. Once it is unregistered, or a newer version replaces it, Strider
  * lets go of it, so Chromium can end it and its `closed` gives the reason; one that still controls a page keeps
  * running until that page leaves it, as the Service Workers specification has it. Strider learns this from the

@@ -229,6 +229,19 @@ const hasUnfinishedRequests = (state: State, targetId: string) => {
   return false
 }
 
+/**
+ * The page and document a new worker is under: those of the frame that started it, or of the worker that did. The
+ * document is the page's, which a frame's worker is cached and restored with.
+ */
+const startedIn = (state: State, parent: string | undefined) => {
+  if (parent === undefined) return undefined
+  const worker = state.discovered.get(parent)
+  if (worker?.type === "worker") return worker.startedIn
+  const page = state.frames.get(parent)?.page
+  const loaderId = page === undefined ? undefined : state.navigables.get(page.id)?.document?.loaderId
+  return page === undefined || loaderId === undefined ? undefined : { page: page.id, loaderId }
+}
+
 const attached = (
   state: State,
   parent: TargetEntry | undefined,
@@ -236,10 +249,15 @@ const attached = (
   received: number,
   held?: ProtocolClient.Session
 ) => {
+  const info = params.targetInfo
+  // Before any check of the session: a worker detached again by now was still released by the attach
+  if (info.type === "worker") {
+    const discovered = state.discovered.get(info.targetId)
+    if (discovered !== undefined) discovered.attached = true
+  }
   const key = params.sessionId as string as Protocol.SessionKey
   const session = held ?? state.control.session(key)
   if (session === undefined) return
-  const info = params.targetInfo
   const kind = targetKind(info.type)
   const parentPage = parent?.page
   // A side session the browser session attached to a page or frame already known (`attachSide` in `declare.ts`): no
@@ -2778,9 +2796,13 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     // `parentFrameId` is the frame that started it, which may be no target, so its `parentId` comes first
     .on(Target.targetCreated, ({ targetInfo }, { state }) => {
       if (targetInfo.type !== "worker" && targetInfo.type !== "iframe") return
+      const parent = targetInfo.parentId ?? targetInfo.parentFrameId
       state.discovered.set(targetInfo.targetId, {
         type: targetInfo.type,
-        parent: targetInfo.parentId ?? targetInfo.parentFrameId
+        parent,
+        startedIn: targetInfo.type === "worker" ? startedIn(state, parent) : undefined,
+        attached: false,
+        warned: false
       })
     })
     // Discovery also ends native targets whose sessions ended earlier.

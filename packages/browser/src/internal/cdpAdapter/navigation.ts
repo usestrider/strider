@@ -18,6 +18,7 @@ import * as Reason from "../../Reason.ts"
 import * as L1Target from "../../Target.ts"
 import * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
+import * as BrowserClock from "../browserClock.ts"
 import * as Urls from "../urls.ts"
 import * as Carried from "./carried.ts"
 import { frameMoved, handBackIntercepts } from "./declare.ts"
@@ -93,6 +94,36 @@ const moveTraversal = (state: State, frame: FrameEntry, url: string) => {
   frame.expected.list.push({ ...expected!, url })
 }
 
+/** How long a restored page's worker has to start before it is warned about: one still loading its script hasn't. */
+const workerStartMillis = 5_000
+
+/**
+ * Chromium can lose its report of a worker that started as its page was left, which leaves the worker held for good
+ * once the page is restored. Nothing tells such a worker from one still loading its script, so one of this document
+ * that no session has attached to is warned about only after a wait, if the page still shows the restore.
+ */
+const warnOfUnstartedWorkers = (state: State, document: DocumentEntry): void => {
+  const { frame, restored } = document
+  const page = frame.page.id
+  const unstarted = Array.from(state.discovered).filter(([, { attached, startedIn }]) =>
+    !attached && startedIn?.page === page && startedIn.loaderId === document.loaderId
+  )
+  if (unstarted.length === 0) return
+  const warn = BrowserClock.sleep(workerStartMillis).pipe(Effect.andThen(Effect.suspend(() => {
+    // Another restore of this document waits again
+    if (frame.removed || frame.document !== document || document.restored !== restored) return Effect.void
+    return Effect.forEach(unstarted, ([id, worker]) => {
+      if (state.discovered.get(id) !== worker || worker.attached || worker.warned) return Effect.void
+      worker.warned = true
+      return Effect.logWarning(
+        `The worker ${id} of the restored page ${page} hasn't started. Chromium can leave a worker that was ` +
+          "starting as its page was left stuck; if its script isn't still loading, reloading the page starts it again."
+      )
+    }, { discard: true })
+  })))
+  state.buffer.later(Effect.forkIn(warn, state.cleanupScope))
+}
+
 /**
  * Lists a restored document's frames and then its workers, and beside that sends the page's interception again, which
  * `restored` waits for both of. Chromium gives an interceptor only to the documents the page shows as it is sent, so
@@ -114,6 +145,7 @@ const listRestored = (
     discard: true
   }).pipe(Effect.ensuring(Deferred.succeed(done, undefined)))
   state.buffer.later(Effect.forkIn(work, state.cleanupScope))
+  warnOfUnstartedWorkers(state, document)
 }
 
 type About = Pick<Deferrable, "frame" | "starts" | "commits" | "restarts" | "attaches">
