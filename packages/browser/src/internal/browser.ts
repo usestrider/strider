@@ -71,7 +71,6 @@ import * as PageImpl from "./page.ts"
 import * as Paths from "./paths.ts"
 import * as Proxy from "./proxy.ts"
 import * as Redaction from "./redaction.ts"
-import * as Restoration from "./restoration.ts"
 import * as Routes from "./routes.ts"
 import * as Runtime from "./runtime.ts"
 import * as Storage from "./storage.ts"
@@ -188,9 +187,6 @@ const makeContext = (
   const adapter = runtime.model.adapter
   /** Where the context's declarations apply. */
   const declared: Adapter.DeclarationScope = { _tag: "UserContext", context: entry.id }
-  // A page restored from the back/forward cache is brought to its clock's time, last: the timers that fire then run
-  // the page's code, which may use what the other steps restore
-  Restoration.addStep(entry, Clock.restoreStep(runtime.timelines), { last: true })
   const context: UserContext.UserContext = {
     [UserContextTypeId]: UserContextTypeId,
     id: entry.id,
@@ -252,6 +248,7 @@ const makeContext = (
     clock: Clock.make({
       runtime,
       scope: declared,
+      context: entry,
       pages: () => entry.state.getUnsafe().pages,
       name: "UserContext.clock",
       // One timeline covers a page
@@ -400,7 +397,7 @@ const makeDeniedContext = (
       set: () => cookie("CookieJar.set"),
       remove: () => cookie("CookieJar.remove"),
       clear: Effect.suspend(() => cookie("CookieJar.clear"))
-    },
+    } satisfies Record<keyof CookieJar.CookieJar, unknown>,
     setStorageState: () =>
       Effect.fail(
         new UserContext.UserContextError({
@@ -422,8 +419,9 @@ const makeDeniedContext = (
       install: () => declaration("UserContext.clock"),
       adjust: () => notInstalled("PageClock.adjust"),
       setTime: () => notInstalled("PageClock.setTime"),
+      pauseAt: () => notInstalled("PageClock.pauseAt"),
       resume: Effect.suspend(() => notInstalled("PageClock.resume"))
-    },
+    } satisfies Record<keyof PageClock.PageClock, unknown>,
     route: (pattern: Url.Filter) => {
       const snapshot = UrlPattern.snapshot(pattern)
       const reason = notPermitted("UserContext.route")
@@ -468,7 +466,7 @@ const makeDeniedContext = (
     emulate: () => declaration("UserContext.emulate"),
     grant: () => declaration("UserContext.grant"),
     deny: () => declaration("UserContext.deny")
-  } as unknown as UserContext.UserContext
+  } satisfies Record<keyof UserContext.UserContext, unknown> as unknown as UserContext.UserContext
   Handles.registerContext(context, { runtime, entry, grant: Option.none() })
   return context
 }

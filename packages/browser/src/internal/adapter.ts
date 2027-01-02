@@ -1496,9 +1496,10 @@ export interface AdapterConnection {
 
   /**
    * Waits until what a restore from the back/forward cache brought back with `document`, its frames and workers, is
-   * listed: at once when the document is left, its page ends, or a dialog is open, and where the backend lists them
-   * as the restore is reported. Where a restore cuts a host bridge off from the documents it brings back (BiDi), a
-   * bridge that `reconnects` is connected to them again.
+   * listed, and where the backend has to send its interception again (CDP), until that is done: at once when the
+   * document is left, its page ends, or a dialog is open, and where the backend lists them as the restore is reported.
+   * Where a restore cuts a host bridge off from the documents it brings back (BiDi), a bridge that `reconnects` is
+   * connected to them again.
    */
   readonly restored: (document: Target.DocumentId) => Effect.Effect<void, AdapterError>
 

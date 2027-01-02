@@ -42,6 +42,8 @@
  *   animations and `document.timeline` always keep real time.
  * - A document loaded before `install` gets the clock then; what its scripts read before that keeps real time.
  * - A page's clock and its context's can't both be installed: one timeline covers a page.
+ * - On one connection, every handle with control of the same page or context shares its clock: one installed through
+ *   a handle is moved through any of them.
  *
  * @stability unstable
  * @since 0.1.0

@@ -1042,6 +1042,7 @@ export const make = (owner: PageOwner): Page.Page => {
     clock: Clock.make({
       runtime,
       scope: declared,
+      context: entry.contextEntry,
       pages: () => [entry],
       name: "Page.clock",
       // One timeline covers a page

@@ -14,7 +14,13 @@ A declaration is a setting held for a scope: a route, an [init script](/docs/eve
 [emulated setting or a granted permission](/docs/pages/contexts#settings-for-a-while), a
 [dialog or file chooser handler](/docs/events/kinds#dialogs-and-file-choosers).
 
-- The browser confirms it before the call returns, except a route's [cache setting](#routes-and-the-cache) during a navigation or while a dialog is open. A route is in force for requests that start after its declaration returns, except on Chromium for the request a page's script starts as a dialog returns, when the route was added while that dialog was open on a page with no route yet, and for the first requests of a `srcdoc`, `blob:`, or `about:blank` document of the page's own site that an iframe from another site navigates to.
+- The browser confirms it before the call returns, except a route's [cache setting](#routes-and-the-cache) during a
+  navigation or while a dialog is open. A route is in force for requests that start after its declaration returns,
+  except on Chromium for the request a page's script starts as a dialog returns, when the route was added while that
+  dialog was open on a page with no route yet, and for the first requests of a `srcdoc`, `blob:`, or `about:blank`
+  document of the page's own site that an iframe from another site navigates to. On Chromium, a page restored from
+  the back/forward cache can also miss a route added meanwhile, in requests it starts [before it catches
+  up](#handlers-and-decisions).
 - It's removed when its scope closes, or earlier with its handle's `remove`.
 
 ## Handlers and decisions
@@ -60,6 +66,18 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 - A request sent from a `pagehide` handler, such as an analytics beacon, can go past the routes. In every browser they
   miss the ones sent as the page closes. On Chromium, such requests from a cross-site iframe can bypass routes when the
   page or the iframe navigates. Removing an iframe can also let its requests through, even on the same site.
+- A page restored from the back/forward cache, as by `page.back()` or the page's own `history.back()`, has the routes
+  registered then: one added while it was cached takes its requests, and one removed no longer does. Restored by
+  `page.back()` or `page.forward()`, it has caught up before the call returns, though the call can return first while
+  a dialog is open or as the page is left again. After the page calls `history.back()`, Chromium catches up soon
+  after the restore, and on Firefox and stock WebKit the routes apply from the start, except in Firefox's iframes.
+- On Chromium, a page restored from the back/forward cache runs before it catches up: a request the page or a
+  same-site iframe starts by then, as in `pageshow` or a timer soon after, can miss a route added meanwhile, unless
+  the page has had some route in force ever since it was left. Once `page.back()` returns with no dialog open, the
+  page has caught up.
+- On Firefox, a restored page's iframes can miss the page's routes, kept or added: what they request in `pageshow`
+  goes to the network, and after the page calls `history.back()`, so does what they request later. A route on the
+  context (`page.context.route`) takes these requests.
 - A handler runs in the request phase, before the request is sent, unless given a `phase`.
 - A fulfilled response can have any status from 100 to 599, an informational one such as 100 included. The page
   reads its `statusText`, or without one the status's standard phrase (`Unprocessable Content` for 422), or

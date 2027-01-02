@@ -2343,7 +2343,7 @@ A snapshot places each visible iframe's content under the iframe, cross-site fra
 
 ## Route declaration boundary
 
-A route is in force for requests that start after its declaration returns. On Chromium, requests already underway without response interception may miss a later response route; existing response pauses select the current routes by precedence. On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the page's script starts as that dialog returns (Chromium's request interception, below). This follows the browser's selection of interception stages at request start while keeping later handler selection current. Requiring retroactive response interception was rejected because it would require pausing responses from the start even without response routes. On Chromium, a new document in an iframe that joins its page's renderer takes the interception of the session the iframe had, which ends with the move, so the browser's session intercepts while such an iframe moves. Leaving it on whenever a routed page has a cross-site iframe was rejected, since every matching request a route continues, on any page, would then pause twice.
+A route is in force for requests that start after its declaration returns. On Chromium, requests already underway without response interception may miss a later response route; existing response pauses select the current routes by precedence. On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the request the page's script starts as that dialog returns (Chromium's request interception, below). A document restored from the back/forward cache is an exception too, for the requests it starts before it has the interceptor again (the same section). This follows the browser's selection of interception stages at request start while keeping later handler selection current. Requiring retroactive response interception was rejected because it would require pausing responses from the start even without response routes. On Chromium, a new document in an iframe that joins its page's renderer takes the interception of the session the iframe had, which ends with the move, so the browser's session intercepts while such an iframe moves. Leaving it on whenever a routed page has a cross-site iframe was rejected, since every matching request a route continues, on any page, would then pause twice.
 
 
 ## Removing a route lets its running handlers decide
@@ -3458,9 +3458,9 @@ between them and makes some statuses unfulfillable on Chromium.
 ## Chromium's request interception is enabled only while something needs it
 
 Chromium slows every request while its DevTools interceptor is installed, whatever its patterns pause: a page of 100
-images loaded about 1.4 times as slowly as Playwright's, which enables it only once a route exists. So a page or frame
-target enables `Fetch` only while a route, an `auth` route, proxy credentials, or challenge handling needs it, and
-disables it once none does. Chromium answers `Fetch.enable` before the page has the interceptor's loaders, so a
+images loaded about 1.4 times as slowly as Playwright's, which enables it only once a route exists. So a page or
+frame target enables `Fetch` only while a route, an `auth` route, proxy credentials, or challenge handling needs it,
+and disables it once none does. Chromium answers `Fetch.enable` before the page has the interceptor's loaders, so a
 declaration that enables it from disabled waits for one `Runtime.evaluate` round trip, which reaches the page behind
 them; a request the page starts after the declaration returns is intercepted. Chromium holds that answer while a
 cross-document navigation is under way in the target, and nothing orders `Fetch.enable`'s reply alone ahead of the
@@ -3469,20 +3469,22 @@ browser process handles it, and answers once the page has, over the same pipe. I
 for that one command, since sending it again on the target's own session has Chromium remove that session's
 auto-attach and add it back, and a worker started in between would not be held. The connection owns that session
 from attach to detach, since an attach can answer after the declaration has stopped waiting, and the declaration
-waits only for the command's answer. Returning on `Fetch.enable`'s reply
-was rejected for that gap, and waiting for the navigation to commit for making a route wait on the server. The
-browser process gives the loaders only to the documents it has taken in, so a document the renderer committed just
-before the enable keeps the loaders its commit carried; the browser reports each document it takes in with
-`Network.policyUpdated`, ordered with replies on the session, so when one comes after `Fetch.enable`'s reply and
-before the round trip's answer, the declaration enables again, until a round trip sees none. A
-dialog's script resumes before them, so a route added while a dialog is open, on a page with no route yet, can miss
-the request the page's script starts as that dialog returns; the route's documentation says so. Canceling unanswered
-challenges pauses every document, so on Chromium it is the context option `cancelChallenges`, off by default, where
-Firefox, whose pausing costs nothing, keeps it on; a context's claim carries it, so a reclaim that doesn't set it
-keeps it. Rejected: keeping the interceptor installed from each target's start with a pattern nothing matches, which
-made a new route in force at once, the dialog case included, but gives up the saving on every Chromium page load; it
-stays only for worker targets, whose loaders no command is known to follow. Rejected too: refusing a route declared
-while a dialog is open, which would refuse a call that works today to close the same rare gap.
+waits only for the command's answer. Returning on `Fetch.enable`'s reply was rejected for that gap, and waiting for
+the navigation to commit for making a route wait on the server. The browser process gives the loaders only to the
+documents it has taken in, so a document the renderer committed just before the enable keeps the loaders its commit
+carried; the browser reports each document it takes in with `Network.policyUpdated`, ordered with replies on the
+session, so when one comes after `Fetch.enable`'s reply and before the round trip's answer, the declaration enables
+again, until a round trip sees none. A dialog's script resumes before them, so a route added while a dialog is open,
+on a page with no route yet, can miss the request the page's script starts as that dialog returns; the route's
+documentation says so. `Fetch.enable` skips a document in the back/forward cache, so a restored document gets the
+interceptor again as its restore is reported; where no route has been in force since it was left, a request it
+starts before then misses a route added meanwhile, which the documentation says too. Canceling unanswered challenges
+pauses every document, so on Chromium it is the context option `cancelChallenges`, off by default, where Firefox,
+whose pausing costs nothing, keeps it on; a context's claim carries it, so a reclaim that doesn't set it keeps it.
+Rejected: keeping the interceptor installed from each target's start with a pattern nothing matches, which made a
+new route in force at once, the dialog and restore cases included, but gives up the saving on every Chromium page
+load; it stays only for worker targets, whose loaders no command is known to follow. Rejected too: refusing a route
+declared while a dialog is open, which would refuse a call that works today to close the same rare gap.
 
 ## A timeout's message names only Strider's kinds of observation
 

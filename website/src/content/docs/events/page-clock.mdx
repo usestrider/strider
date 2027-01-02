@@ -108,6 +108,10 @@ A timer set while the clock runs keeps its full delay on `performance.now()`, wh
 millisecond, so once paused it's due at the next whole millisecond: that can be 1 ms past the wall time it was set at
 plus its delay. A timer set while the clock is controlled is due exactly at its time.
 
+On one connection, every handle with control of a page shares its clock: after `install` through one, `adjust`
+through another moves the same clock, and a second `install` fails with `Conflict`. Handles with control of a context
+share its clock the same way.
+
 One timeline spans the page's documents and frames; navigating doesn't reset it. A document that opens as
 `adjust`, `setTime`, or `pauseAt` moves the clock, such as an iframe one of the page's timers adds or a page it
 redirects to, starts at the time the clock is moving to. It's ahead of the page that opened it until the operation

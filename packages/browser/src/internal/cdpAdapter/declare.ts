@@ -1226,7 +1226,9 @@ const applyIntercepts = (
 
 /**
  * Sends a page's or frame's interception again, unchanged, for the documents its session has taken over since it was
- * last sent. A target with nothing to intercept sends nothing.
+ * last sent, or that it shows again: a frame that joined its page's process, and a document restored from the
+ * back/forward cache, which the commands sent while it was cached didn't reach. A target with nothing to intercept
+ * sends nothing.
  */
 export const handBackIntercepts = (state: State, target: TargetEntry, page: PageEntry) =>
   Effect.suspend(() => {
@@ -1242,7 +1244,8 @@ const writeIntercepts = Effect.fnUntraced(function*(
   context: ContextEntry,
   on: Send,
   live = false,
-  // Whether the session has taken over documents its enabled interceptor hasn't reached, so it is waited for again
+  // Whether the session has documents its enabled interceptor hasn't reached, ones taken over or restored, so it is
+  // waited for again
   takenOver = false
 ) {
   let tracking = interceptWrites.get(target)
