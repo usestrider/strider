@@ -41,6 +41,7 @@ import {
   type RealmEntry,
   reportMessage,
   settleChallenge,
+  stampedBefore,
   type State
 } from "./state.ts"
 import * as SystemAccess from "./systemAccess.ts"
@@ -286,20 +287,11 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
   }
 }
 
-/** The match stands: the navigation is the command's, and ends with its held outcome if it committed. */
-export const confirmGuess = (state: State, navigation: NavigationEntry, evidence: string) => {
-  const guess = navigation.guess
-  navigation.guess = undefined
-  if (guess?.outcome !== undefined) endNavigation(state, navigation, guess.outcome, evidence)
-  for (const report of guess?.readiness ?? []) report()
-}
-
 /**
  * The navigation a command took was an earlier load's, and the command's is `bidi`, still to start. The command's id
- * goes with it. The earlier load takes an id of its own, and ends as committed if it did. A document it committed
- * keeps the command's id as its creator, which can't be changed once reported.
+ * goes with it, and the earlier load takes an id of its own.
  */
-export const handOver = (state: State, from: NavigationEntry, bidi: string, evidence: string) => {
+export const handOver = (state: State, from: NavigationEntry, bidi: string) => {
   const guess = from.guess
   if (guess === undefined) return
   const { navigable } = from
@@ -315,8 +307,32 @@ export const handOver = (state: State, from: NavigationEntry, bidi: string, evid
     sameDocument: false
   })
   navigable.commandNavigations.set(bidi, { ...guess.expected, announced: true })
-  if (guess.outcome !== undefined) endNavigation(state, from, guess.outcome, evidence)
-  for (const report of guess.readiness) report()
+}
+
+/** Ends a command on the outcome of a load that had an id of its own, which its reply then named as the command's. */
+export const endAdopted = (
+  state: State,
+  navigable: NavigableEntry,
+  expected: Kit.Expected,
+  outcome: Adapter.NavigationOutcome
+) => {
+  const evidence = "bidi:browsingContext.navigate"
+  state.buffer.emit({
+    _tag: "NavigationStarted",
+    navigation: expected.id,
+    navigable: navigable.id,
+    url: Urls.reported(expected.url),
+    initiatedAs: expected.initiatedAs,
+    sameDocument: false
+  })
+  state.buffer.emit({ _tag: "NavigationEnded", navigation: expected.id, outcome, evidence })
+  const hold = state.cache.reloads.get(navigable.bidi)
+  if (hold?.navigation === expected.id) {
+    if (outcome._tag === "Committed") hold.document = outcome.document
+    else releaseCacheHold(state, navigable)
+  }
+  const commandEnd = navigable.commandEnds.get(expected.id)
+  if (commandEnd !== undefined) Deferred.doneUnsafe(commandEnd, Effect.void)
 }
 
 export const endNavigation = (
@@ -328,6 +344,12 @@ export const endNavigation = (
   let ended = false
   Kit.endNavigation(state.buffer, navigation, outcome, evidence, (navigation) => {
     ended = true
+    navigation.guess = undefined
+    navigation.outcome = outcome
+    if (navigation.adopted !== undefined) {
+      endAdopted(state, navigation.navigable, navigation.adopted, outcome)
+      navigation.adopted = undefined
+    }
     if (navigation.navigable.restoring?.navigation === navigation.id) {
       // A refused one traversed nothing
       if (outcome._tag === "SameDocument" || outcome._tag === "Canceled") finishRestoration(navigation.navigable)
@@ -506,10 +528,6 @@ export const removeNavigable = (
     navigable.navigationAmbiguous = false
     navigable.earlyDocumentRequests.clear()
     navigable.expected.list.length = 0
-    // One that committed ends as committed, before what's left ends with the navigable
-    for (const navigation of new Set(navigable.navigations.values())) {
-      confirmGuess(state, navigation, "bidi:browsingContext.contextDestroyed")
-    }
     for (const [bidi, navigation] of navigable.navigations) {
       navigation.ended = true
       navigation.starts.clear()
@@ -627,6 +645,7 @@ export const commit = (
     !realm.ended && (origin === "null" || realm.origin === "null" || realm.origin === origin)
   const carried = old === undefined ? [] : replaceDocument(state, navigable, old, eligible, kept, evidence)
   const document: DocumentEntry = {
+    createdById: "navigation" in createdBy ? createdBy.navigation : undefined,
     id: state.ids.document(),
     navigable,
     url,
@@ -922,6 +941,16 @@ export const reclaimPendingSandboxes = (state: State, navigable: NavigableEntry)
   return promoted.length > 0
 }
 
+/** `Kit.take` for a start stamped `stamp`, which passes over the commands written after it. */
+const takeSent = (state: State, navigable: NavigableEntry, url: string, stamp: number | undefined) => {
+  if (stamp === undefined) return Kit.take(navigable.expected, url)
+  const sent = Kit.makeExpectations()
+  sent.list.push(...navigable.expected.list.filter((expected) => !stampedBefore(state, navigable, expected.id, stamp)))
+  const taken = Kit.take(sent, url)
+  if (taken !== undefined) navigable.expected.list.splice(navigable.expected.list.indexOf(taken), 1)
+  return taken
+}
+
 export const startNavigation = (
   state: State,
   navigable: NavigableEntry,
@@ -935,11 +964,13 @@ export const startNavigation = (
    * Leaves a pending traversal in place: a close's own start, which takes no command's place and ends nothing a
    * command waits for, or an update known to be the page's own.
    */
-  keeps?: boolean
+  keeps?: boolean,
+  /** What Firefox stamped the start with: a command written after it is not taken. */
+  stamp?: number
 ): NavigationEntry => {
   const bound = navigable.commandNavigations.get(bidi)
   navigable.commandNavigations.delete(bidi)
-  const claimed = bound === undefined && taken === undefined ? Kit.take(navigable.expected, url) : undefined
+  const claimed = bound === undefined && taken === undefined ? takeSent(state, navigable, url, stamp) : undefined
   const expected = bound ?? (taken === undefined ? claimed : taken)
   if (!keeps && navigable.restoring?.navigation !== expected?.id) cancelRestoration(navigable)
   const initiatedAs = expected?.initiatedAs ?? type
@@ -960,7 +991,7 @@ export const startNavigation = (
   // Taken by URL alone, while the reply that says which navigation is the command's is still to come
   if (
     !sameDocument && claimed !== undefined && navigable.navigationCommands.has(claimed.id)
-  ) navigation.guess = { expected: claimed, sentAt: navigable.sentAt.get(claimed.id), readiness: [] }
+  ) navigation.guess = { expected: claimed }
   if (!sameDocument && navigable.page !== navigable) navigable.page.restoring?.frames?.started(navigation)
   // It takes the document request Firefox sent before starting it, under another navigation's identity
   const held = expected === null || expected === undefined ? undefined : navigable.heldCommands.get(expected.id)
@@ -982,11 +1013,6 @@ export const startNavigation = (
     // A navigable has one cross-document navigation at a time: a new one replaces the one in flight
     for (const pending of new Set(navigable.navigations.values())) {
       if (pending.sameDocument || pending.ended) continue
-      // It committed, so nothing replaces it
-      if (pending.guess?.outcome !== undefined) {
-        confirmGuess(state, pending, "bidi:browsingContext.navigationStarted")
-        continue
-      }
       const held = pending.interrupted
       if (held !== undefined) {
         pending.overlaps = navigation

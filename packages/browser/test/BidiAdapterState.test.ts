@@ -4,7 +4,7 @@
  * base64 the browser sent that doesn't decode fails rather than giving empty bytes.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
-import { assert, describe, it } from "@effect/vitest"
+import { afterEach, assert, beforeEach, describe, it, vi } from "@effect/vitest"
 import { Browser, type WebSocketRoute } from "@usestrider/browser"
 import * as Clock from "effect/Clock"
 import * as Deferred from "effect/Deferred"
@@ -424,6 +424,15 @@ const restoring = Effect.fnUntraced(function*(options?: {
     realmsArrive: (context: string) =>
       state.buffer.waitFor(() => state.realms.has(`realm-of-${context}` as Script.Realm) ? true : undefined)
   }
+})
+
+// A command's own load is stamped no earlier than the command was written. Most replays stamp theirs from Firefox's
+// traces or from small numbers, both long before this run, so the wall clock commands are timed by is set before them
+beforeEach(() => {
+  vi.spyOn(Date, "now").mockReturnValue(0)
+})
+afterEach(() => {
+  vi.restoreAllMocks()
 })
 
 describe("BidiAdapter state", () => {
@@ -22430,12 +22439,22 @@ describe("BidiAdapter state: a restore while a goto waits after the page it repl
 })
 
 // Firefox 158's events can be read up to 40 ms after they happen, so an earlier load's start, and even its commit, can
-// follow a command of the same URL. The orders are Firefox's own, from its traces.
-describe("BidiAdapter state: a navigate command's start taken by URL alone", () => {
+// follow a command of the same URL. Its stamp says it happened before. The orders are Firefox's own, from its traces.
+describe("BidiAdapter state: which load a navigate command takes", () => {
+  // These stamp earlier loads before the run, and with `stampAfterSend` what follows a command's send
+  beforeEach(() => {
+    vi.restoreAllMocks()
+  })
+
   const url = "http://example.test/slow"
   const other = "http://example.test/other"
 
-  const sendCommand = Effect.fnUntraced(function*(method: "reload" | "navigate", showing = url) {
+  const sendCommand = Effect.fnUntraced(function*(
+    method: "reload" | "navigate",
+    showing = url,
+    /** How far ahead of this machine's the browser's clock is, for one connected to. */
+    skew?: number
+  ) {
     const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
     const answer = yield* Deferred.make<string, Protocol.ProtocolError>()
     let failedAt = 0
@@ -22544,6 +22563,10 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       ready: (name: "domContentLoaded" | "load", navigation: string, millis: number) =>
         event(`browsingContext.${name}`, info(navigation, millis))
     }
+    if (skew !== undefined) {
+      Object.assign(state.options, { ownership: "attached" })
+      epoch = Date.now() + skew
+    }
     const run = method === "reload"
       ? Navigation.reload(state, page.id, { ignoreCache: false })
       : Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
@@ -22627,6 +22650,10 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       settle,
       ownDocument,
       earlier,
+      /** Stamps what follows from `millis`, by the browser's clock. */
+      stampAt: (millis: number) => {
+        epoch = millis
+      },
       /** Stamps what follows later than the commands written so far. */
       stampAfterSend: () => {
         epoch = Date.now() + 1000
@@ -22645,6 +22672,7 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
 
   /** The command's own load, from its start, with its reply read before or after its commit. */
   const ownLoad = Effect.fnUntraced(function*(t: Command, reply: "before" | "after") {
+    t.stampAfterSend()
     t.start("B", 30)
     t.request("B", 31)
     // Firefox stamps this before the start it follows
@@ -22753,11 +22781,19 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       t.commit("B", 36)
       yield* t.reply("B")
       t.ownDocument("B")
+      // As for any navigation of the page's own that fails, it ends at the fetch error and its error page names it
       assert.deepStrictEqual(t.earlier(), [{
         _tag: "Failed",
         error: "NS_ERROR_CONNECTION_REFUSED",
-        errorDocument: Option.some(errorDocument)
+        errorDocument: Option.none()
       }])
+      const committed = t.facts.find((fact) => fact._tag === "DocumentCommitted" && fact.document === errorDocument)
+      assert(committed?._tag === "DocumentCommitted")
+      const failed = t.facts.find((fact) =>
+        fact._tag === "NavigationEnded" && fact.outcome._tag === "Failed" && fact.navigation !== t.id()
+      )
+      assert(failed?._tag === "NavigationEnded")
+      assert.strictEqual(errorNavigation(t.facts, committed), failed.navigation)
     }))
 
   // Both reloads were sent after A committed in Firefox. Firefox rejected both commands after B started, and
@@ -22844,10 +22880,11 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       }))
   }
 
-  it.effect("ends a command Firefox never answers on the load that committed, once the page has answered", () =>
+  it.effect("ends a command Firefox never answers at its load's commit", () =>
     Effect.gen(function*() {
       const t = yield* sendCommand("reload")
       yield* t.send
+      t.stampAfterSend()
       t.start("A", 10)
       t.request("A", 11)
       t.respond("A", 12)
@@ -22862,6 +22899,7 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
     Effect.gen(function*() {
       const t = yield* sendCommand("navigate")
       yield* t.send
+      t.stampAfterSend()
       t.start("A", 10)
       t.request("A", 11)
       yield* t.fail
@@ -22877,6 +22915,7 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
     Effect.gen(function*() {
       const t = yield* sendCommand("reload")
       yield* t.send
+      t.stampAfterSend()
       t.start("A", 10)
       t.request("A", 11)
       t.respond("A", 12)
@@ -22899,110 +22938,84 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
         yield* t.settle
         t.ownDocument("A")
       }))
+  }
 
-    it.effect(`holds a ${method}'s commit of a load stamped before it was written, its reply unread`, () =>
+  // A browser connected to may be on another machine, whose clock stamps its events minutes off this one's
+  for (const [side, skew] of [["ahead", 300_000], ["behind", -300_000]] as const) {
+    it.effect(`passes over an earlier load of a connected browser whose clock is ${side}`, () =>
       Effect.gen(function*() {
-        const t = yield* sendCommand(method)
+        const t = yield* sendCommand("navigate", url, skew)
+        yield* t.send
+        const sent = t.page.sentAt.get(t.id())!
+        t.stampAt(sent + skew - 20)
+        t.start("A", 0)
+        t.request("A", 1)
+        t.respond("A", 2)
+        t.commit("A", 3)
+        t.stampAt(sent + skew + 1)
+        t.start("B", 0)
+        t.request("B", 1)
+        t.respond("B", 2)
+        t.commit("B", 3)
+        yield* t.reply("B")
+        t.ownDocument("B")
+        assert.strictEqual(t.earlier()[0]?._tag, "Committed")
+      }))
+  }
+
+  it.effect("gives a start between two commands to the first", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("reload")
+      yield* t.send
+      const first = t.id()
+      yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 5)))
+      yield* t.send
+      const second = t.id()
+      t.stampAt(t.page.sentAt.get(first)! + 1)
+      t.start("A", 0)
+      assert.deepStrictEqual(t.page.expected.list.map((expected) => expected.id), [second])
+    }))
+
+  // Firefox can drop the command's load for an earlier load's document, and label that document's events with the
+  // identity it gave the command, which it never starts
+  for (const reply of ["before", "after"] as const) {
+    it.effect(`supersedes a reload Firefox drops for the page's document, its reply read ${reply} the load`, () =>
+      Effect.gen(function*() {
+        const t = yield* sendCommand("reload")
         yield* t.send
         t.start("A", 10)
         t.request("A", 11)
         t.respond("A", 12)
         t.commit("A", 15)
+        const document = t.page.document!.id
+        if (reply === "before") yield* t.reply("R")
+        t.ready("domContentLoaded", "R", 14)
+        t.ready("load", "R", 16)
+        if (reply === "after") yield* t.reply("R")
         yield* t.settle
-        assert.deepStrictEqual(t.ends(t.id()), [])
-        yield* t.reply("A")
-        t.ownDocument("A")
+        assert.strictEqual(t.page.document!.id, document)
+        const earlier = t.started().slice(1).find((each) => each !== t.id())!
+        assert.deepStrictEqual(t.ends(t.id()), [{ _tag: "Superseded", by: earlier }])
+        assert.strictEqual(t.earlier()[0]?._tag, "Committed")
       }))
   }
 
-  // A browser connected to may be on another machine, whose clock stamps its events
-  it.effect("holds a connected browser's commit of a load stamped after the command was written", () =>
-    Effect.gen(function*() {
-      const t = yield* sendCommand("navigate")
-      Object.assign(t.state.options, { ownership: "attached" })
-      yield* t.send
-      t.stampAfterSend()
-      t.start("A", 10)
-      t.request("A", 11)
-      t.respond("A", 12)
-      t.commit("A", 15)
-      yield* t.settle
-      assert.deepStrictEqual(t.ends(t.id()), [])
-      yield* t.reply("A")
-      t.ownDocument("A")
-    }))
-
-  it.effect("ends a reload on its load when its reply, read before the commit, names an identity never started", () =>
-    Effect.gen(function*() {
-      const t = yield* sendCommand("reload")
-      yield* t.send
-      t.start("A", 10)
-      t.request("A", 11)
-      yield* t.reply("R")
-      t.respond("A", 12)
-      t.commit("A", 15)
-      yield* t.settle
-      assert.deepStrictEqual(t.ends(t.id()), [])
-      t.ready("load", "A", 16)
-      yield* t.settle
-      t.ownDocument("A")
-    }))
-
-  it.effect("gives a command to the start of the identity its reply named before that start", () =>
-    Effect.gen(function*() {
-      const t = yield* sendCommand("reload")
-      yield* t.send
-      t.start("A", 10)
-      yield* t.reply("B")
-      // At another URL, so only the reply says it is the command's
-      t.start("B", 30, other)
-      t.commit("B", 74, other)
-      yield* t.settle
-      assert.deepStrictEqual(t.ends(t.id()).map((outcome) => outcome._tag === "Committed" && outcome.document), [
-        t.page.document!.id
-      ])
-      assert.deepStrictEqual(t.earlier(), [{ _tag: "Superseded", by: t.id() }])
-    }))
-
-  it.effect("reports a guessed navigation's end before its document's load", () =>
-    Effect.gen(function*() {
-      const t = yield* sendCommand("navigate")
-      yield* t.send
-      t.start("A", 10)
-      t.request("A", 11)
-      t.respond("A", 12)
-      t.commit("A", 15)
-      t.ready("domContentLoaded", "A", 16)
-      yield* t.reply("A")
-      assert.deepStrictEqual(t.sinceCommit(), ["DocumentCommitted", "NavigationEnded", "DocumentReadiness"])
-    }))
-
-  it.effect("ends a committed navigation as committed when its command is interrupted before the reply", () =>
-    Effect.gen(function*() {
-      const t = yield* sendCommand("navigate")
-      yield* t.send
-      t.start("A", 10)
-      t.request("A", 11)
-      t.respond("A", 12)
-      t.commit("A", 15)
-      yield* t.settle
-      yield* Fiber.interrupt(t.fiber())
-      yield* t.settle
-      t.ownDocument("A")
-    }))
-  it.effect("ends a committed navigation as committed when its page closes before the reply", () =>
-    Effect.gen(function*() {
-      const t = yield* sendCommand("navigate")
-      yield* t.send
-      t.start("A", 10)
-      t.request("A", 11)
-      t.respond("A", 12)
-      t.commit("A", 15)
-      const committed = t.page.document!.id
-      Tree.removeNavigable(t.state, t.page, new Target.PageClosed({ by: "script" }), "test")
-      yield* t.settle
-      assert.deepStrictEqual(t.ends(t.id()).map((outcome) => outcome._tag === "Committed" && outcome.document), [
-        committed
-      ])
-    }))
+  for (const reply of ["before", "after"] as const) {
+    it.effect(`ends a command on its load stamped too early once its reply names it, read ${reply} the commit`, () =>
+      Effect.gen(function*() {
+        const t = yield* sendCommand("navigate")
+        yield* t.send
+        t.start("A", 10)
+        t.request("A", 11)
+        t.respond("A", 12)
+        if (reply === "before") yield* t.reply("A")
+        t.commit("A", 15)
+        yield* t.settle
+        if (reply === "after") {
+          assert.deepStrictEqual(t.ends(t.id()), [])
+          yield* t.reply("A")
+        }
+        t.ownDocument("A")
+      }))
+  }
 })

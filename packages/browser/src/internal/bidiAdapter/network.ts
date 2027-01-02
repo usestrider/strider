@@ -27,6 +27,7 @@ import {
   navigableOf,
   navigationOfRequest,
   networkContextOf,
+  observeStamp,
   placement,
   type RequestEntry,
   settleChallenge,
@@ -100,6 +101,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         retry = true
       } else if (request === undefined) {
         let navigation = params.navigation === null ? undefined : state.navigations.get(params.navigation)
+        observeStamp(state, params.timestamp)
         const url = Kit.normalize(data.url)
         const overlapped = navigation?.overlaps
         if (
@@ -127,9 +129,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           navigation.navigable.navigations.delete(params.navigation!)
           state.navigations.delete(params.navigation!)
           // A command took the first by URL alone: this one, a command's, is the command's
-          if (navigation.guess !== undefined) {
+          if (navigation.guess !== undefined && navigation.navigable.navigationCommands.has(navigation.id)) {
             navigation.starts.delete(params.navigation!)
-            handOver(state, navigation, params.navigation!, "bidi:network.beforeRequestSent")
+            handOver(state, navigation, params.navigation!)
           }
           // Nor did it restart after all, so the one that interrupted it still stands
           const lost = navigation.overlaps

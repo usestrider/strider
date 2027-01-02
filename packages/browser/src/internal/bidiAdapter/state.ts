@@ -164,7 +164,10 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
    * start received later is not that command's.
    */
   readonly errorReplies: Map<PageNavigation.Id, number>
-  /** When each unanswered command was written, by this machine's clock (`Guess.sentAt`). */
+  /**
+   * When each navigate and reload command was written, by this machine's clock: infinity until it is. A load stamped
+   * before that isn't the command's.
+   */
   readonly sentAt: Map<PageNavigation.Id, number>
   /** Completed when a command's navigation ends, so the command stops waiting on a reply that may never come. */
   readonly commandEnds: Map<PageNavigation.Id, Deferred.Deferred<void>>
@@ -303,6 +306,8 @@ export interface OwnerlessWorker {
 }
 
 export interface DocumentEntry {
+  /** The navigation that created it, where one is known. */
+  createdById?: PageNavigation.Id | undefined
   readonly id: L1Target.DocumentId
   readonly navigable: NavigableEntry
   url: string
@@ -428,26 +433,39 @@ export const navigationOfRequest = (request: RequestEntry): PageNavigation.Id | 
   request.navigation?.id ?? heldBy(request)?.expected.id
 
 /**
- * A command's match to a navigation by URL alone. Firefox's events can arrive late, so the start can be an earlier
- * load's: the command's reply, or a second start at that URL, settles it.
+ * A command's match to a navigation by URL alone, while neither has ended. A load the page starts after the command was
+ * sent, but before Firefox handled it, can still be the one matched: a second start at that URL shows it.
  */
+/** Records a stamp of the browser's clock as it is handled (`State.clock`). */
+export const observeStamp = (state: State, stamp: number) => {
+  state.clock.least = Math.min(state.clock.least ?? Infinity, Date.now() - stamp)
+}
+
+/** Whether what Firefox stamped `stamp` happened before the command `id` was written, so isn't the command's. */
+export const stampedBefore = (state: State, navigable: NavigableEntry, id: PageNavigation.Id, stamp: number) => {
+  const sentAt = navigable.sentAt.get(id)
+  if (sentAt === undefined) return false
+  // A launched browser stamps by this machine's clock
+  if (state.options.ownership === "launched") return stamp < sentAt
+  const { atLeast, least } = state.clock
+  return least !== undefined && stamp + Math.max(least, atLeast) < sentAt
+}
+
 export interface Guess {
   readonly expected: Kit.Expected
-  /** When the command was written, by this machine's clock. */
-  readonly sentAt: number | undefined
   /** The identity the command's reply named, read before any start of it: its start takes the command. */
   named?: string | undefined
-  /** The outcome of its commit, held until the match is settled. */
-  outcome?: Adapter.NavigationOutcome | undefined
-  /** The committed document's readiness, reported after that outcome, as whoever hears of both expects. */
-  readonly readiness: Array<() => void>
 }
 
 export interface NavigationEntry extends Kit.NavigationNode {
   /** Changes only where its command moves to another navigation (`handOver`). */
   id: PageNavigation.Id
-  /** A navigate or reload command took it, and the command's reply hasn't yet shown whether it is the command's. */
+  /** A navigate or reload command took it, and may yet move to another (`handOver`). */
   guess?: Guess | undefined
+  /** What it ended with. */
+  outcome?: Adapter.NavigationOutcome | undefined
+  /** A command whose reply named this load, which had an id of its own: it ends as this one does. */
+  adopted?: Kit.Expected | undefined
   /** When it first started, kept after `starts` is cleared. */
   startedAt?: number | undefined
   /**
@@ -915,6 +933,11 @@ export interface State extends Kit.Ending {
    * Setting the session's clears every page's. Its lock keeps one change at a time, each reading the registry
    * once the one before it has been sent.
    */
+  /**
+   * How far a connected browser's clock can be behind this machine's, in milliseconds: the smallest receipt time minus
+   * event stamp seen, but no less than a command's reply has shown (`atLeast`).
+   */
+  readonly clock: { least: number | undefined; atLeast: number }
   readonly cache: {
     /** The session's setting; `"unknown"` while a command that sets it is unanswered or failed */
     bypass: boolean | "unknown"
@@ -1032,6 +1055,7 @@ export const make = (options: {
     blocksDataNavigation: options.blocksDataNavigation ?? true,
     systemAccess: SystemAccess.notAllowed,
     downloadAccess: SystemAccess.notAllowed,
+    clock: { least: undefined, atLeast: -Infinity },
     cache: { bypass: false, pages: new Map(), reloads: new Map(), ended: 0, restored: 0, lock: Semaphore.makeUnsafe(1) }
   }
   return state
