@@ -51,7 +51,9 @@ const restoring = Effect.fnUntraced(function*(loader: string) {
           jsVersion: "test"
         },
         "Target.getBrowserContexts": { browserContextIds: [] },
-        "Page.getFrameTree": { frameTree: { frame: frame("T1", "L1", url) } },
+        "Page.getFrameTree": {
+          frameTree: { frame: frame(command.sessionId === "Q" ? "T2" : "T1", "L1", url) }
+        },
         "Page.getNavigationHistory": {
           currentIndex: 1,
           entries: [url, `${url}away`].map((address, id) => ({
@@ -85,6 +87,17 @@ const restoring = Effect.fnUntraced(function*(loader: string) {
   yield* browser.delivered
   yield* Effect.sleep(20)
   const [page] = yield* Context.get(services, Browser.Browser).pages
+  // A second page, which the first's being left or closed has no part in
+  yield* browser.receive({
+    method: "Target.attachedToTarget",
+    params: {
+      sessionId: "Q",
+      waitingForDebugger: false,
+      targetInfo: { targetId: "T2", type: "page", title: "", url, attached: true }
+    }
+  })
+  yield* browser.delivered
+  yield* Effect.sleep(20)
   yield* emit("Page.frameNavigated", { frame: frame("T1", "L2", `${url}away`), type: "Navigation" })
   yield* browser.delivered
   held = true
@@ -111,15 +124,17 @@ const restoring = Effect.fnUntraced(function*(loader: string) {
 })
 
 /**
- * As the frame tree is read, an iframe the restored page added commits before the `ExtraInfo` its response promised,
+ * As the frame tree is read, an iframe the restored page, or the second page, added commits before the `ExtraInfo` its response promised,
  * which keeps what the adapter reports from there on out of the model.
  */
-const withheld = Effect.gen(function*() {
+const withheld = Effect.fnUntraced(function*(sessionId: "P" | "Q") {
   const restore = yield* restoring("L1")
-  const { back, browser, emit, listTree, tree } = restore
-  const added = { ...frame("added", "N1", `${url}added`), parentId: "T1" }
+  const { back, browser, listTree, tree } = restore
+  const parentId = sessionId === "P" ? "T1" : "T2"
+  const emit = (method: string, params: object) => browser.receive({ method, params, sessionId })
+  const added = { ...frame("added", "N1", `${url}added`), parentId }
   const request = { requestId: "N1", loaderId: "N1", frameId: "added", type: "Document" }
-  yield* emit("Page.frameAttached", { frameId: "added", parentFrameId: "T1" })
+  yield* emit("Page.frameAttached", { frameId: "added", parentFrameId: parentId })
   yield* emit("Page.frameStartedNavigating", {
     frameId: "added",
     loaderId: "N1",
@@ -161,7 +176,7 @@ const withheld = Effect.gen(function*() {
     }
   })
   yield* emit("Page.frameNavigated", { frame: added, type: "Navigation" })
-  yield* listTree([...tree.childFrames, { frame: added }])
+  yield* listTree(sessionId === "P" ? [...tree.childFrames, { frame: added }] : tree.childFrames)
   yield* browser.delivered
   yield* Effect.sleep(50)
   assert.isUndefined(back.pollUnsafe())
@@ -195,7 +210,7 @@ describe("CDP history calls over a restored page", () => {
 
   it.live("back() returns only once the frames are in the model, behind a response still waiting for ExtraInfo", () =>
     Effect.gen(function*() {
-      const { answerExtraInfo, back, browser, controlled } = yield* withheld
+      const { answerExtraInfo, back, browser, controlled } = yield* withheld("P")
       yield* answerExtraInfo
       assert.strictEqual(Option.getOrThrow(yield* Fiber.join(back))._tag, "Restored")
       assert.deepStrictEqual((yield* controlled.frames).children.map((child) => child.url).sort(), [
@@ -205,8 +220,9 @@ describe("CDP history calls over a restored page", () => {
       yield* browser.lose("test finished")
     }).pipe(Effect.scoped))
 
+  // Leaving or closing a page releases what its own responses hold, so those two are held by the second page's
   const stops = {
-    "the page is left": [
+    "the page is left": ["Q", [
       ["Page.frameStartedNavigating", {
         frameId: "T1",
         loaderId: "L3",
@@ -214,21 +230,22 @@ describe("CDP history calls over a restored page", () => {
         navigationType: "differentDocument"
       }],
       ["Page.frameNavigated", { frame: frame("T1", "L3", `${url}next`), type: "Navigation" }]
-    ],
-    "the page closes": [["Target.detachedFromTarget", { sessionId: "P", targetId: "T1" }]],
-    "a dialog opens": [["Page.javascriptDialogOpening", {
+    ]],
+    "the page closes": ["Q", [["Target.detachedFromTarget", { sessionId: "P", targetId: "T1" }]]],
+    "a dialog opens": ["P", [["Page.javascriptDialogOpening", {
       url,
       frameId: "T1",
       message: "restored",
       type: "alert",
       hasBrowserHandler: false,
       defaultPrompt: ""
-    }]]
+    }]]]
   } as const
-  for (const [when, events] of Object.entries(stops)) {
+  for (const [when, [holder, events]] of Object.entries(stops)) {
     it.live(`back() stops waiting for the frames to reach the model when ${when}`, () =>
       Effect.gen(function*() {
-        const { back, browser, emit } = yield* withheld
+        const { back, browser } = yield* withheld(holder)
+        const emit = (method: string, params: object) => browser.receive({ method, params, sessionId: "P" })
         // A target's detach is reported on the browser's session, not the page's
         for (const [method, params] of events) {
           yield* method === "Target.detachedFromTarget" ? browser.receive({ method, params }) : emit(method, params)
