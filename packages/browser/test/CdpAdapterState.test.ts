@@ -28588,6 +28588,25 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("keeps a pending iframe call when the page clears its contexts before the iframe detaches", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* waitingOnChild(h)
+        yield* h.emit("Log.entryAdded", { entry: { ...logEntry.entry, text: "later", timestamp: 6 } }, "child")
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "away",
+          url: `${url}away`,
+          navigationType: "differentDocument"
+        })
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "child", targetId: "child" })
+        yield* h.settle
+        assert.deepStrictEqual(texts(h), ["old", "new call", "thrown", "pending", "page", "later"])
+        assert.isFalse(saidSoFar(h)[3]![2])
+      })
+    ))
+
   it.live("orders a later iframe log behind messages still waiting on a realm after the tree is read", () =>
     run((h) =>
       Effect.gen(function*() {
