@@ -26198,9 +26198,10 @@ describe("CDP frames of a page the back/forward cache restores", () => {
   })
 
   /** An attached adapter with one page, which the test plays Chromium for. */
-  const harness = Effect.fnUntraced(function*() {
+  const harness = Effect.fnUntraced(function*(browserClock: BrowserClock.BrowserClock = BrowserClock.live) {
     const browser = yield* makeBrowser
     const facts: Array<Adapter.Fact> = []
+    const warnings: Array<string> = []
     const reads = yield* Queue.unbounded<number>()
     const trees: { current: Tree; held: boolean } = { current: tree(), held: false }
     const sent: Array<{ method: string; sessionId: string | undefined; params: any }> = []
@@ -26222,14 +26223,34 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       answer: [],
       replays: {}
     }
+    const announced = new Set<string>()
+    /** Chromium reports a worker's target, on the browser's session, before it first attaches to it. */
+    const announce = (targetInfo: { readonly targetId: string }) =>
+      Effect.suspend(() => {
+        if (announced.has(targetInfo.targetId)) return Effect.void
+        announced.add(targetInfo.targetId)
+        return browser.receive({
+          method: "Target.targetCreated",
+          params: { targetInfo: { ...targetInfo, attached: false } }
+        })
+      })
     const emit = (method: string, params: object, sessionId = "P") => {
-      const attached = params as { readonly sessionId?: string; readonly targetInfo?: { readonly type?: string } }
-      return browser.receive({ method, params, sessionId }).pipe(Effect.andThen(
-        // Chromium sends it as a session attaches to a worker whose script has run
-        method === "Target.attachedToTarget" && attached.targetInfo?.type === "worker"
-          ? browser.receive({ method: "Inspector.workerScriptLoaded", params: {}, sessionId: attached.sessionId! })
-          : Effect.void
-      ))
+      const attached = params as {
+        readonly sessionId?: string
+        readonly targetInfo?: { readonly type?: string; readonly targetId: string }
+      }
+      const created = method === "Target.attachedToTarget" && attached.targetInfo?.type === "worker"
+        ? announce(attached.targetInfo)
+        : Effect.void
+      return created.pipe(
+        Effect.andThen(browser.receive({ method, params, sessionId })),
+        Effect.andThen(
+          // Chromium sends it as a session attaches to a worker whose script has run
+          method === "Target.attachedToTarget" && attached.targetInfo?.type === "worker"
+            ? browser.receive({ method: "Inspector.workerScriptLoaded", params: {}, sessionId: attached.sessionId! })
+            : Effect.void
+        )
+      )
     }
     const info = (targetId: string, type: string, extra: object = {}) => ({
       targetId,
@@ -26352,7 +26373,15 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     const adapter = yield* CdpAdapter.connect(browser.transport, {
       ownership: "attached",
       sink: (fact) => Effect.sync(() => void facts.push(fact))
-    })
+    }).pipe(
+      Effect.provideService(BrowserClock.CurrentClock, browserClock),
+      Effect.provideService(
+        Logger.CurrentLoggers,
+        new Set([Logger.make((entry) => {
+          if (entry.logLevel === "Warn") warnings.push([entry.message].flat().join(" "))
+        })])
+      )
+    )
     /** Lets the client read everything and the adapter's fibers finish what they can. */
     const settle = Effect.gen(function*() {
       for (let turn = 0; turn < 20; turn++) {
@@ -26417,6 +26446,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       return adapter.restored(outcomes[0]!.document)
     })
     return {
+      announce,
+      warnings,
       listing,
       browser,
       facts,
@@ -26977,6 +27008,145 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     yield* h.emit("Runtime.executionContextCreated", context(2, "T1"))
     yield* h.restore
     yield* h.settle
+  })
+
+  describe("a worker that hasn't started as its restored page is shown", () => {
+    const info = {
+      targetId: "W",
+      type: "worker",
+      title: "",
+      url: `${url}worker.js?token=secret`,
+      attached: true,
+      parentFrameId: "T1"
+    }
+    const started = (h: Harness, frame = "T1") =>
+      h.announce({ ...info, parentFrameId: frame } as { readonly targetId: string }).pipe(Effect.andThen(h.settle))
+    const leavePage = (h: Harness) =>
+      h.emit("Page.frameStartedNavigating", {
+        frameId: "T1",
+        loaderId: "L2",
+        url: `${url}next`,
+        navigationType: "differentDocument"
+      }).pipe(
+        Effect.andThen(
+          h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L2", `${url}next`), type: "Navigation" })
+        ),
+        Effect.andThen(h.settle)
+      )
+    const restorePage = (h: Harness) =>
+      h.leaveAndReturn.pipe(
+        Effect.andThen(h.emit("Runtime.executionContextCreated", context(2, "T1"))),
+        Effect.andThen(h.restore),
+        Effect.andThen(h.settle)
+      )
+    /** Runs on a browser clock that only `pass` moves. */
+    const timed = <A, E>(
+      test: (h: Harness, pass: (millis: number) => Effect.Effect<void>) => Effect.Effect<A, E, Scope.Scope>
+    ) =>
+      Effect.gen(function*() {
+        const clock = yield* TestClock.make()
+        const h = yield* harness(BrowserClock.fromClock(clock))
+        yield* test(h, (millis) => h.settle.pipe(Effect.andThen(clock.adjust(millis)), Effect.andThen(h.settle)))
+      }).pipe(Effect.scoped)
+    const attach = (h: Harness) =>
+      h.emit("Target.attachedToTarget", { sessionId: "late-W", waitingForDebugger: false, targetInfo: info }).pipe(
+        Effect.andThen(h.settle)
+      )
+    const warning = (h: Harness) => {
+      const page = h.facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.page] : [])[0]!
+      return `The worker W of the restored page ${page} hasn't started. Chromium can leave a worker that was ` +
+        "starting as its page was left stuck; if its script isn't still loading, reloading the page starts it again."
+    }
+
+    for (const by of ["page.back()", "the page's own history.back()"]) {
+      it.live(`is warned about 5 s after ${by} restores the page`, () =>
+        timed((h, pass) =>
+          Effect.gen(function*() {
+            yield* started(h)
+            yield* leavePage(h)
+            if (by === "page.back()") yield* back(h)
+            yield* restorePage(h)
+            // The restore's caller doesn't wait out the delay
+            yield* h.listing
+            yield* pass(4_999)
+            assert.deepStrictEqual(h.warnings, [])
+            yield* pass(1)
+            assert.deepStrictEqual(h.warnings, [warning(h)])
+          })
+        ))
+    }
+
+    it.live("is warned about in a same-site iframe", () =>
+      timed((h, pass) =>
+        Effect.gen(function*() {
+          h.trees.current = tree(node("same"))
+          yield* h.emit("Page.frameAttached", { frameId: "same", parentFrameId: "T1" })
+          yield* started(h, "same")
+          yield* leavePage(h)
+          yield* restorePage(h)
+          yield* pass(5_000)
+          assert.deepStrictEqual(h.warnings, [warning(h)])
+        })
+      ))
+
+    type Step = (h: Harness) => Effect.Effect<unknown>
+    const quiet: ReadonlyArray<readonly [string, { before?: Step; left?: Step; after?: Step }]> = [
+      ["attaches late", { before: started, after: attach }],
+      ["is destroyed", {
+        before: started,
+        after: (h) => h.browser.receive({ method: "Target.targetDestroyed", params: { targetId: "W" } })
+      }],
+      ["belongs to another cached document", { left: started }],
+      ["is on a page left again", { before: started, after: leavePage }],
+      ["is on a page that closes", {
+        before: started,
+        after: (h) =>
+          h.browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "P", targetId: "T1" } })
+      }],
+      ["attached and was detached as its page was left", {
+        before: (h) =>
+          started(h).pipe(
+            Effect.andThen(attach(h)),
+            Effect.andThen(h.emit("Target.detachedFromTarget", { sessionId: "late-W", targetId: "W" })),
+            Effect.andThen(h.settle)
+          )
+      }]
+    ]
+    for (const [what, { after, before, left }] of quiet) {
+      it.live(`isn't warned about where it ${what}`, () =>
+        timed((h, pass) =>
+          Effect.gen(function*() {
+            if (before !== undefined) yield* before(h)
+            yield* leavePage(h)
+            if (left !== undefined) yield* left(h)
+            yield* restorePage(h)
+            if (after !== undefined) yield* after(h).pipe(Effect.andThen(h.settle))
+            yield* pass(5_000)
+            assert.deepStrictEqual(h.warnings.filter((text) => text.includes("hasn't started")), [])
+          })
+        ))
+    }
+
+    it.live("is warned about once, however often its page is restored", () =>
+      timed((h, pass) =>
+        Effect.gen(function*() {
+          yield* started(h)
+          yield* leavePage(h)
+          yield* restorePage(h)
+          yield* pass(3_000)
+          yield* leavePage(h)
+          yield* restorePage(h)
+          // The first restore's wait ends here, and says nothing
+          yield* pass(2_000)
+          assert.deepStrictEqual(h.warnings, [])
+          yield* pass(3_000)
+          assert.deepStrictEqual(h.warnings, [warning(h)])
+          yield* leavePage(h)
+          yield* restorePage(h)
+          yield* pass(5_000)
+          assert.deepStrictEqual(h.warnings, [warning(h)])
+        })
+      ))
   })
 
   it.live("attaches to a cached cross-site iframe again and sets it up without running script in it", () =>
