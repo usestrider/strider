@@ -10,7 +10,6 @@ import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import { site } from "../adapter/harness.ts"
 import { firefox } from "../browsers.ts"
-import { connection } from "../failureTrace.ts"
 import { connectionState, firefoxStartable } from "./connectionState.ts"
 
 connectionState(
@@ -68,169 +67,39 @@ const idle = "onmessage = () => {}"
 /** A worker that starts a worker, and says so once that one runs. */
 const nested = `const inner = ${worker(`postMessage("up"); ${idle}`)}; inner.onmessage = () => postMessage("up")`
 
-/** How long each step of `openTabs` may take. */
-const stepLimit = 5_000
+/** A worker's script that has `report` run in the document once the worker runs. */
+const reporting = (source: string, report: string) => `const w = ${worker(source)}; w.onmessage = () => { ${report} }`
 
-/** How long each read that says why a step got no answer may take. */
-const readLimit = 1_000
-
-/** The start of a message, short enough for an error to hold many. */
-const shortened = (message: string) => message.length > 300 ? `${message.slice(0, 300)}…` : message
-
-const tabName = (index: number) => ["first tab", "second tab"][index] ?? `tab ${index + 1}`
-
-/**
- * Opens each tab's document over a BiDi session of its own, and waits for the ready message of each worker it expects.
- * The first tab is the one the browser started with. The session ends before this returns, leaving what `after` ran.
- * A step that fails or gets no answer in time throws an error that names it, with the messages sent and received and,
- * for a step on a tab, what the tab showed then.
- */
-const openTabs = (endpoint: string, tabs: ReadonlyArray<{ readonly url: string; readonly after?: string }>) =>
-  Effect.promise(async () => {
-    const record = connection("firefox-open-tabs")
-    const traffic: Array<string> = []
-    const note = (kind: "send" | "receive", message: string) => {
-      record(kind, message)
-      traffic.push(`${kind} ${shortened(message)}`)
-    }
-    const ws = new WebSocket(`${endpoint}/session`)
-    const opened = new Promise((resolve) => ws.addEventListener("open", resolve))
-    const lost = new Promise<never>((_, reject) => {
-      ws.addEventListener("error", () => reject(new Error("the socket failed")))
-      ws.addEventListener("close", ({ code }) => reject(new Error(`the socket closed with code ${code}`)))
-    })
-    // A socket that closes with no step waiting is no failure
-    lost.catch(() => {})
-    const pending = new Map<number, (data: any) => void>()
-    ws.addEventListener("message", (message) => {
-      note("receive", String(message.data))
-      const data = JSON.parse(String(message.data))
-      pending.get(data.id)?.(data)
-    })
-    const within = async <A>(step: string, limit: number, answer: Promise<A>) => {
-      const started = performance.now()
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const late = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("no answer")), limit)
-      })
-      try {
-        return await Promise.race([answer, lost, late])
-      } catch (cause) {
-        throw new Error(`${step}: ${(cause as Error).message}, after ${Math.round(performance.now() - started)} ms`, {
-          cause: cause
-        })
-      } finally {
-        clearTimeout(timer)
-      }
-    }
-    let next = 0
-    const call = (step: string, method: string, params: object, limit = stepLimit) => {
-      const id = ++next
-      const answer = new Promise<any>((resolve, reject) => {
-        pending.set(id, (data) => {
-          if (data.type === "success") resolve(data.result)
-          else reject(new Error(String(data.message)))
-        })
-        const message = JSON.stringify({ id, method, params })
-        note("send", message)
-        ws.send(message)
-      })
-      return within(`${step}: ${method}`, limit, answer)
-    }
-    /** What a tab showed when a step on it failed. A tab not yet created has only the tree to show. */
-    const read = (context: string | undefined) => {
-      const evaluate = (expression: string) =>
-        call("read", "script.evaluate", { expression, target: { context }, awaitPromise: false }, readLimit)
-      const reads = context === undefined ? [] : [
-        ["worker messages noted", () => evaluate("String(window.posted)")] as const,
-        ["document.readyState", () => evaluate("document.readyState")] as const
-      ]
-      return Promise.all(
-        [...reads, ["tree", () => call("read", "browsingContext.getTree", {}, readLimit)] as const].map(
-          ([name, answer]) =>
-            answer().then(
-              // Each long string, such as a URL, is cut by itself, so every tab in the tree shows
-              (result) =>
-                `${name}: ${
-                  JSON.stringify(
-                    result.result ?? result,
-                    (_, value) => typeof value === "string" && value.length > 60 ? `${value.slice(0, 60)}…` : value
-                  )
-                }`,
-              (error: Error) => `${name}: ${error.message}`
-            )
-        )
-      )
-    }
-    let tab: { readonly context: string | undefined } | undefined
-    try {
-      await within("open the socket", stepLimit, opened)
-      await call("session", "session.new", {
-        capabilities: { alwaysMatch: { unhandledPromptBehavior: { default: "ignore" } } }
-      })
-      const { contexts } = await call("session", "browsingContext.getTree", {})
-      for (const [index, { after, url }] of tabs.entries()) {
-        const name = tabName(index)
-        tab = { context: undefined }
-        const context = index === 0
-          ? contexts[0].context
-          : (await call(name, "browsingContext.create", { type: "tab" })).context
-        tab = { context }
-        await call(name, "browsingContext.navigate", { context, url, wait: "complete" })
-        // Waits for the document's workers to be running
-        await call(name, "script.evaluate", {
-          expression: "window.ready",
-          target: { context },
-          awaitPromise: true
-        })
-        if (after !== undefined) {
-          await call(name, "script.evaluate", { expression: after, target: { context }, awaitPromise: false })
-        }
-      }
-      tab = undefined
-      await call("session", "session.end", {})
-    } catch (cause) {
-      // The messages as they stood at the failure, before the reads add theirs
-      const sofar = [...traffic]
-      const shown = tab === undefined ? [] : await read(tab.context)
-      throw new Error([(cause as Error).message, ...shown, "messages:", ...sofar].join("\n"), { cause: cause })
-    } finally {
-      ws.close()
-    }
-  })
-
-/**
- * A document that starts a worker, and resolves `window.ready` once it has posted a message, noting it in
- * `window.posted` by the given name.
- */
-const withWorker = (name: string) =>
-  `<script>window.posted = []; const w = ${worker(`postMessage("up"); ${idle}`)}; ` +
-  `window.ready = new Promise((up) => w.onmessage = () => { posted.push("${name}"); up() })</script>`
+/** Tells the site that a document's worker runs. */
+const report = (name: string) => `fetch("/reported?worker=${name}")`
 
 it.live(
   "lists the workers pages already had once connected",
   () =>
     Effect.gen(function*() {
-      const { crossSite, origin } = yield* site
-      const { endpoint } = yield* startable.start
+      const { crossSite, origin, requested, served } = yield* site
       const page = (at: string, html: string) => `${at}/fixture?html=${encodeURIComponent(html)}`
-      // The frame loads before the page's load event, and reports its worker to the page
-      const frame = page(
-        crossSite,
-        `<script>const w = ${worker(`postMessage("up"); ${idle}`)}; w.onmessage = () => parent.postMessage("up", "*")` +
-          `</script>`
-      )
+      const up = `postMessage("up"); ${idle}`
+      const frame = page(crossSite, `<script>${reporting(up, report("frame"))}</script>`)
       const first = page(
         origin,
-        `<script>window.posted = []; const frameUp = new Promise((up) => ` +
-          `addEventListener("message", () => { posted.push("frame"); up() }))</script>` +
-          `<iframe src="${frame}"></iframe>` +
-          `<script>const w = ${worker(nested)}; ` +
-          `window.ready = Promise.all([frameUp, ` +
-          `new Promise((up) => w.onmessage = () => { posted.push("nested"); up() })])</script>`
+        `<iframe src="${frame}"></iframe><script>${reporting(nested, report("nested"))}</script>`
       )
-      const second = page(origin, withWorker("second"))
-      yield* openTabs(endpoint, [{ url: first }, { url: second, after: `setTimeout(() => alert("x"), 0)` }])
+      // The alert opens in the task that reports, so it is open by the time the report arrives
+      const second = page(
+        origin,
+        `<script>${reporting(up, `${report("second")}; alert("x"); ${report("closed")}`)}</script>`
+      )
+      // No WebDriver session is open while the pages load: with one, Firefox can leave a worker stuck while it starts
+      // another
+      const { endpoint } = yield* startable.startOn([first, second])
+      yield* Effect.forEach(["frame", "nested", "second"], (name) =>
+        requested(`/reported?worker=${name}`).pipe(
+          Effect.timeoutOrElse({
+            duration: "5 seconds",
+            orElse: () => Effect.die(new Error(`the ${name} worker never reported`))
+          })
+        ), { concurrency: "unbounded", discard: true })
       const context = yield* Layer.build(
         startable.attach(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
       )
@@ -242,6 +111,8 @@ it.live(
         origins.sort((a, b) => a.length - b.length),
         [[origin], [origin, origin, crossSite].sort()]
       )
+      // The second page's script hasn't got past its alert, so connecting left it open
+      assert.notInclude(served.map((request) => request.path), "/reported?worker=closed")
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   60_000
 )

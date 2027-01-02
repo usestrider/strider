@@ -63,26 +63,28 @@ export const chromiumStartable = (
   })
 })
 
-/** Firefox with its remote agent, attached through its BiDi WebSocket. */
+/**
+ * Firefox with its remote agent, attached through its BiDi WebSocket. `startOn` opens a tab on each URL in place of
+ * the blank one, and they load with no WebDriver session open.
+ */
 export const firefoxStartable = (
   attach: (endpoint: string) => Layer.Layer<Browser.Browser, unknown, Socket.WebSocketConstructor>
-): Startable => ({
-  executable: firefox.executable,
-  attach,
-  start: Effect.gen(function*() {
+): Startable & { readonly startOn: (urls: ReadonlyArray<string>) => Startable["start"] } => {
+  const startOn = Effect.fnUntraced(function*(urls: ReadonlyArray<string>) {
     const fs = yield* FileSystem.FileSystem
     const dir = yield* fs.makeTempDirectoryScoped({ prefix: "strider-connection-" })
     yield* fs.writeFileString(`${dir}/user.js`, FirefoxLauncher.userJs(FirefoxLauncher.profilePrefs.automation))
     const launched = yield* Launch.spawn(
       firefox.executable,
-      ["--headless", "--remote-debugging-port=0", "--no-remote", "--profile", dir, "about:blank"],
+      ["--headless", "--remote-debugging-port=0", "--no-remote", "--profile", dir, ...urls],
       dir,
       {}
     )
     const listening = yield* launched.stderrLine(/WebDriver BiDi listening on (ws:\/\/\S+)/)
     return { endpoint: Option.getOrThrow(listening)[1]!, process: launched.handle }
   })
-})
+  return { executable: firefox.executable, attach, start: startOn(["about:blank"]), startOn }
+}
 
 /** The reason a refused `close` gave, as a `BrowserError`'s. */
 const refusal = <A, E>(exit: Exit.Exit<A, E>) => {
