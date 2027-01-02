@@ -201,6 +201,7 @@ const downloadSite = (hold: boolean) =>
  * has an iframe on another site whose dedicated worker fetches it (`/worker`), and every other path answers `server`.
  * `/cross-site-worker-left` has that worker's iframe answer `/pending` itself as it's left: its `pagehide` asks for
  * `/left`, which answers, and then keeps its main thread busy, so the worker isn't frozen yet as the answer arrives.
+ * Restored, it has the worker fetch `/again`, which the next leave answers the same way.
  */
 const heldSite = Effect.gen(function*() {
   let resolve: (response: http.ServerResponse) => void
@@ -213,7 +214,8 @@ const heldSite = Effect.gen(function*() {
     "/worker": `<script>
 const get = (path) => 'fetch("' + location.origin + path + '").then((r) => r.text()).then((text) => { postMessage(text)'
 const again = location.search === "?again" ? '; ' + get("/again") + ' })' : ''
-const source = get("/pending") + again + ' })'
+const told = location.search === "?left" ? '; onmessage = () => ' + get("/again") + ' })' : ''
+const source = get("/pending") + again + ' })' + told
 const worker = new Worker(URL.createObjectURL(new Blob([source])))
 worker.onmessage = (event) => document.body.append(event.data)
 if (location.search === "?left") addEventListener("pagehide", () => {
@@ -221,13 +223,16 @@ if (location.search === "?left") addEventListener("pagehide", () => {
   const until = performance.now() + 200
   while (performance.now() < until);
 })
+if (location.search === "?left") addEventListener("pageshow", (event) => { if (event.persisted) worker.postMessage("") })
 </script>`
   }
+  let left = 0
   const server = http.createServer((request, response) => {
     if (request.url === "/pending") return resolve(response)
     if (request.url === "/again") return resolveAgain(response)
     if (request.url === "/left") {
-      held.then((pending) => pending.end("answered"))
+      const answer = left++ === 0 ? held : heldAgain
+      answer.then((pending) => pending.end("answered"))
       return response.end()
     }
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
@@ -2919,10 +2924,11 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
           "reports the end of a fetch of a cross-site iframe's worker answered as its page is left",
           () =>
             Effect.gen(function*() {
-              const { held, origin } = yield* heldSite
+              const { held, heldAgain, origin } = yield* heldSite
               yield* Effect.scoped(Effect.gen(function*() {
                 const page = yield* SharedContext.newPage
                 const sent = yield* NetworkRequest.next(page, { url: "**/pending" })
+                const again = yield* NetworkRequest.next(page, { url: "**/again" })
                 yield* page.goto(`${origin}/cross-site-worker-left`, { waitUntil: "load" })
                 yield* Effect.promise(() => held)
                 const end = yield* NetworkRequest.end(page, yield* sent)
@@ -2930,6 +2936,13 @@ export const modules = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer.
                 assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
                 yield* Expect.toHaveText(page.frame(page.locator("iframe")).locator("body"), /answered/)
                 assert.strictEqual((yield* end.pipe(Deadline.within("5 seconds")))._tag, "Finished")
+                // And as the restored page is left again
+                yield* Effect.promise(() => heldAgain)
+                const secondEnd = yield* NetworkRequest.end(page, yield* again)
+                yield* page.goto(`${origin}/other`, { waitUntil: "load" })
+                assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+                yield* Expect.toHaveText(page.frame(page.locator("iframe")).locator("body"), /answeredanswered/)
+                assert.strictEqual((yield* secondEnd.pipe(Deadline.within("5 seconds")))._tag, "Finished")
               }))
             }),
           timeout
