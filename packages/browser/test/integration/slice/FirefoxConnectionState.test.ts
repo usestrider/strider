@@ -85,11 +85,7 @@ it.live(
         origin,
         `<iframe src="${frame}"></iframe><script>${reporting(nested, report("nested"))}</script>`
       )
-      // The alert opens in the task that reports, so it is open by the time the report arrives
-      const second = page(
-        origin,
-        `<script>${reporting(up, `${report("second")}; alert("x"); ${report("closed")}`)}</script>`
-      )
+      const second = page(origin, `<script>${reporting(up, report("second"))}</script>`)
       // No WebDriver session is open while the pages load: with one, Firefox can leave a worker stuck while it starts
       // another
       const { endpoint } = yield* startable.startOn([first, second])
@@ -100,9 +96,31 @@ it.live(
             orElse: () => Effect.die(new Error(`the ${name} worker never reported`))
           })
         ), { concurrency: "unbounded", discard: true })
-      const context = yield* Layer.build(
-        startable.attach(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
-      )
+      const attach = startable.attach(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
+      // The alert is opened from a session of its own, which can wait until Firefox reports it open, and whose end
+      // leaves it open. The workers can't load under that session, so it starts once all of them run.
+      yield* Effect.gen(function*() {
+        const browser = Context.get(yield* Layer.build(attach), Browser.Browser)
+        const tabs = yield* Effect.filter(
+          yield* browser.pages,
+          (each) => Effect.map(each.url, (url) => url === second)
+        )
+        const tab = tabs[0]!
+        yield* Effect.scoped(Effect.flatMap(tab.control, (control) =>
+          control.evaluateInMainWorld(() => {
+            setTimeout(() => {
+              alert("x")
+              void fetch("/reported?worker=closed")
+            }, 0)
+          })))
+        yield* tab.status.waitFor((status) => status._tag === "Open" && Option.isSome(status.prompt)).pipe(
+          Effect.timeoutOrElse({
+            duration: "5 seconds",
+            orElse: () => Effect.die(new Error("the second tab never had a prompt open (status.prompt)"))
+          })
+        )
+      }).pipe(Effect.scoped)
+      const context = yield* Layer.build(attach)
       const defaultContext = yield* Context.get(context, Browser.Browser).defaultContext.control
       const listed = yield* Effect.forEach(yield* defaultContext.pages, (each) => each.workers)
       // A blob URL names the origin of the document that made it, which tells each page's workers from the other's
@@ -111,7 +129,7 @@ it.live(
         origins.sort((a, b) => a.length - b.length),
         [[origin], [origin, origin, crossSite].sort()]
       )
-      // The second page's script hasn't got past its alert, so connecting left it open
+      // The script hasn't got past its alert, so neither the first connection's end nor the second's start closed it
       assert.notInclude(served.map((request) => request.path), "/reported?worker=closed")
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   60_000

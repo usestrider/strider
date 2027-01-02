@@ -80,8 +80,18 @@ export const firefoxStartable = (
       dir,
       {}
     )
-    const listening = yield* launched.stderrLine(/WebDriver BiDi listening on (ws:\/\/\S+)/)
-    return { endpoint: Option.getOrThrow(listening)[1]!, process: launched.handle }
+    const missing = (when: string) =>
+      Effect.flatMap(
+        launched.stderrTail,
+        (tail) =>
+          Effect.die(new Error(`Firefox printed no "WebDriver BiDi listening on" line ${when}. Its stderr:\n${tail}`))
+      )
+    const listening = yield* launched.stderrLine(/WebDriver BiDi listening on (ws:\/\/\S+)/).pipe(
+      // Strider's own default for a launch
+      Effect.timeoutOrElse({ duration: "30 seconds", orElse: () => missing("within 30 seconds") })
+    )
+    if (Option.isNone(listening)) return yield* missing("before its stderr ended")
+    return { endpoint: listening.value[1]!, process: launched.handle }
   })
   return { executable: firefox.executable, attach, start: startOn(["about:blank"]), startOn }
 }
