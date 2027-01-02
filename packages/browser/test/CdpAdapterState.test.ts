@@ -26217,6 +26217,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       holdAutoAttach?: string | undefined
       /** The sessions whose `Runtime.enable` the test answers, through `pendingRead`. */
       held?: ReadonlyArray<string> | undefined
+      /** The sessions of workers that run no task, as in a cached document: a promise awaited on one isn't answered. */
+      stopped?: ReadonlyArray<string> | undefined
     } = {
       mode: "attach",
       answer: [],
@@ -26296,6 +26298,8 @@ describe("CDP frames of a page the back/forward cache restores", () => {
           continue
         }
         if (command.method === "Runtime.evaluate") {
+          const { awaitPromise } = command.params as { readonly awaitPromise?: boolean }
+          if (awaitPromise === true && attaching.stopped?.includes(command.sessionId!) === true) continue
           yield* reply({ result: { type: "string", value: "ran" } })
           continue
         }
@@ -31714,39 +31718,78 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       ))
   }
 
+  const nextFrame = frameInfo("T1", "L2", `${url}next`)
+  /** A resync reads the next document's tree before the attach it held, of a worker of the first, is handled. */
+  const resyncPastAttach = Effect.fnUntraced(function*(h: Harness) {
+    yield* startLeaving(h)
+    // The page session holds the attach and detach while the tree read catches up to the next document
+    h.trees.held = true
+    yield* resync(h)
+    yield* attachedAndDetached(h)
+    yield* commitNext(h)
+    h.trees.current = { frame: nextFrame }
+    yield* h.answerTree
+    h.trees.held = false
+  })
+  /** The page goes forward to the next document, which the back/forward cache restores. */
+  const restoreNext = Effect.fnUntraced(function*(h: Harness) {
+    yield* h.emit("Page.frameStartedNavigating", {
+      frameId: "T1",
+      loaderId: "forward",
+      url: nextFrame.url,
+      navigationType: "historyDifferentDocument"
+    })
+    yield* h.emit("Runtime.executionContextsCleared", {})
+    yield* h.emit("Runtime.executionContextCreated", context(3, "T1"))
+    yield* h.emit("Page.frameNavigated", { frame: nextFrame, type: "BackForwardCacheRestore" })
+    yield* h.settle
+  })
+
   it.live("does not list a worker under the next document when a resync spans its attach and the commit", () =>
     run((h) =>
       Effect.gen(function*() {
         restoredWorker(h)
-        yield* startLeaving(h)
-        // The page session holds the attach and detach while the tree read catches up to the next document.
-        h.trees.held = true
-        yield* resync(h)
-        yield* attachedAndDetached(h)
-        yield* commitNext(h)
-        const next = frameInfo("T1", "L2", `${url}next`)
-        h.trees.current = { frame: next }
-        yield* h.answerTree
-        h.trees.held = false
+        yield* resyncPastAttach(h)
         h.trees.current = tree()
         yield* restorePage(h)
-        const first = askedForW(h)
-        // Go forward again. Only the first document owns W.
-        h.trees.current = { frame: next }
+        const first = { asked: askedForW(h), listed: listedWorkers(h) }
+        h.trees.current = { frame: nextFrame }
+        yield* detach(h, "kept-W")
+        yield* restoreNext(h)
+        assert.deepStrictEqual(h.ended().slice(-2), ["Restored", "Restored"])
+        assert.deepStrictEqual(
+          { first, next: { asked: askedForW(h).slice(first.asked.length), listed: listedWorkers(h) } },
+          { first: { asked: ["P"], listed: 1 }, next: { asked: [], listed: 0 } }
+        )
+      })
+    ))
+
+  it.live("lists a worker only under its document when the next one is restored first after a resync", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        restoredWorker(h)
+        yield* resyncPastAttach(h)
         yield* h.emit("Page.frameStartedNavigating", {
           frameId: "T1",
-          loaderId: "forward",
-          url: next.url,
-          navigationType: "historyDifferentDocument"
+          loaderId: "L3",
+          url: `${url}third`,
+          navigationType: "differentDocument"
         })
-        if (first.length > 0) yield* detach(h, "kept-W")
-        yield* h.emit("Runtime.executionContextsCleared", {})
-        yield* h.emit("Runtime.executionContextCreated", context(3, "T1"))
-        yield* h.emit("Page.frameNavigated", { frame: next, type: "BackForwardCacheRestore" })
+        yield* h.emit("Page.frameNavigated", { frame: frameInfo("T1", "L3", `${url}third`), type: "Navigation" })
         yield* h.settle
-        assert.deepStrictEqual(h.ended().slice(-2), ["Restored", "Restored"])
-        assert.deepStrictEqual(askedForW(h).slice(first.length), [])
-        assert.strictEqual(listedWorkers(h), 0)
+        // Its document is still cached
+        h.attaching.stopped = ["kept-W"]
+        h.trees.current = { frame: nextFrame }
+        yield* restoreNext(h)
+        yield* h.listing
+        const next = { asked: askedForW(h), listed: listedWorkers(h) }
+        h.trees.current = tree()
+        yield* detach(h, "kept-W")
+        yield* restorePage(h)
+        assert.deepStrictEqual(
+          { next, first: { asked: askedForW(h).slice(next.asked.length), listed: listedWorkers(h) } },
+          { next: { asked: ["P"], listed: 0 }, first: { asked: ["P"], listed: 1 } }
+        )
       })
     ))
 
