@@ -9359,6 +9359,10 @@ describe("CDP iframes handed back to their page's session", () => {
             Effect.suspend(() => {
               if (command.method.startsWith("Fetch.")) sent.push(`${key} ${command.method}`)
               if (command.method === "Fetch.enable") enabled.push(command.params)
+              // What a restored page's session says it holds
+              if (command.method === "Page.getFrameTree") {
+                return Effect.succeed({ frameTree: { frame: { id: "T1", loaderId: "restored" } } })
+              }
               return key === "browser" && options?.browserRefuses === true
                 ? Effect.fail(crashedReply)
                 : Effect.succeed({})
