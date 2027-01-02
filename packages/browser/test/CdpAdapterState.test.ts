@@ -26722,6 +26722,41 @@ describe("CDP frames of a page the back/forward cache restores", () => {
   const resync = (h: Effect.Success<ReturnType<typeof harness>>) =>
     h.emit("Page.frameNavigated", {}).pipe(Effect.andThen(h.settle))
 
+  it.live("ends a held iframe call when its realm ends during a page resync", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* h.emit("Runtime.executionContextCreated", context(7, "child"), "child")
+        yield* h.leaveAndReturn
+        yield* h.settle
+        const realm = h.facts.find((fact) => fact._tag === "RealmAdded")!.realm
+        // Lose an event on the page. Its tree is still outstanding when the iframe clears its own contexts.
+        h.trees.held = true
+        yield* h.emit("Page.frameNavigated", {})
+        const read = yield* h.pendingRead
+        const call = yield* h.adapter.evaluate(realm, {
+          functionDeclaration: "() => 1",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
+        yield* h.settle
+        assert.isUndefined(call.pollUnsafe())
+        yield* h.emit("Runtime.executionContextsCleared", {}, "child")
+        yield* h.settle
+        assert.isTrue(h.facts.some((fact) => fact._tag === "RealmRemoved" && fact.realm === realm))
+        const ended = call.pollUnsafe()
+        yield* h.browser.receive({ id: read, sessionId: "P", result: { frameTree: tree() } })
+        yield* h.settle
+        const error = Option.getOrThrow(Exit.findErrorOption(yield* Fiber.join(call)))
+        assert.strictEqual(error.reason._tag, "Gone")
+        assert.isFalse(h.sent.some((command) => command.method === "Runtime.callFunctionOn"))
+        assert.isDefined(ended, "the call still waits for the page's tree after its realm ended")
+      })
+    ))
+
   it.live("folds the page's events after a resync during a traversal", () =>
     run((h) =>
       Effect.gen(function*() {
