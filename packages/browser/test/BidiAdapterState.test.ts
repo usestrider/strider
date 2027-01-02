@@ -9654,6 +9654,8 @@ describe("BidiAdapter state", () => {
      * commits it under the same one
      */
     readonly mislabels?: "restarted" | "twice"
+    /** That commit comes before the request is out, between the command's start and its request */
+    readonly requestAfter?: boolean
     /** The last command's request is aborted after that commit */
     readonly abortsAfter?: boolean
     /** The last command's own request redirects to the interrupted load's URL, and that is what it commits */
@@ -9786,7 +9788,8 @@ describe("BidiAdapter state", () => {
     }
     if (options.mislabels !== undefined) {
       event("browsingContext.navigationStarted", info("M", 527, url))
-      event("network.beforeRequestSent", request("M", "second", 528, url))
+      const requested = () => event("network.beforeRequestSent", request("M", "second", 528, url))
+      if (options.requestAfter !== true) requested()
       if (options.redirects === true) {
         const moved = { ...response, status: 302, headers: [{ name: "location", value: sent(options.stale) }] }
         event("network.responseStarted", { ...request("M", "second", 529, url), response: moved })
@@ -9799,6 +9802,7 @@ describe("BidiAdapter state", () => {
       }
       event("browsingContext.navigationCommitted", info("M", 530, options.stale))
       const old = page.document!.id
+      if (options.requestAfter === true) requested()
       event("browsingContext.domContentLoaded", info("M", 527, options.stale))
       if (options.mislabels === "restarted") event("browsingContext.load", info("M", 527, options.stale))
       if (options.reply === "between") yield* reply
@@ -10192,8 +10196,131 @@ describe("BidiAdapter state", () => {
           interrupting({ ...options, loadOf, mislabels: "restarted", abortsAfter: true, reply }))
       }
     }
+    for (const mislabels of ["restarted", "twice"] as const) {
+      for (const loadOf of ["command", "page"] as const) {
+        for (const [name, options] of [["goto", sameGoto], ["reload", reloads]] as const) {
+          it.effect(`commits a ${name}'s own document when a ${loadOf}'s load of the same URL commits before its request (${mislabels}), the reply ${when}`, () =>
+            interrupting({ ...options, loadOf, mislabels, requestAfter: true, reply }))
+        }
+      }
+    }
     it.effect(`keeps the document a goto redirects to where an interrupted load was going, the reply ${when}`, () =>
       interrupting({ ...gotos, mislabels: "twice", redirects: true, reply }))
+  }
+
+  // The page's load A is replaced by goto B, and A's page commits under B. Then C replaces B as B's response arrives,
+  // and B's page commits under C before C's response
+  for (const method of ["goto", "reload"] as const) {
+    it.effect(`commits a ${method}'s own document when a goto that showed the page it replaced is replaced in turn`, () =>
+      Effect.gen(function*() {
+        const origin = "http://example.test"
+        const first = `${origin}/slow-page`
+        const second = `${origin}/second`
+        // A reload is of A's page, which the tab shows as it is sent
+        const third = method === "goto" ? `${origin}/arrived` : first
+        const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+        const release = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
+        let calls = 0
+        const command = Effect.suspend(() => {
+          const call = calls++
+          return Effect.andThen(
+            Deferred.succeed(entered[call]!, undefined),
+            Effect.as(Deferred.await(release[call]!), {
+              navigation: call === 0 ? "B" : "C",
+              url: call === 0 ? second : third
+            })
+          )
+        })
+        const { facts, page, state } = yield* withPage({
+          "script.evaluate": { type: "success", realm: "R2", result: { type: "number", value: 0 } },
+          "browsingContext.navigate": command,
+          "browsingContext.reload": command
+        })
+        const handlers = Evaluation.register(
+          Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
+        )
+        const event = (name: string, params: unknown) => handlers.apply(name, params, { state })
+        const info = (navigation: string, millis: number, url: string) => ({
+          context: "C1",
+          navigation,
+          url,
+          timestamp: 1798661068000 + millis
+        })
+        const request = (navigation: string, id: string, millis: number, url: string) => ({
+          ...info(navigation, millis, url),
+          redirectCount: 0,
+          isBlocked: false,
+          request: { request: id, url, method: "GET", headers: [], destination: "document", bodySize: 0 }
+        })
+        const respond = (navigation: string, id: string, millis: number, url: string) => {
+          const params = {
+            ...request(navigation, id, millis, url),
+            response: { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
+          }
+          event("network.responseStarted", params)
+          event("network.responseCompleted", params)
+        }
+        let realm = "R1"
+        const commit = (navigation: string, millis: number, url: string) => {
+          const next = `R${millis}`
+          event("script.realmDestroyed", { realm })
+          event("script.realmCreated", { type: "window", context: "C1", realm: next, origin })
+          realm = next
+          event("browsingContext.navigationCommitted", info(navigation, millis, url))
+          const document = page.document!.id
+          event("browsingContext.domContentLoaded", info(navigation, millis - 1, url))
+          event("browsingContext.load", info(navigation, millis - 1, url))
+          return document
+        }
+        event("browsingContext.navigationCommitted", info("D", 0, `${origin}/`))
+
+        event("browsingContext.navigationStarted", info("A", 100, first))
+        event("network.beforeRequestSent", request("A", "a", 101, first))
+        const goto = (url: string) =>
+          Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+        const b = yield* Effect.forkChild(goto(second))
+        yield* Deferred.await(entered[0])
+        respond("A", "a", 110, first)
+        event("browsingContext.navigationFailed", info("A", 111, first))
+        event("browsingContext.navigationStarted", info("B", 120, second))
+        event("network.beforeRequestSent", request("B", "b", 121, second))
+        const shownA = commit("B", 122, first)
+        yield* Deferred.succeed(release[0], undefined)
+        const bId = yield* Fiber.join(b)
+
+        const c = yield* Effect.forkChild(
+          method === "goto" ? goto(third) : Navigation.reload(state, page.id, { ignoreCache: false })
+        )
+        yield* Deferred.await(entered[1])
+        respond("B", "b", 130, second)
+        event("browsingContext.navigationFailed", info("B", 131, second))
+        event("browsingContext.navigationStarted", info("C", 140, third))
+        event("network.beforeRequestSent", request("C", "c", 141, third))
+        const shownB = commit("C", 142, second)
+        yield* Deferred.succeed(release[1], undefined)
+        const cId = yield* Fiber.join(c)
+        respond("C", "c", 150, third)
+        commit("C", 152, third)
+        for (let turn = 0; turn < 10; turn++) yield* state.buffer.flush
+
+        const outcomes = (id: string) =>
+          facts.filter((fact) => fact._tag === "NavigationEnded").filter((fact) => fact.navigation === id)
+            .map((fact) => fact.outcome)
+        const createdBy = (document: string) => {
+          const by = facts.filter((fact) => fact._tag === "DocumentCommitted")
+            .find((fact) => fact.document === document)!.createdBy
+          return "navigation" in by ? by.navigation : undefined
+        }
+        assert.deepStrictEqual(outcomes(cId), [{
+          _tag: "Committed",
+          document: page.document!.id,
+          response: Option.some(state.requests.get("c")!.hop)
+        }])
+        assert.notStrictEqual(page.document!.id, shownB)
+        assert.strictEqual(createdBy(shownB), bId)
+        assert.deepStrictEqual(outcomes(bId).map((outcome) => outcome._tag), ["Superseded"])
+        assert.notStrictEqual(createdBy(shownA), bId)
+      }))
   }
 
   it.effect("commits a reload's own document when the page's interrupted load commits under its identity", () =>
