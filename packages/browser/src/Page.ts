@@ -1045,10 +1045,10 @@ export interface ObservedPage extends Pipeable.Pipeable, Equal.Equal, Inspectabl
    * dialog is open, they are listed once it is handled. On Firefox, those an iframe started can be listed shortly
    * after the traversal returns.
    *
-   * On Chromium, a dedicated worker that was still starting as its page was left can stay stuck once the page is
-   * restored: it answers nothing, and isn't listed. Where a restored page's worker hasn't started 5 seconds after the
-   * restore, a warning is logged; if its script isn't still loading, `page.reload` starts it again. To avoid this, wait
-   * for the worker's first message before leaving the page.
+   * On Chromium, a dedicated worker that was still starting as its page was left can be listed shortly after the
+   * traversal returns, or can stay stuck: it then answers nothing, and isn't listed. Where a restored page's worker
+   * hasn't started 5 seconds after the restore, a warning is logged; if its script isn't still loading, `page.reload`
+   * starts it again. To avoid both, wait for the worker's first message before leaving the page.
    *
    * On Chromium, a page that was already open and running when Strider attached to it, as on connecting, lists the
    * workers it had once they have run a task and answered their setup, and this waits until then. Workers of documents
@@ -1593,10 +1593,10 @@ export interface Page extends ReadonlyPage {
    * dialog is open, they are listed once it is handled. On Firefox, those an iframe started can be listed shortly
    * after the traversal returns.
    *
-   * On Chromium, a dedicated worker that was still starting as its page was left can stay stuck once the page is
-   * restored: it answers nothing, and isn't listed. Where a restored page's worker hasn't started 5 seconds after the
-   * restore, a warning is logged; if its script isn't still loading, `page.reload` starts it again. To avoid this, wait
-   * for the worker's first message before leaving the page.
+   * On Chromium, a dedicated worker that was still starting as its page was left can be listed shortly after the
+   * traversal returns, or can stay stuck: it then answers nothing, and isn't listed. Where a restored page's worker
+   * hasn't started 5 seconds after the restore, a warning is logged; if its script isn't still loading, `page.reload`
+   * starts it again. To avoid both, wait for the worker's first message before leaving the page.
    *
    * On Chromium, a page that was already open and running when Strider attached to it, as on connecting, lists the
    * workers it had once they have run a task and answered their setup, and this waits until then. Workers of documents
