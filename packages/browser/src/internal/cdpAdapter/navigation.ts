@@ -126,8 +126,9 @@ const warnOfUnstartedWorkers = (state: State, document: DocumentEntry): void => 
 }
 
 /**
- * Lists a restored document's frames and then its workers, and beside that sends the page's interception again, which
- * `restored` waits for both of. Chromium gives an interceptor only to the documents the page shows as it is sent, so
+ * Lists a restored document's frames and then its workers, and waits for the model to have them: a response still
+ * waiting for its `ExtraInfo` keeps back what is reported after it. Beside that it sends the page's interception
+ * again. `restored` waits for both. Chromium gives an interceptor only to the documents the page shows as it is sent, so
  * what was registered while this one was cached misses it until then. A request it makes as it is shown goes first.
  */
 const listRestored = (
@@ -139,7 +140,8 @@ const listRestored = (
   const done = Deferred.makeUnsafe<void>()
   document.restored = done
   const listed = restoreFrames(state, target, document, unlisted).pipe(
-    Effect.andThen(Effect.suspend(() => restoreWorkers(state, target, document) ?? Effect.void))
+    Effect.andThen(Effect.suspend(() => restoreWorkers(state, target, document) ?? Effect.void)),
+    Effect.andThen(state.buffer.delivered)
   )
   const work = Effect.all([handBackIntercepts(state, target, document.frame.page).pipe(Effect.ignore), listed], {
     concurrency: "unbounded",
@@ -774,8 +776,8 @@ export const traverse = Effect.fnUntraced(function*(
 })
 
 /**
- * Waits until a restored document's frames and workers are listed and the page's interception is sent again, or until
- * the document is left, its page ends, or a dialog is open, which holds back the browser's answer.
+ * Waits until a restored document's frames and workers are in the model and the page's interception is sent again, or
+ * until the document is left, its page ends, or a dialog is open, which holds back the browser's answer.
  */
 export const restored = (state: State, id: L1Target.DocumentId): Effect.Effect<void> =>
   Effect.suspend(() => {
