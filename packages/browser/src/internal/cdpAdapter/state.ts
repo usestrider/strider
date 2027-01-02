@@ -450,6 +450,11 @@ export interface TargetEntry {
    */
   bodyMirror?: ProtocolClient.Session | undefined
   /**
+   * A second session to a page, done once attached, or with `undefined` where the attach failed: what captures of it
+   * behind another page run their screencast on (`holdFrames` in `capture.ts`).
+   */
+  captureSession?: Deferred.Deferred<ProtocolClient.Session | undefined> | undefined
+  /**
    * The body mirror's attach, done once it has been attached and its `Network.enable` written, or the attach failed.
    * Release waits on it, so a mirror whose declaring fiber was interrupted is still detached.
    */

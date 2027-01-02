@@ -1015,7 +1015,7 @@ const writeScripts = Effect.fnUntraced(function*(
  * count is kept past the target's end, because a replacement frame can attach under the same target id while an old
  * attach is still outstanding.
  */
-const attachSide = Effect.fnUntraced(function*(state: State, target: TargetEntry) {
+export const attachSide = Effect.fnUntraced(function*(state: State, target: TargetEntry) {
   const pending = () => state.sidesAttaching.get(target.targetId) ?? 0
   state.sidesAttaching.set(target.targetId, pending() + 1)
   const attached = yield* Target.attachToTarget({ targetId: target.targetId as Target.TargetID, flatten: true }).pipe(
