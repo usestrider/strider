@@ -19979,6 +19979,31 @@ describe("CDP request sizes opt-in", () => {
         assert.isFalse(state.workerContexts.has(worker))
       }).pipe(Effect.scoped))
   }
+  for (const first of ["own", "listening"] as const) {
+    it.effect(`counts a listened worker's chunk once where the ${first} session reports it first`, () =>
+      Effect.gen(function*() {
+        const { state, target, page, facts } = yield* withPage(session, false, true)
+        Object.assign(target, { page, kind: "worker", targetId: "W" })
+        state.listenedWorkers.add("W")
+        const handlers = Network.register(state.handlers)
+        const own = () => (method: string, params: unknown) =>
+          handlers.apply(method, params, State.dispatchContext(state, target))
+        const listening = () => (method: string, params: unknown) =>
+          Network.listenerReported(state, "W", method, params, 0)
+        const both = first === "own" ? [own(), listening()] : [listening(), own()]
+        own()("Network.requestWillBeSent", sent(`${origin}/landed`))
+        own()("Network.responseReceived", { ...landed, hasExtraInfo: false })
+        const chunk = { requestId: "R1", timestamp: 10, dataLength: 100, encodedDataLength: 0 }
+        for (const report of both) report("Network.dataReceived", chunk)
+        for (const report of both) report("Network.dataReceived", chunk)
+        const end = { requestId: "R1", timestamp: 11, encodedDataLength: 281 }
+        for (const report of both) report("Network.loadingFinished", end)
+        yield* state.buffer.flush
+        const observed = facts.flatMap((fact) => fact._tag === "HopSizes" ? [fact.sizes] : [])
+        assert.lengthOf(observed, 1)
+        assert.deepStrictEqual(observed[0]!.responseBodyDecodedSize, Option.some(200))
+      }).pipe(Effect.scoped))
+  }
   for (const enabled of [false, true]) {
     it.effect(`collects bytes only in its opted-in context (${enabled})`, () =>
       Effect.gen(function*() {
@@ -26278,16 +26303,32 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         }
         if (command.method === "Target.attachToTarget") {
           const targetId = (command.params as { targetId: string }).targetId
+          // The browser's session is asked only for a worker's listening session
+          const listening = command.sessionId === undefined && announced.has(targetId)
           // A target asked for again gets a session of its own
           const asked =
-            sent.filter((each) => each.method === "Target.attachToTarget" && each.params.targetId === targetId).length
-          const sessionId = asked === 1 ? `kept-${targetId}` : `kept-${targetId}-${asked}`
-          const answer = emit("Target.attachedToTarget", {
+            sent.filter((each) =>
+              each.method === "Target.attachToTarget" && each.params.targetId === targetId &&
+              (each.sessionId !== undefined || !announced.has(targetId))
+            ).length
+          const sessionId = listening
+            ? `beside-${targetId}`
+            : asked === 1
+            ? `kept-${targetId}`
+            : `kept-${targetId}-${asked}`
+          const attachment = {
             sessionId,
             waitingForDebugger: false,
-            targetInfo: info(targetId, targetId === "W" ? "worker" : "iframe", { url: `https://${targetId}.test/` })
-          }, command.sessionId).pipe(Effect.andThen(reply({ sessionId })))
-          if (attaching.mode === "attach" && attaching.refuseTarget !== targetId) yield* answer
+            targetInfo: info(targetId, listening || targetId === "W" ? "worker" : "iframe", {
+              url: `https://${targetId}.test/`
+            })
+          }
+          // The browser's session has no id, and `emit` would give the page's
+          const said = listening
+            ? browser.receive({ method: "Target.attachedToTarget", params: attachment })
+            : emit("Target.attachedToTarget", attachment, command.sessionId)
+          const answer = said.pipe(Effect.andThen(reply({ sessionId })))
+          if (listening || (attaching.mode === "attach" && attaching.refuseTarget !== targetId)) yield* answer
           else if (attaching.mode === "hold") attaching.answer.push(answer)
           else {
             yield* browser.receive({
@@ -26979,7 +27020,9 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     h.emit("Target.detachedFromTarget", { sessionId }, parent).pipe(Effect.andThen(h.settle))
   const to = (h: Harness, sessionId: string) =>
     h.sent.filter((command) => command.sessionId === sessionId).map((command) => command.method)
-  const attaches = (h: Harness) => h.sent.filter((command) => command.method === "Target.attachToTarget")
+  /** The attaches asked for on a page's or a frame's session: the browser's is asked only for listening sessions. */
+  const attaches = (h: Harness) =>
+    h.sent.filter((command) => command.method === "Target.attachToTarget" && command.sessionId !== undefined)
   /** A route, which gives a cached iframe a session of its own even with no request in flight. */
   const route = (h: Harness) =>
     h.adapter.declare({ _tag: "Browser" } as any, { _tag: "Intercept", patterns: ["*"], phases: ["request"] })
@@ -27802,6 +27845,147 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* back(h)
         assert.lengthOf(attaches(h), 1)
         assert.isTrue(traversed(h))
+      })
+    ))
+
+  /** A cross-site iframe's worker, whose listening session is `beside-W`, with a fetch in flight. */
+  const workerFetching = Effect.fnUntraced(function*(h: Harness) {
+    yield* route(h)
+    yield* h.attachIframe("child", "T1")
+    yield* h.settle
+    yield* attachWorker(h, "W", "worker", "child")
+    yield* workerFetch(h, "worker", "child", "held")
+  })
+  const heldResponse = (hasExtraInfo: boolean) => {
+    const response = landedAs({ hasExtraInfo, fromDiskCache: false })
+    return {
+      ...response,
+      ...childFetch,
+      requestId: "held",
+      response: received({ ...response.response, url: `${child}held` })
+    }
+  }
+  const heldEnd = { requestId: "held", timestamp: 1, encodedDataLength: 4 }
+  const heldAnswer = (h: Harness, session: string, hasExtraInfo = false) =>
+    h.emit("Network.responseReceived", heldResponse(hasExtraInfo), session).pipe(
+      Effect.andThen(h.emit("Network.loadingFinished", heldEnd, session)),
+      Effect.andThen(h.settle)
+    )
+  /** The held fetch's response and end, each reported once. */
+  const endedOnce = (h: Harness, url = `${child}held`) => {
+    const hops = hopsTo(h, url)
+    assert.lengthOf(hops, 1)
+    assert.deepStrictEqual(finished(h).filter((hop) => hop === hops[0]), hops)
+    assert.lengthOf(h.facts.filter((fact) => fact._tag === "ResponseReceived" && fact.response.hop === hops[0]), 1)
+  }
+
+  it.live("reports the end of a cached iframe's worker's fetch answered before the worker is attached again", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* workerFetching(h)
+        yield* leave(h)
+        // Its `ExtraInfo` would have come on the iframe's ended session
+        yield* heldAnswer(h, "beside-W", true)
+        endedOnce(h)
+        yield* attachWorker(h, "W", "kept-W", "kept-child")
+        yield* goBack(h)
+        endedOnce(h)
+      })
+    ))
+
+  it.live("reports the end a worker's listening session heard before its iframe's session detached", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* workerFetching(h)
+        yield* heldAnswer(h, "beside-W", true)
+        yield* leave(h)
+        endedOnce(h)
+      })
+    ))
+
+  for (const [first, second] of [["worker", "beside-W"], ["beside-W", "worker"]] as const) {
+    it.live(`reports a worker's fetch once where ${first} reports it before ${second}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          yield* workerFetching(h)
+          yield* h.emit("Network.responseReceived", heldResponse(false), first)
+          yield* h.emit("Network.responseReceived", heldResponse(false), second)
+          yield* h.emit("Network.loadingFinished", heldEnd, first)
+          yield* h.emit("Network.loadingFinished", heldEnd, second)
+          yield* h.settle
+          endedOnce(h)
+        })
+      ))
+
+    it.live(`reports a worker's redirect once where ${first} reports it before ${second}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          yield* workerFetching(h)
+          const moved = {
+            ...childSent(`${child}moved`, { status: 302, location: `${child}moved` } as never),
+            requestId: "held",
+            loaderId: "",
+            redirectResponse: { ...heldResponse(false).response, status: 302, responseTime: 5 }
+          }
+          yield* h.emit("Network.requestWillBeSent", moved, first)
+          yield* h.emit("Network.requestWillBeSent", moved, second)
+          yield* heldAnswer(h, "beside-W")
+          yield* heldAnswer(h, "worker")
+          assert.lengthOf(hopsTo(h, `${child}held`), 1)
+          assert.lengthOf(hopsTo(h, `${child}moved`), 1)
+          assert.deepStrictEqual(finished(h), [...hopsTo(h, `${child}held`), ...hopsTo(h, `${child}moved`)])
+        })
+      ))
+  }
+
+  it.live("reports a redirect of a worker's fetch heard only while its iframe is cached", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* workerFetching(h)
+        yield* leave(h)
+        yield* h.emit("Network.requestWillBeSent", {
+          ...childSent(`${child}moved`),
+          requestId: "held",
+          loaderId: "",
+          redirectResponse: { ...heldResponse(false).response, status: 302, responseTime: 5 }
+        }, "beside-W")
+        yield* heldAnswer(h, "beside-W")
+        assert.lengthOf(hopsTo(h, `${child}moved`), 1)
+        assert.deepStrictEqual(finished(h), [...hopsTo(h, `${child}held`), ...hopsTo(h, `${child}moved`)])
+      })
+    ))
+
+  it.live("hears a cached iframe's worker answered between its sessions as its page is left again", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* leftTwice(h, () => h.attaching.mode = "hold")
+        yield* answerSecond(h, "beside-W")
+        assert.lengthOf(hopsTo(h, `${child}second`), 1)
+        assert.deepStrictEqual(finished(h), hopsTo(h, `${child}second`))
+        assert.lengthOf(
+          h.sent.filter((command) => command.method === "Target.attachToTarget" && command.sessionId === undefined),
+          1
+        )
+      })
+    ))
+
+  it.live("asks for no listening session for a page's own worker", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.emit("Target.attachedToTarget", {
+          sessionId: "worker",
+          waitingForDebugger: false,
+          targetInfo: {
+            targetId: "W",
+            type: "worker",
+            title: "",
+            url: `${url}worker.js`,
+            attached: true,
+            parentFrameId: "T1"
+          }
+        })
+        yield* h.settle
+        assert.notInclude(h.sent.map((command) => command.method), "Target.attachToTarget")
       })
     ))
 

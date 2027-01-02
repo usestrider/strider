@@ -1431,6 +1431,18 @@ export interface RequestEntry {
    */
   extraInfoUnsure?: boolean | undefined
   /**
+   * For a request of a worker with a listening session (`State.listenedWorkers`), what tells apart the two reports of
+   * one message: the redirects folded, whether the listening session reported the end first, and how many chunks of
+   * data each session reported and how many were counted.
+   */
+  beside?: {
+    readonly redirects: Set<string>
+    ended: boolean
+    own: number
+    listener: number
+    counted: number
+  } | undefined
+  /**
    * Each hop's request body: whether it had one, and its bytes as the event carried them, kept where a body
    * collection covers the page (Q164).
    */
@@ -1786,8 +1798,9 @@ export interface State extends Kit.Ending {
    */
   readonly bodyStreams: Set<PageEntry | ContextEntry>
   /**
-   * The second sessions Strider attaches to a target it already has, whose events the fold drops: body mirrors
-   * (`TargetEntry.bodyMirror`), and those an interception write waits through while a navigation is held.
+   * The second sessions Strider attaches to a target it already has, whose events don't fold as the target's own: body
+   * mirrors (`TargetEntry.bodyMirror`), those an interception write waits through while a navigation is held, and
+   * workers' listening sessions (`listenerSessions`), of which only what they hear of requests in flight folds.
    */
   readonly sideSessions: Set<ProtocolClient.Session>
   /**
@@ -1799,6 +1812,13 @@ export interface State extends Kit.Ending {
   readonly idleSessions: Map<ProtocolClient.Session, KeptFrame>
   /** How many side session attaches each target has whose attach the fold hasn't seen yet, by target id. */
   readonly sidesAttaching: Map<string, number>
+  /**
+   * The dedicated workers of cross-site iframes given a second, listening session (`listenBeside`), by target id: once
+   * each, however often the worker's own session is replaced.
+   */
+  readonly listenedWorkers: Set<string>
+  /** The listening sessions, each with its worker's target id. They are side sessions too (`sideSessions`). */
+  readonly listenerSessions: Map<ProtocolClient.Session, string>
   /**
    * The `Network` ids of request chains credentials were sent for, by `credentialsScope`, each mapped to the target
    * holding interception while the chain can still challenge or redirect, or `undefined` once its response headers
@@ -2057,6 +2077,8 @@ export const make = (options: {
     keptFrames: new Map(),
     idleSessions: new Map(),
     sidesAttaching: new Map(),
+    listenedWorkers: new Set(),
+    listenerSessions: new Map(),
     credentialsAttempted: new Map(),
     earlyHeaders: new Map(),
     lostWhilePending: new Set(),
@@ -2107,6 +2129,8 @@ export const make = (options: {
 
 /** What a fold handler gets beside the event's params: the state, and the target whose session sent it. */
 export interface Event {
+  /** Set where a worker's listening session reports the message (`State.listenerSessions`). */
+  readonly listener?: true | undefined
   readonly state: State
   readonly target: TargetEntry | undefined
   /** The receive sequence number of the event. */

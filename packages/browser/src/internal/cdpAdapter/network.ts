@@ -32,6 +32,7 @@ import { emitResponse, mayMissExtraInfo, release, releaseIfExtraInfoMayBeMissing
 import {
   collecting,
   credentialsScope,
+  dispatchContext,
   dropCollectors,
   dropPending,
   dropProxyAuthOn,
@@ -51,6 +52,7 @@ import {
   requestInitiator,
   requestKey,
   requestOfPause,
+  requestScope,
   resumeUndecided,
   senderOf,
   settlePendingLoss,
@@ -210,6 +212,7 @@ const webSocketFrame = (
 export const eventScopes = (state: State): NonNullable<ProtocolClient.Fold["eventScopes"]> =>
   new Map([
     [Network.dataReceived.method, (session: ProtocolClient.Session) => {
+      if (state.listenerSessions.has(session)) return true
       const target = state.targets.get(session)
       if (target === undefined || target.ended) return false
       // A request that starts as durable messages turn on is kept only as its event folds
@@ -228,6 +231,60 @@ export const eventScopes = (state: State): NonNullable<ProtocolClient.Fold["even
         (page.context.requestSizes !== undefined || state.bodyStreams.has(page) || state.streaming.has(session))
     }]
   ])
+
+// ── Listening sessions ────────────────────────────────────────────────────────────────────────────────────
+
+/** What tells a request's two reports apart, where its worker has a listening session. */
+const besideOf = (state: State, request: RequestEntry) => {
+  // Most connections have none: every chunk of data passes here
+  if (
+    request.beside === undefined && state.listenedWorkers.size > 0 && request.target.kind === "worker" &&
+    state.listenedWorkers.has(request.target.targetId)
+  ) {
+    request.beside = { redirects: new Set(), ended: false, own: 0, listener: 0, counted: 0 }
+  }
+  return request.beside
+}
+
+const listenedMethods = new Set<string>([
+  Network.requestWillBeSent.method,
+  Network.responseReceived.method,
+  Network.dataReceived.method,
+  Network.loadingFinished.method,
+  Network.loadingFailed.method
+])
+
+/**
+ * Folds what a worker's listening session says of a request already in flight, as its own session would have: a
+ * redirect, the response, its data and its end. Whichever session reports a message first has it folded, and the other
+ * report is dropped (`RequestEntry.beside`), so nothing depends on whether the worker's own session is still heard.
+ */
+export const listenerReported = (
+  state: State,
+  targetId: string,
+  method: string,
+  params: unknown,
+  received: number
+) => {
+  if (!listenedMethods.has(method)) return
+  const message = params as { readonly requestId: string; readonly redirectResponse?: unknown }
+  // Only a redirect's says anything of a request in flight
+  if (method === Network.requestWillBeSent.method && message.redirectResponse === undefined) return
+  let request: RequestEntry | undefined
+  for (const each of state.requests.values()) {
+    if (each.requestId !== message.requestId || each.target.kind !== "worker") continue
+    if (each.target.targetId === targetId && !Deferred.isDoneUnsafe(each.finished)) request = each
+  }
+  if (request === undefined || besideOf(state, request) === undefined) return
+  const target = request.target
+  state.handlers.apply(method, params, { ...dispatchContext(state, target), received, listener: true })
+  // `ExtraInfo` comes on the scope's session, which may have ended with the response still to be released by it
+  if (target.ended || requestScope(target).ended) mayMissExtraInfo(state, request)
+}
+
+/** Whether a loading end is the worker's own session's report of one its listening session reported first. */
+const endHeard = (state: State, target: TargetEntry, requestId: string) =>
+  state.requests.get(requestKey(target, requestId))?.beside?.ended === true
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -789,6 +846,10 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       }
       let adopted: NetworkRequest.HopId | undefined
       if (request !== undefined && params.redirectResponse !== undefined) {
+        const heard = besideOf(state, request)?.redirects
+        const redirected = `${params.redirectResponse.responseTime} ${params.redirectResponse.url}`
+        if (heard?.has(redirected) === true) return
+        heard?.add(redirected)
         const pending = takePendingAttribution(state, target, params.requestId, {
           url: params.request.url,
           redirect: true,
@@ -956,6 +1017,8 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       dropUnroutedAuthPauses(state, target, request, params.requestId)
       if (request === undefined) return
       if (target.kind === "worker" && request.target !== target) request.responder = target
+      // The other session of a listened worker reported it
+      if (besideOf(state, request) !== undefined && request.responseStatus !== undefined) return
       if (request.workerScript) unannouncedRedirects(state, request, params.response)
       request.network = servedBy(request, params.response) === "network" && params.response.status !== 304
       request.framing = Sizes.cdpFraming(params.response)
@@ -990,14 +1053,24 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       if (target === undefined) return
       if (awaited(Network.dataReceived.method, params.requestId, params, event)) return
       const request = state.requests.get(requestKey(target, params.requestId))
-      if (request?.workerBody !== undefined) request.workerBody.bytes += params.dataLength
-      if (request?.kept !== undefined) InFlight.received(request.kept, event.received, params)
+      // A listened worker's chunk is counted as the first of its two reports comes; only its own session has its bytes
+      const beside = request === undefined ? undefined : besideOf(state, request)
+      let counted = true
+      if (beside !== undefined) {
+        const nth = event.listener === true ? ++beside.listener : ++beside.own
+        counted = nth > beside.counted
+        if (counted) beside.counted = nth
+      }
+      if (counted && request?.workerBody !== undefined) request.workerBody.bytes += params.dataLength
+      if (request?.kept !== undefined && event.listener !== true) {
+        InFlight.received(request.kept, event.received, params)
+      }
       if (request !== undefined && params.data !== undefined) {
         for (const listener of request.chunks ?? []) listener(params.data)
-      } else if (request !== undefined && bodyStreamed(state, request)) {
+      } else if (counted && request !== undefined && bodyStreamed(state, request)) {
         request.receivedBytes = (request.receivedBytes ?? 0) + params.dataLength
       }
-      const sizes = request === undefined ? undefined : sizesOf(state, request)
+      const sizes = request === undefined || !counted ? undefined : sizesOf(state, request)
       if (sizes !== undefined && sizes.decoded !== undefined) {
         const length = Sizes.count(params.dataLength)
         sizes.decoded = Option.isSome(length)
@@ -1010,7 +1083,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     })
     .on(Network.loadingFinished, (params, event) => {
       const { state, target } = event
-      if (target === undefined) return
+      if (target === undefined || endHeard(state, target, params.requestId)) return
       Moving.answered(state, params.requestId)
       eventSourceEnded(state, target, params.requestId)
       if (awaited(Network.loadingFinished.method, params.requestId, params, event)) return
@@ -1026,6 +1099,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       endAuthObligations(state, target, request, params.requestId, "cdp:Network.loadingFinished")
       // A request the next commit already ended stays failed
       if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
+      if (event.listener === true && request.beside !== undefined) request.beside.ended = true
       const sizes = sizesOf(state, request)
       timingOf(state, request)?.finish(params.timestamp)
       dropCollectors(state, request)
@@ -1063,7 +1137,9 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     })
     .on(Network.loadingFailed, (params, event) => {
       const { received, state, target } = event
-      if (target === undefined) return
+      if (target === undefined || endHeard(state, target, params.requestId)) return
+      const beside = state.requests.get(requestKey(target, params.requestId))?.beside
+      if (event.listener === true && beside !== undefined) beside.ended = true
       // A request the browser blocks itself, as by a content security policy or as mixed content, has an empty
       // `errorText` and its cause in `blockedReason` (`csp`, `mixed-content`, …)
       const errorText = params.errorText === "" ? params.blockedReason ?? "" : params.errorText

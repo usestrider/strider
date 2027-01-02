@@ -55,6 +55,7 @@ import {
   configureTarget,
   configureWorker,
   heldElsewhere,
+  listenBeside,
   mirrorForServiceWorker,
   reconcileTarget,
   restoreSettings,
@@ -522,6 +523,9 @@ const attached = (
       state.targets.set(session, target)
       state.targetsById.set(info.targetId, target)
       if (kind === "worker") takeOverRequests(state, target)
+      if (kind === "worker" && !state.listenedWorkers.has(info.targetId) && requestScope(target).kind === "iframe") {
+        state.buffer.later(listenBeside(state, target))
+      }
       // Connect does not await dedicated-worker gates: a page that has such a worker still to list is marked instead
       // (`pendingWorkers.ts`), so `page.workers` waits. A page can start intercepting before an already-running
       // worker enables Network, and enabling it cannot replay request starts that have already happened.
@@ -1179,6 +1183,9 @@ const adoptKept = (state: State, page: PageEntry, loaderId: string | undefined, 
 /**
  * Ends the workers attached under a target whose document is cached again, the innermost first. Each is still
  * remembered as its document's. Returns the ones the target attached itself.
+ *
+ * A worker is unheard on its own session from here until it is attached again; a cross-site iframe's is heard then by
+ * its listening session (`listenBeside`), which this leaves.
  */
 const endWorkers = (state: State, parent: TargetEntry) => {
   const ended: Array<Target.TargetID> = []

@@ -1030,6 +1030,28 @@ const attachSide = Effect.fnUntraced(function*(state: State, target: TargetEntry
 })
 
 /**
+ * Gives a dedicated worker in a cross-site iframe a second session that only listens to its network messages.
+ * Chromium ends the sessions it attached itself as the iframe's page is left, while the worker still runs: an answer
+ * the worker reads then would be heard by none. One attached through the browser's session stays, until Chromium ends
+ * the worker. Nothing waits on it.
+ */
+export const listenBeside = (state: State, target: TargetEntry) => {
+  state.listenedWorkers.add(target.targetId)
+  return Effect.gen(function*() {
+    const session = yield* attachSide(state, target)
+    if (session === undefined) return void state.listenedWorkers.delete(target.targetId)
+    state.listenerSessions.set(session, target.targetId)
+    // It reads no bodies, so Chromium need keep none for it
+    yield* Network.enable({ maxTotalBufferSize: 0, maxResourceBufferSize: 0 }).pipe(Protocol.on(session), Effect.ignore)
+  }).pipe(
+    // Refused: the worker is gone
+    Effect.catch(() => Effect.sync(() => void state.listenedWorkers.delete(target.targetId))),
+    Operation.detached,
+    Effect.forkIn(state.cleanupScope, { startImmediately: true })
+  )
+}
+
+/**
  * A session other than a target's own closed on it, which reset its media and network state though that session set
  * neither: the settings in force are sent again.
  */

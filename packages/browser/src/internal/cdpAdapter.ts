@@ -339,6 +339,11 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
   eventScopes: Network.eventScopes(state),
   apply: (session, method, params, received) =>
     Effect.suspend(() => {
+      const listened = state.listenerSessions.get(session)
+      if (listened !== undefined) {
+        Network.listenerReported(state, listened, method, params, received)
+        return state.buffer.flush
+      }
       // A side session reports its target's events a second time; only a body mirror's stored bodies are read
       if (state.sideSessions.has(session)) return Effect.void
       const target = session.key === undefined ? undefined : state.targets.get(session)
@@ -359,6 +364,11 @@ const fold = (state: State.State): ProtocolClient.Fold => ({
     }),
   ended: (session, reason) =>
     Effect.suspend(() => {
+      const listened = state.listenerSessions.get(session)
+      if (listened !== undefined) {
+        state.listenerSessions.delete(session)
+        state.listenedWorkers.delete(listened)
+      }
       // A restored iframe's idle session says by ending that its page was left again (`Targets.ended`)
       if (state.sideSessions.delete(session) && !state.idleSessions.has(session)) {
         for (const target of state.targets.values()) {
