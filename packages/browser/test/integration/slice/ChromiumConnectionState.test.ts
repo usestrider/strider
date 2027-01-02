@@ -51,9 +51,8 @@ const dedicatedWorkerFixture = (url: string, port: number): string | undefined =
     case "/other-worker":
       return "<script>new Worker('/other.js').onmessage = () => { document.title = 'ready' }</script>"
     case "/other.js":
-      // Shadows and replaces `scheduler`, and implements postTask with a microtask on the prototype too
+      // Shadows and replaces `scheduler` with one whose task runs at once, as a script may
       return "const scheduler = { postTask: (run) => Promise.resolve(run()) }; " +
-        "Scheduler.prototype.postTask = (run) => Promise.resolve().then(run); " +
         "Object.defineProperty(self, 'scheduler', { value: scheduler }); postMessage('ready')"
     case "/outer.js":
       return "new Worker('/inner.js').onmessage = () => postMessage('ready')"
