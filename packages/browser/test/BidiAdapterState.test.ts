@@ -22208,9 +22208,18 @@ describe("BidiAdapter state: a restore while a goto waits after the page it repl
   it.effect("reports the page's own restore made after that commit", () =>
     Effect.gen(function*() {
       const world = yield* shown()
-      world.world2.realm = "S2"
       yield* world.realmDestroyed("R2")
+      // The restored window has a realm of Strider's world of its own
+      world.world2.realm = "S3"
+      world.listed.add("S3")
       yield* world.realmCreated("R3")
+      yield* world.event("script.realmCreated", {
+        realm: "S3",
+        context: world.page.bidi,
+        type: "window",
+        origin: "null",
+        sandbox: WorldNames.wire(world.state.worlds, "__strider_utility__")
+      })
       yield* world.release
       assert.deepStrictEqual(world.outcomes(), ["Superseded", "Superseded", "Restored"])
       assert.strictEqual(world.page.document!.url, "http://past.example/")

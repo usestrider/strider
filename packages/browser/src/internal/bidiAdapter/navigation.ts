@@ -209,6 +209,17 @@ const readiness = (
 }
 
 /**
+ * For the commit of an earlier load's document under a navigation still in flight: puts back the watch for a restore
+ * that overtakes that navigation, which a commit ends.
+ */
+const keptWatch = (state: State, navigable: NavigableEntry, { id }: NavigationEntry) => {
+  const watched = navigable.restoring?.byPage === true && navigable.restoring.navigation === id
+  return () => {
+    if (watched) watchForRestore(state, navigable, id)
+  }
+}
+
+/**
  * Whether a navigation can't have a document at `url` yet: no response to the current hop of its document request,
  * or, for an `http(s)` URL, which takes a request, no request at all.
  */
@@ -257,6 +268,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     // one that overlaps it, then commit that one's own document under the same identity. An error page for the
     // earlier failure's destination, and for none of this navigation's own (its URL or a redirect hop), is the
     // earlier one's document.
+    const watchOn = keptWatch(state, navigable, known)
     commit(
       state,
       navigable,
@@ -266,6 +278,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
       bidi,
       "bidi:browsingContext.navigationCommitted"
     ).earlierLoads = true
+    watchOn()
     navigable.failedNavigation = undefined
     known.committedOthersErrorPage = true
     return
@@ -282,6 +295,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
       replaced.documentCommitted !== true && (!known.destinations.has(target) || unanswered(state, known, url)))
   ) {
     replaced.documentCommitted = true
+    const watchOn = keptWatch(state, navigable, known)
     const document = commit(
       state,
       navigable,
@@ -296,6 +310,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     document.committedAt = params.timestamp
     if (known.documentDropped === undefined) {
       known.displacedBy = replaced.id
+      watchOn()
       return
     }
     endNavigation(
