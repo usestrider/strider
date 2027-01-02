@@ -28562,6 +28562,31 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("orders a later iframe log behind messages still waiting on a realm after the tree is read", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* ownMoved(h)
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "child",
+          loaderId: "next",
+          url: child,
+          navigationType: "historyDifferentDocument"
+        }, "child")
+        yield* h.emit("Runtime.executionContextsCleared", {}, "child")
+        yield* h.emit("Runtime.executionContextCreated", newContext(3, "child"), "child")
+        yield* h.emit("Runtime.consoleAPICalled", consoleCall("pending", 3, 4), "child")
+        yield* h.emit("Log.entryAdded", { entry: { ...logEntry.entry, text: "page", timestamp: 5 } })
+        yield* h.answerTree
+        yield* h.emit("Log.entryAdded", { entry: { ...logEntry.entry, text: "later", timestamp: 6 } }, "child")
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "next", child), parentId: "T1" },
+          type: "Navigation"
+        }, "child")
+        yield* h.settle
+        assert.deepStrictEqual(texts(h), ["old", "new call", "thrown", "pending", "page", "later"])
+      })
+    ))
+
   it.live("keeps an iframe's messages while a dialog holds back the frame tree", () =>
     run((h) =>
       Effect.gen(function*() {
