@@ -958,9 +958,8 @@ describe("Additional wired APIs, traces, and edge cases", () => {
           for (const [label] of attempts) {
             const step = events.find((event) => event.type === "before" && event.title === label)
             assert.isDefined(step)
-            exported[label] = events.find((event) =>
-              event.type === "after" && event.callId === step.callId
-            ).error.message
+            exported[label] =
+              events.find((event) => event.type === "after" && event.callId === step.callId).error.message
           }
           messages[preset] = exported
         }
@@ -1194,9 +1193,8 @@ describe("Additional wired APIs, traces, and edge cases", () => {
           for (const label of Object.keys(expected.local)) {
             const step = events.find((event) => event.type === "before" && event.title === label)
             assert.isDefined(step, `missing ${preset} step for ${label}`)
-            exported[label] = events.find((event) =>
-              event.type === "after" && event.callId === step.callId
-            ).error.message
+            exported[label] =
+              events.find((event) => event.type === "after" && event.callId === step.callId).error.message
           }
           exportedMessages[preset] = exported
         }
@@ -1396,9 +1394,8 @@ describe("Additional wired APIs, traces, and edge cases", () => {
           for (const [label] of ops) {
             const step = events.find((event) => event.type === "before" && event.title === label)
             assert.isDefined(step, `missing ${preset} step for ${label}`)
-            exported[label] = events.find((event) =>
-              event.type === "after" && event.callId === step.callId
-            ).error.message
+            exported[label] =
+              events.find((event) => event.type === "after" && event.callId === step.callId).error.message
           }
           exportedMessages[preset] = exported
         }

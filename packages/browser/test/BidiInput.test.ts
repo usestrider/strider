@@ -15,8 +15,8 @@ import * as Contexts from "../src/internal/bidiAdapter/contexts.ts"
 import * as Evaluation from "../src/internal/bidiAdapter/evaluation.ts"
 import { contentFrame, dispatchInput, setFilesError } from "../src/internal/bidiAdapter/input.ts"
 import * as Navigation from "../src/internal/bidiAdapter/navigation.ts"
-import * as BidiState from "../src/internal/bidiAdapter/state.ts"
 import type { NavigableEntry, State } from "../src/internal/bidiAdapter/state.ts"
+import * as BidiState from "../src/internal/bidiAdapter/state.ts"
 import * as Tree from "../src/internal/bidiAdapter/tree.ts"
 import * as Input from "../src/internal/input.ts"
 import * as Matrix from "../src/internal/matrix.ts"
@@ -830,8 +830,10 @@ describe("BiDi keys that name no frame", () => {
           description: "Invalid key value"
         })
       })
-      const { onPage, state } = yield* focusScene(undefined, (actions) =>
-        actions[0] === "frame keyDown a" ? Effect.andThen(remove, Effect.fail(invalid)) : undefined)
+      const { onPage, state } = yield* focusScene(
+        undefined,
+        (actions) => actions[0] === "frame keyDown a" ? Effect.andThen(remove, Effect.fail(invalid)) : undefined
+      )
       remove = Effect.sync(() => {
         Tree.removeNavigable(state, state.navigables.get("frame")!, new L1Target.PageClosed({ by: "script" }), "test")
       })
@@ -1360,15 +1362,17 @@ describe("BiDi input that navigates the document it goes to", () => {
 
   it.effect("is cut short at a second press, whose button it releases once", () =>
     Effect.gen(function*() {
-      const { exit, sent } = yield* dispatching("page", [move, down, up, down, up], (performed, event) =>
-        pressing(performed)
-          ? Effect.as(event("browsingContext.navigationStarted", navigationStarted("page")), failure)
-          : Effect.void)
+      const { exit, sent } = yield* dispatching(
+        "page",
+        [move, down, up, down, up],
+        (performed, event) =>
+          pressing(performed)
+            ? Effect.as(event("browsingContext.navigationStarted", navigationStarted("page")), failure)
+            : Effect.void
+      )
       assert.deepStrictEqual(exit, Exit.succeed({ presses: 2 }))
       assert.deepStrictEqual(
-        sent.filter((each) =>
-          !pressing(each)
-        ),
+        sent.filter((each) => !pressing(each)),
         [
           { context: "page", type: "pointer", actions: ["pointerUp"] }
         ]
@@ -1515,8 +1519,11 @@ describe("BiDi input that navigates the document it goes to", () => {
 
   it.effect("fails on a rejection it knows, though a navigation started", () =>
     Effect.gen(function*() {
-      const { exit } = yield* dispatching("page", click, (_, event) =>
-        Effect.as(event("browsingContext.navigationStarted", navigationStarted("page")), outOfBounds))
+      const { exit } = yield* dispatching(
+        "page",
+        click,
+        (_, event) => Effect.as(event("browsingContext.navigationStarted", navigationStarted("page")), outOfBounds)
+      )
       assert.isTrue(Exit.isFailure(exit))
     }))
 })

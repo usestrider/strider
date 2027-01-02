@@ -32,13 +32,16 @@ const timeline = (holdSecond: Effect.Effect<void> = Effect.void) => {
     })
   }
   const runtime = { model: { adapter }, timelines: Clock.makeTimelines() } as unknown as Runtime.Runtime
-  const clock = Clock.make({
-    runtime,
-    scope: { _tag: "Browser" } as unknown as Adapter.DeclarationScope,
-    pages: () => [],
-    name: "Page.clock",
-    conflicting: () => Option.none()
-  }, {})
+  const clock = Clock.make(
+    {
+      runtime,
+      scope: { _tag: "Browser" } as unknown as Adapter.DeclarationScope,
+      pages: () => [],
+      name: "Page.clock",
+      conflicting: () => Option.none()
+    },
+    {}
+  )
   return { clock, registered }
 }
 

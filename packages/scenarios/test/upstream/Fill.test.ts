@@ -397,11 +397,11 @@ for (const { library, sample } of runs) {
     )
 
     for (
-      const [id, name, value] of [["FI-026", "number", "42"], ["FI-027", "exponent", "-10e5"], [
-        "FI-028",
-        "empty string",
-        ""
-      ]]
+      const [id, name, value] of [
+        ["FI-026", "number", "42"],
+        ["FI-027", "exponent", "-10e5"],
+        ["FI-028", "empty string", ""]
+      ]
     ) {
       scenario(
         `${id} should fill input[type=number] with ${name}`,

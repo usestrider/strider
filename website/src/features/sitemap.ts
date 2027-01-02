@@ -4,16 +4,14 @@
 import type { AstroIntegration } from "astro"
 import { mkdir, writeFile } from "node:fs/promises"
 
-const xml = (site: string, paths: ReadonlyArray<string>) =>
-  `<?xml version="1.0" encoding="UTF-8"?>
+const xml = (site: string, paths: ReadonlyArray<string>) => `<?xml version="1.0" encoding="UTF-8"?>
 <?xml-stylesheet type="text/css" href="/sitemap.css"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
 ${paths.map((path) => `  <url><loc>${new URL(path, site).href}</loc></url>`).join("\n")}
 </urlset>
 `
 
-const html = (paths: ReadonlyArray<string>) =>
-  `<!doctype html>
+const html = (paths: ReadonlyArray<string>) => `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />

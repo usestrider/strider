@@ -1,5 +1,5 @@
-import { Expect } from "@usestrider/browser"
 import type { Locator } from "@usestrider/browser"
+import { Expect } from "@usestrider/browser"
 import { describe, expect, it } from "tstyche"
 
 declare const locator: Locator.ReadonlyLocator

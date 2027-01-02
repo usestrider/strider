@@ -229,25 +229,26 @@ const prepareMade = Effect.fnUntraced(function*(
 })
 
 /** A handler that gives a chooser the files, or fails with `FileChooserError` for one it can't. */
-export const choose = (
-  files: FileInput.FileInput | ReadonlyArray<FileInput.FileInput>
-) =>
-(
-  chooser: FileChooser.Pending
-): Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError | Target.TargetGone | Deadline.Timeout> => {
-  const list: ReadonlyArray<FileInput.FileInput> = Array.isArray(files) ? files : [files as FileInput.FileInput]
-  if (chooser._tag === "Multiple") return chooser.select(list)
-  // No files clears the input, through the same page-side path as an empty multiple selection
-  if (list.length === 0) return decision([])
-  if (list.length === 1) return chooser.select(list[0]!)
-  return Effect.fail(
-    new FileChooser.FileChooserError({
-      reason: new Reason.InvalidInput({
-        input: "files",
-        expected: "one file or none, for a chooser that accepts one",
-        hint: `${list.length} files were given, so the chooser is canceled rather than given the first`
-      }),
-      diagnostics: Operation.diagnosticsNow()
-    })
-  )
-}
+export const choose =
+  (
+    files: FileInput.FileInput | ReadonlyArray<FileInput.FileInput>
+  ) =>
+  (
+    chooser: FileChooser.Pending
+  ): Effect.Effect<FileChooser.Decision, FileChooser.FileChooserError | Target.TargetGone | Deadline.Timeout> => {
+    const list: ReadonlyArray<FileInput.FileInput> = Array.isArray(files) ? files : [files as FileInput.FileInput]
+    if (chooser._tag === "Multiple") return chooser.select(list)
+    // No files clears the input, through the same page-side path as an empty multiple selection
+    if (list.length === 0) return decision([])
+    if (list.length === 1) return chooser.select(list[0]!)
+    return Effect.fail(
+      new FileChooser.FileChooserError({
+        reason: new Reason.InvalidInput({
+          input: "files",
+          expected: "one file or none, for a chooser that accepts one",
+          hint: `${list.length} files were given, so the chooser is canceled rather than given the first`
+        }),
+        diagnostics: Operation.diagnosticsNow()
+      })
+    )
+  }

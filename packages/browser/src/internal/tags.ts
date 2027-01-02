@@ -464,17 +464,18 @@ const stop = (runtime: Runtime.Runtime, realm: Target.RealmId, state: JSHandle.J
   ).pipe(Effect.ignore)
 
 /** A failure as the operation's error: `Gone` and `Deadline` as every evaluation's, a reason named by `error`. */
-export const fail = <E>(
-  record: Operation.Record,
-  error: (reason: Exclude<Failure, { readonly _tag: "Gone" | "Deadline" }>["reason"]) => E
-) =>
-(failure: Failure): E | Target.TargetGone | Deadline.Timeout =>
-  failure._tag === "Gone"
-    ? failure.error
-    : failure._tag === "Deadline"
-    ? record.timeout(Option.some(
-      record.dispatch._tag === "MayHaveBeenSent"
-        ? "The document didn't answer before the deadline; the element may still be loading"
-        : failure.hint ?? "The page had no document to add the element to before the deadline"
-    ))
-    : error(failure.reason)
+export const fail =
+  <E>(
+    record: Operation.Record,
+    error: (reason: Exclude<Failure, { readonly _tag: "Gone" | "Deadline" }>["reason"]) => E
+  ) =>
+  (failure: Failure): E | Target.TargetGone | Deadline.Timeout =>
+    failure._tag === "Gone"
+      ? failure.error
+      : failure._tag === "Deadline"
+      ? record.timeout(Option.some(
+        record.dispatch._tag === "MayHaveBeenSent"
+          ? "The document didn't answer before the deadline; the element may still be loading"
+          : failure.hint ?? "The page had no document to add the element to before the deadline"
+      ))
+      : error(failure.reason)

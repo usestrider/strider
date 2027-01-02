@@ -548,26 +548,27 @@ describe("an endpoint that came from a variable", () => {
   const fromVariable = Effect.provideService(EndpointSource.Variable, "REMOTE_BROWSER")
 
   /** A WebSocket that opens, and answers each command as `answer` says: with messages, or with its close. */
-  const answering = (
-    answer: (
-      command: { readonly id: number; readonly method: string },
-      url: string
-    ) => ReadonlyArray<string> | { readonly code: number; readonly reason: string }
-  ): Socket.WebSocketConstructor["Service"] =>
-  (url) => {
-    const listeners = new Map<string, (event: Socket.WebSocketEvent) => void>()
-    return {
-      readyState: 1,
-      addEventListener: (type, listener) => void listeners.set(type, listener),
-      removeEventListener: () => {},
-      close: () => {},
-      send: (data) => {
-        const answered = answer(JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data)), url)
-        if ("code" in answered) return listeners.get("close")!(answered as unknown as Socket.WebSocketEvent)
-        for (const data of answered) listeners.get("message")!({ data })
+  const answering =
+    (
+      answer: (
+        command: { readonly id: number; readonly method: string },
+        url: string
+      ) => ReadonlyArray<string> | { readonly code: number; readonly reason: string }
+    ): Socket.WebSocketConstructor["Service"] =>
+    (url) => {
+      const listeners = new Map<string, (event: Socket.WebSocketEvent) => void>()
+      return {
+        readyState: 1,
+        addEventListener: (type, listener) => void listeners.set(type, listener),
+        removeEventListener: () => {},
+        close: () => {},
+        send: (data) => {
+          const answered = answer(JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data)), url)
+          if ("code" in answered) return listeners.get("close")!(answered as unknown as Socket.WebSocketEvent)
+          for (const data of answered) listeners.get("message")!({ data })
+        }
       }
     }
-  }
   const connecting = (
     layer: Layer.Layer<Browser.Browser, Browser.BrowserError, Socket.WebSocketConstructor>,
     constructor: Socket.WebSocketConstructor["Service"]

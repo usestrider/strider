@@ -18,9 +18,12 @@ describe("event subscription lifetime boundaries", () => {
       const events = channel()
       const entered = yield* Deferred.make<void>()
       const wait = yield* Effect.scoped(Effect.gen(function*() {
-        const wait = yield* Events.next(kind, events, () =>
-          true, () =>
-          Effect.andThen(Deferred.succeed(entered, undefined), Effect.never))
+        const wait = yield* Events.next(
+          kind,
+          events,
+          () => true,
+          () => Effect.andThen(Deferred.succeed(entered, undefined), Effect.never)
+        )
         Events.publish(events, "ready")
         yield* Deferred.await(entered)
         return wait

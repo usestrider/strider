@@ -227,11 +227,11 @@ describe("Chromium identity by attachment", () => {
             const { origin } = yield* serve
             const { driver, targets } = yield* launch
             const { targetId } = yield* Target.createTarget({ url: `${origin}/idle` }).pipe(Protocol.on(driver.browser))
-            const listed = yield* until(targets, (infos) =>
-              infos.some((info) => info.type === "tab" && info.url === `${origin}/idle`))
-            const tabId = listed.find((info) =>
-              info.type === "tab" && info.url === `${origin}/idle`
-            )!.targetId
+            const listed = yield* until(
+              targets,
+              (infos) => infos.some((info) => info.type === "tab" && info.url === `${origin}/idle`)
+            )
+            const tabId = listed.find((info) => info.type === "tab" && info.url === `${origin}/idle`)!.targetId
             const { sessionId } = yield* Target.attachToTarget({ targetId: tabId, flatten: true }).pipe(
               Protocol.on(driver.browser)
             )
@@ -247,12 +247,12 @@ describe("Chromium identity by attachment", () => {
               flatten: true,
               filter: [{ exclude: false }]
             }).pipe(Protocol.on(tab))
-            yield* until(Effect.sync(() => children), (events) =>
-              events.some((event) => event.targetInfo.targetId === targetId))
+            yield* until(
+              Effect.sync(() => children),
+              (events) => events.some((event) => event.targetInfo.targetId === targetId)
+            )
             const main = yield* driver.session(
-              children.find((event) =>
-                event.targetInfo.targetId === targetId
-              )!.sessionId
+              children.find((event) => event.targetInfo.targetId === targetId)!.sessionId
             )
             yield* until(
               Runtime.evaluate({ expression: "location.href + ' ' + document.readyState", returnByValue: true }).pipe(
@@ -279,15 +279,16 @@ describe("Chromium identity by attachment", () => {
             yield* Target.closeTarget({ targetId: speculative.targetInfo.targetId }).pipe(
               Protocol.on(driver.browser)
             )
-            const remaining = yield* until(targets, (infos) =>
-              !infos.some((info) =>
-                info.targetId === tabId || info.targetId === targetId ||
-                info.targetId === speculative.targetInfo.targetId
-              ))
+            const remaining = yield* until(
+              targets,
+              (infos) =>
+                !infos.some((info) =>
+                  info.targetId === tabId || info.targetId === targetId ||
+                  info.targetId === speculative.targetInfo.targetId
+                )
+            )
             assert.isFalse(
-              remaining.some((info) =>
-                info.targetId === tabId
-              ),
+              remaining.some((info) => info.targetId === tabId),
               "closeTarget on a prerender is not a tab-preserving cancellation"
             )
           }),

@@ -381,8 +381,7 @@ const install = `function() {
 const missing = "\u0000missing"
 
 /** Calls one of the capture's members: a function declaration for `evaluate`. */
-const member = (name: "frames" | "mark" | "target" | "capture") =>
-  `function(...args) {
+const member = (name: "frames" | "mark" | "target" | "capture") => `function(...args) {
   const capture = globalThis[Symbol.for(${JSON.stringify(installKey)})];
   return capture === undefined ? ${JSON.stringify(missing)} : capture.${name}(...args);
 }`
@@ -510,27 +509,30 @@ export const capturePage = (
         documents.push({ frame: frame.id, main: false, document: frame.document.value })
       }
     }
-    const captures = yield* Effect.forEach(documents, ({ document, frame, main }) =>
-      captureDocument(runtime, document, { stream, reset: failed.has(document) }, target).pipe(
-        // A capture is best-effort: one the page holds up is given up, and the next starts afresh
-        BrowserClock.timeoutOption(5000),
-        Effect.flatMap(Option.match({
-          onNone: () =>
-            Effect.fail(new CaptureFailed({ message: "The capture took longer than 5 seconds" })),
-          onSome: Effect.succeed
-        })),
-        // Chromium holds the capture's replies until a navigation under way in the frame commits
-        (capture) => Effect.raceFirst(capture, replaced(page, frame)),
-        Effect.map((captured): Option.Option<FrameCapture> => {
-          failed.delete(document)
-          return Option.some({ frame, main, captured })
-        }),
-        Effect.catch(() =>
-          Effect.sync(() => {
-            failed.add(document)
-            return Option.none<FrameCapture>()
-          })
-        )
-      ), { concurrency: "unbounded" })
+    const captures = yield* Effect.forEach(
+      documents,
+      ({ document, frame, main }) =>
+        captureDocument(runtime, document, { stream, reset: failed.has(document) }, target).pipe(
+          // A capture is best-effort: one the page holds up is given up, and the next starts afresh
+          BrowserClock.timeoutOption(5000),
+          Effect.flatMap(Option.match({
+            onNone: () => Effect.fail(new CaptureFailed({ message: "The capture took longer than 5 seconds" })),
+            onSome: Effect.succeed
+          })),
+          // Chromium holds the capture's replies until a navigation under way in the frame commits
+          (capture) => Effect.raceFirst(capture, replaced(page, frame)),
+          Effect.map((captured): Option.Option<FrameCapture> => {
+            failed.delete(document)
+            return Option.some({ frame, main, captured })
+          }),
+          Effect.catch(() =>
+            Effect.sync(() => {
+              failed.add(document)
+              return Option.none<FrameCapture>()
+            })
+          )
+        ),
+      { concurrency: "unbounded" }
+    )
     return captures.flatMap(Option.toArray)
   })

@@ -165,10 +165,13 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
             yield* page.anyFrame.getByRole("button", { name: "Pay" }).click()
             hook.mockRestore()
             assert.isTrue(removed)
-            assert.deepEqual({
-              pay: yield* page.frame(page.locator("iframe").nth(0)).locator("#out").readText,
-              decoy: yield* page.frame(page.locator("iframe").nth(1)).locator("#out").readText
-            }, { pay: "clicked", decoy: "" })
+            assert.deepEqual(
+              {
+                pay: yield* page.frame(page.locator("iframe").nth(0)).locator("#out").readText,
+                decoy: yield* page.frame(page.locator("iframe").nth(1)).locator("#out").readText
+              },
+              { pay: "clicked", decoy: "" }
+            )
           })),
         timeout
       )
@@ -208,10 +211,13 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
             assert(Deadline.isTimeout(error), String(error))
             hook.mockRestore()
             assert.isTrue(removed)
-            assert.deepEqual({
-              pay: yield* page.frame(page.locator("iframe").nth(0)).locator("#out").readText,
-              decoy: yield* page.frame(page.locator("iframe").nth(1)).locator("#out").readText
-            }, { pay: "", decoy: "" })
+            assert.deepEqual(
+              {
+                pay: yield* page.frame(page.locator("iframe").nth(0)).locator("#out").readText,
+                decoy: yield* page.frame(page.locator("iframe").nth(1)).locator("#out").readText
+              },
+              { pay: "", decoy: "" }
+            )
           })),
         timeout
       )
@@ -250,10 +256,13 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
             yield* page.frame(page.locator("#pay")).getByRole("button", { name: "Pay" }).click()
             hook.mockRestore()
             assert.isTrue(removed)
-            assert.deepEqual({
-              pay: yield* page.frame(page.locator("iframe").nth(0)).locator("#out").readText,
-              decoy: yield* page.frame(page.locator("iframe").nth(1)).locator("#out").readText
-            }, { pay: "clicked", decoy: "" })
+            assert.deepEqual(
+              {
+                pay: yield* page.frame(page.locator("iframe").nth(0)).locator("#out").readText,
+                decoy: yield* page.frame(page.locator("iframe").nth(1)).locator("#out").readText
+              },
+              { pay: "clicked", decoy: "" }
+            )
           })),
         timeout
       )
@@ -299,10 +308,13 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
             yield* page.frame(page.locator("#pay")).getByRole("button", { name: "Pay" }).click()
             hook.mockRestore()
             assert.isTrue(covered)
-            assert.deepEqual({
-              pay: yield* page.frame(page.locator("#pay")).locator("#out").readText,
-              main: yield* page.locator("#out").readText
-            }, { pay: "clicked", main: "" })
+            assert.deepEqual(
+              {
+                pay: yield* page.frame(page.locator("#pay")).locator("#out").readText,
+                main: yield* page.locator("#out").readText
+              },
+              { pay: "clicked", main: "" }
+            )
           })),
         timeout
       )
@@ -329,10 +341,13 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
               { waitUntil: "load" }
             )
             yield* page.getByRole("button", { name: "Main" }).click()
-            assert.deepEqual({
-              main: yield* page.locator("#out").readText,
-              decoy: yield* page.frame(page.locator("iframe")).locator("#out").readText
-            }, { main: "clicked", decoy: "" })
+            assert.deepEqual(
+              {
+                main: yield* page.locator("#out").readText,
+                decoy: yield* page.frame(page.locator("iframe")).locator("#out").readText
+              },
+              { main: "clicked", decoy: "" }
+            )
           })),
         timeout
       )
@@ -392,10 +407,13 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
             yield* page.getByRole("button", { name: "Main" }).click()
             hook.mockRestore()
             assert.isTrue(shifted)
-            assert.deepEqual({
-              main: yield* page.locator("#out").readText,
-              decoy: yield* page.frame(page.locator("iframe")).locator("#out").readText
-            }, { main: "clicked", decoy: "" })
+            assert.deepEqual(
+              {
+                main: yield* page.locator("#out").readText,
+                decoy: yield* page.frame(page.locator("iframe")).locator("#out").readText
+              },
+              { main: "clicked", decoy: "" }
+            )
           })),
         timeout
       )
@@ -448,10 +466,10 @@ export const anyFrame = (name: "Chromium" | "Firefox" | "WebKit", backend: Layer
             // Stray guards in the destination and sibling iframes must be disarmed before page.input is released.
             yield* dst.getByRole("button", { name: "After" }).click()
             yield* sib.getByRole("button", { name: "Sibling" }).click()
-            assert.deepEqual({
-              dst: yield* dst.locator("#out").readText,
-              sib: yield* sib.locator("#out").readText
-            }, { dst: "clicked", sib: "clicked" })
+            assert.deepEqual(
+              { dst: yield* dst.locator("#out").readText, sib: yield* sib.locator("#out").readText },
+              { dst: "clicked", sib: "clicked" }
+            )
           })),
         timeout
       )

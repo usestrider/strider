@@ -2709,16 +2709,18 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
             Effect.catchIf(
               (failure) => native && Target.isTargetGone(failure),
               () =>
-                Effect.forEach(watches, Fiber.await).pipe(Effect.map((exits) =>
-                  exits.every((exit) =>
-                    Exit.isSuccess(exit)
-                      ? !stops(exit.value)
-                      : Option.exists(Exit.findErrorOption(exit), Target.isTargetGone)
-                  ) && (!needsSeen || Option.exists(
-                    Option.fromNullishOr(exits.at(-1)),
-                    (exit) => Exit.isSuccess(exit) && exit.value.taken === true
-                  ))
-                ))
+                Effect.forEach(watches, Fiber.await).pipe(
+                  Effect.map((exits) =>
+                    exits.every((exit) =>
+                      Exit.isSuccess(exit)
+                        ? !stops(exit.value)
+                        : Option.exists(Exit.findErrorOption(exit), Target.isTargetGone)
+                    ) && (!needsSeen || Option.exists(
+                      Option.fromNullishOr(exits.at(-1)),
+                      (exit) => Exit.isSuccess(exit) && exit.value.taken === true
+                    ))
+                  )
+                )
             )
           )
           // Guards armed on iframes that no longer hold the hops' frames guard another frame: insert nothing
@@ -3109,7 +3111,7 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
           ({ other, removal }) => {
             if (
               Runtime.pendingNavigation(this.owner.page.state.getUnsafe(), this.owner.page.id, other.frame) !==
-                undefined
+              undefined
             ) {
               return Effect.succeedNone
             }
@@ -3689,131 +3691,133 @@ export class LocatorImpl extends Inspectable.Class implements Locator.Locator {
       // Where the last input sent lost the frame it went to, which left the rest of its pointer input unsent
       let frameEnded: Adapter.FrameEnded | undefined
       // Input reaches the page from here: a dialog it opens may block it, and a dialog nothing will decide fails it
-      const send = (ready: Ready) =>
-      (
-        events: ReadonlyArray<Adapter.InputEvent>,
-        lands: ReadonlyArray<Target.NavigableId> = [],
-        more = false,
-        // Whether input the browser dispatched went in, for input something in the page may have stopped
-        taken: Effect.Effect<boolean, Locator.LocatorError | Target.TargetGone | Deadline.Timeout> = Effect.succeed(
-          true
-        )
-      ) => {
-        // The frame the element is in, and the others the gesture's points land in, the page's own main frame
-        // among them when one does
-        const frame = ready.routed.hops.at(-1)
-        const frames = Array.from(new Set([...(frame === undefined ? [] : [frame.frame]), ...lands]))
-        const pointer = events.some((event) => event._tag !== "Key" && event._tag !== "InsertText")
-        return Effect.flatMap(
-          Input.recover(
-            owner.page.inputState,
-            (release) => owner.runtime.model.adapter.dispatchInput(owner.page.id, release)
-          ),
-          (unknown) => {
-            if (Option.isSome(unknown)) {
-              return Effect.fail(this.error(
-                operation,
-                new Reason.BackendFailure({
-                  kind: "Rejected",
-                  method: "input",
-                  hint: `A held input's release failed (${unknown.value}), and failed again when sent before this ` +
-                    "gesture, so the page's input state is unknown"
-                }),
-                id
-              ))
-            }
-            record.markSent()
-            return input.track(
-              Effect.suspend(() => {
-                const inserted = Runtime.insertsInPage(owner.runtime, events)
-                if (Option.isSome(inserted)) {
-                  return Runtime.insertText(
-                    owner.runtime,
-                    owner.page,
-                    inserted.value.text,
-                    inserted.value.beforeInput,
-                    id,
-                    action._tag === "Fill"
-                  ).pipe(
-                    Effect.mapError((failure) =>
-                      failure._tag === "Deadline" ? timedOut(failure) : this.sendFailure(operation, failure, record)
-                    ),
-                    // A fill that left the focus where the text can't go would otherwise succeed with the element
-                    // unchanged. A declined insertion is one a guard stopped, so a page that ends before its guard answers
-                    // ended before the fill was delivered
-                    Effect.flatMap((outcome) =>
-                      outcome !== "nothing" ? Effect.succeed(outcome === "inserted") : Effect.fail(this.error(
-                        operation,
-                        new Reason.BackendFailure({
-                          kind: "Rejected",
-                          method: "insertText",
-                          hint:
-                            "The page's editing command inserted nothing: the focus wasn't in an editable element, or the " +
-                            "element stopped taking text, when the text was inserted"
-                        }),
-                        id,
-                        record.dispatch
-                      ))
-                    )
-                  )
-                }
-                return owner.runtime.model.adapter.dispatchInput(
-                  owner.page.id,
-                  events,
-                  frame === undefined
-                    ? undefined
-                    : {
-                      frame: frame.frame,
-                      matrix: ready.path.at(-1)?.matrix ?? Matrix.translation(0, 0),
-                      path: ready.path
-                    },
-                  pointer ? frames : undefined,
-                  action._tag === "Point" && action.guard
-                ).pipe(
-                  Effect.tap((outcome) =>
-                    Effect.sync(() => {
-                      frameEnded = outcome ?? undefined
-                    })
-                  ),
-                  Effect.tapError((error) =>
-                    Effect.sync(() => {
-                      // A page that is gone took its input with it, and input refused before any of it was written
-                      // left nothing pressed; otherwise the gesture may have left input pressed
-                      if (Deadline.isTimeout(error) || (error.reason._tag !== "Gone" && error.unsent !== true)) {
-                        Input.uncertain(owner.page.inputState, `${operation}: ${error.message}`, events)
-                      }
-                    }).pipe(Effect.andThen(Devices.restoring(owner, events)))
-                  ),
-                  // Cut short, by a deadline or a dialog, it may still have pressed something
-                  Effect.onInterrupt(() =>
-                    Effect.sync(() => Input.uncertain(owner.page.inputState, `${operation}: interrupted`, events)).pipe(
-                      Effect.andThen(Devices.restoring(owner, events))
-                    )
-                  ),
-                  Effect.mapError((error) => Runtime.fromAdapter(error, id, owner.runtime.backend)),
-                  Effect.raceFirst(Runtime.promptBlocked(owner.page, true)),
-                  Effect.mapError((failure) =>
-                    // The input may have reached the page: the error says so, and nothing is sent again. A backend
-                    // that can't send input refuses before it sends any (stock WebKit's inspector)
-                    failure._tag === "Gone"
-                      ? failure.error
-                      : failure._tag === "Reason"
-                      ? this.error(
-                        operation,
-                        failure.reason,
-                        id,
-                        failure.reason._tag === "Unsupported" ? { _tag: "NotSent" } : record.dispatch
+      const send =
+        (ready: Ready) =>
+        (
+          events: ReadonlyArray<Adapter.InputEvent>,
+          lands: ReadonlyArray<Target.NavigableId> = [],
+          more = false,
+          // Whether input the browser dispatched went in, for input something in the page may have stopped
+          taken: Effect.Effect<boolean, Locator.LocatorError | Target.TargetGone | Deadline.Timeout> = Effect.succeed(
+            true
+          )
+        ) => {
+          // The frame the element is in, and the others the gesture's points land in, the page's own main frame
+          // among them when one does
+          const frame = ready.routed.hops.at(-1)
+          const frames = Array.from(new Set([...(frame === undefined ? [] : [frame.frame]), ...lands]))
+          const pointer = events.some((event) => event._tag !== "Key" && event._tag !== "InsertText")
+          return Effect.flatMap(
+            Input.recover(
+              owner.page.inputState,
+              (release) => owner.runtime.model.adapter.dispatchInput(owner.page.id, release)
+            ),
+            (unknown) => {
+              if (Option.isSome(unknown)) {
+                return Effect.fail(this.error(
+                  operation,
+                  new Reason.BackendFailure({
+                    kind: "Rejected",
+                    method: "input",
+                    hint: `A held input's release failed (${unknown.value}), and failed again when sent before this ` +
+                      "gesture, so the page's input state is unknown"
+                  }),
+                  id
+                ))
+              }
+              record.markSent()
+              return input.track(
+                Effect.suspend(() => {
+                  const inserted = Runtime.insertsInPage(owner.runtime, events)
+                  if (Option.isSome(inserted)) {
+                    return Runtime.insertText(
+                      owner.runtime,
+                      owner.page,
+                      inserted.value.text,
+                      inserted.value.beforeInput,
+                      id,
+                      action._tag === "Fill"
+                    ).pipe(
+                      Effect.mapError((failure) =>
+                        failure._tag === "Deadline" ? timedOut(failure) : this.sendFailure(operation, failure, record)
+                      ),
+                      // A fill that left the focus where the text can't go would otherwise succeed with the element
+                      // unchanged. A declined insertion is one a guard stopped, so a page that ends before its guard answers
+                      // ended before the fill was delivered
+                      Effect.flatMap((outcome) =>
+                        outcome !== "nothing" ? Effect.succeed(outcome === "inserted") : Effect.fail(this.error(
+                          operation,
+                          new Reason.BackendFailure({
+                            kind: "Rejected",
+                            method: "insertText",
+                            hint:
+                              "The page's editing command inserted nothing: the focus wasn't in an editable element, or the " +
+                              "element stopped taking text, when the text was inserted"
+                          }),
+                          id,
+                          record.dispatch
+                        ))
                       )
-                      : timedOut()
-                  ),
-                  Effect.andThen(taken)
-                )
-              }),
-              more
-            )
-          }
-        )
-      }
+                    )
+                  }
+                  return owner.runtime.model.adapter.dispatchInput(
+                    owner.page.id,
+                    events,
+                    frame === undefined
+                      ? undefined
+                      : {
+                        frame: frame.frame,
+                        matrix: ready.path.at(-1)?.matrix ?? Matrix.translation(0, 0),
+                        path: ready.path
+                      },
+                    pointer ? frames : undefined,
+                    action._tag === "Point" && action.guard
+                  ).pipe(
+                    Effect.tap((outcome) =>
+                      Effect.sync(() => {
+                        frameEnded = outcome ?? undefined
+                      })
+                    ),
+                    Effect.tapError((error) =>
+                      Effect.sync(() => {
+                        // A page that is gone took its input with it, and input refused before any of it was written
+                        // left nothing pressed; otherwise the gesture may have left input pressed
+                        if (Deadline.isTimeout(error) || (error.reason._tag !== "Gone" && error.unsent !== true)) {
+                          Input.uncertain(owner.page.inputState, `${operation}: ${error.message}`, events)
+                        }
+                      }).pipe(Effect.andThen(Devices.restoring(owner, events)))
+                    ),
+                    // Cut short, by a deadline or a dialog, it may still have pressed something
+                    Effect.onInterrupt(() =>
+                      Effect.sync(() => Input.uncertain(owner.page.inputState, `${operation}: interrupted`, events))
+                        .pipe(
+                          Effect.andThen(Devices.restoring(owner, events))
+                        )
+                    ),
+                    Effect.mapError((error) => Runtime.fromAdapter(error, id, owner.runtime.backend)),
+                    Effect.raceFirst(Runtime.promptBlocked(owner.page, true)),
+                    Effect.mapError((failure) =>
+                      // The input may have reached the page: the error says so, and nothing is sent again. A backend
+                      // that can't send input refuses before it sends any (stock WebKit's inspector)
+                      failure._tag === "Gone"
+                        ? failure.error
+                        : failure._tag === "Reason"
+                        ? this.error(
+                          operation,
+                          failure.reason,
+                          id,
+                          failure.reason._tag === "Unsupported" ? { _tag: "NotSent" } : record.dispatch
+                        )
+                        : timedOut()
+                    ),
+                    Effect.andThen(taken)
+                  )
+                }),
+                more
+              )
+            }
+          )
+        }
       // A round that reached the deadline is the action's own Timeout, with what the record saw
       const attempts = Effect.gen({ self: this }, function*() {
         let firstObservation = true

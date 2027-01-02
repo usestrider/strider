@@ -332,7 +332,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const source = params.response.status === 401 && website !== undefined
         ? "server"
         : params.response.status === 407 && proxyHeader !== undefined && website === undefined &&
-            proxyChallenge !== undefined && params.response.authChallenges?.some((challenge) =>
+            proxyChallenge !== undefined &&
+            params.response.authChallenges?.some((challenge) =>
               challenge.scheme.toLowerCase() === proxyChallenge.scheme.toLowerCase() &&
               challenge.realm === proxyChallenge.realm
             )
@@ -383,9 +384,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       // before the close have started
       const page = navigable.page
       const closes = params.type === "beforeunload" && page.closeRequested !== undefined &&
-        !page.expected.list.some((expected) =>
-          page.closeAfter?.has(expected.id)
-        ) &&
+        !page.expected.list.some((expected) => page.closeAfter?.has(expected.id)) &&
         !Array.from(state.obligations.values()).some((open) =>
           open._tag === "Prompt" && open.closes && navigableOf(state, open.context)?.page === page
         )

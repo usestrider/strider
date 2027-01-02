@@ -101,17 +101,20 @@ describe("Firefox over WebDriver BiDi", () => {
             const started = Date.now()
             const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
               const { transport } = yield* FirefoxLauncher.launch({ executablePath: executable, headless: false })
-              return yield* BidiAdapter.connect({
-                ...transport,
-                messages: transport.messages.pipe(Stream.tap((message) =>
-                  Effect.sync(() => {
-                    const wire = JSON.parse(message)
-                    if (wire.method === "browsingContext.contextCreated" && wire.params.parent == null) {
-                      created.push({ at: Date.now() - started, ...wire.params })
-                    }
-                  })
-                ))
-              }, { sink, ownership: "launched" })
+              return yield* BidiAdapter.connect(
+                {
+                  ...transport,
+                  messages: transport.messages.pipe(Stream.tap((message) =>
+                    Effect.sync(() => {
+                      const wire = JSON.parse(message)
+                      if (wire.method === "browsingContext.contextCreated" && wire.params.parent == null) {
+                        created.push({ at: Date.now() - started, ...wire.params })
+                      }
+                    })
+                  ))
+                },
+                { sink, ownership: "launched" }
+              )
             }))
             yield* Effect.gen(function*() {
               const page = yield* StriderBrowser.newPage()
@@ -381,35 +384,38 @@ describe("Firefox over WebDriver BiDi", () => {
                 allowSystemAccess: true
               })
               send = transport.send
-              return yield* BidiAdapter.connect({
-                ...transport,
-                messages: transport.messages.pipe(
-                  Stream.tap((message) =>
-                    Effect.suspend(() => {
-                      const wire = JSON.parse(message)
-                      const reply = replies.get(wire.id)
-                      if (reply !== undefined) {
-                        replies.delete(wire.id)
-                        return Deferred.succeed(reply, wire.result ?? wire)
-                      }
-                      if (typeof wire.method === "string" && wire.method.startsWith("browsingContext.")) {
-                        const { context, userContext, url, parent } = wire.params
-                        if (parent == null) {
-                          events.push({ at: Date.now() - started, method: wire.method, context, userContext, url })
+              return yield* BidiAdapter.connect(
+                {
+                  ...transport,
+                  messages: transport.messages.pipe(
+                    Stream.tap((message) =>
+                      Effect.suspend(() => {
+                        const wire = JSON.parse(message)
+                        const reply = replies.get(wire.id)
+                        if (reply !== undefined) {
+                          replies.delete(wire.id)
+                          return Deferred.succeed(reply, wire.result ?? wire)
                         }
-                        if (wire.method === "browsingContext.contextCreated" && parent == null) {
-                          created.push(wire.params)
+                        if (typeof wire.method === "string" && wire.method.startsWith("browsingContext.")) {
+                          const { context, userContext, url, parent } = wire.params
+                          if (parent == null) {
+                            events.push({ at: Date.now() - started, method: wire.method, context, userContext, url })
+                          }
+                          if (wire.method === "browsingContext.contextCreated" && parent == null) {
+                            created.push(wire.params)
+                          }
                         }
-                      }
-                      return Effect.void
+                        return Effect.void
+                      })
+                    ),
+                    Stream.filter((message) => {
+                      const id = JSON.parse(message).id
+                      return typeof id !== "number" || id < baseId
                     })
-                  ),
-                  Stream.filter((message) => {
-                    const id = JSON.parse(message).id
-                    return typeof id !== "number" || id < baseId
-                  })
-                )
-              }, { sink, ownership: "launched", allowSystemAccess: true })
+                  )
+                },
+                { sink, ownership: "launched", allowSystemAccess: true }
+              )
             }))
             yield* Effect.gen(function*() {
               const browser = yield* StriderBrowser.Browser
@@ -440,8 +446,8 @@ describe("Firefox over WebDriver BiDi", () => {
                   const windows = [...Services.wm.getEnumerator("navigator:browser")]
                   const window = windows.find((each) => each.gBrowser.preloadedBrowser
                     && navigables.getIdForBrowser(each.gBrowser.preloadedBrowser) === ${
-                  JSON.stringify(preload.context)
-                })
+                      JSON.stringify(preload.context)
+                    })
                   if (!window) return JSON.stringify(windows.map((each) => each.gBrowser.preloadedBrowser
                     && navigables.getIdForBrowser(each.gBrowser.preloadedBrowser)))
                   const before = navigables.getIdForBrowser(window.gBrowser.preloadedBrowser)
@@ -475,14 +481,13 @@ describe("Firefox over WebDriver BiDi", () => {
               assert.strictEqual(before, preload.context, swap)
               assert.include(tabs, "about:newtab", swap)
               assert.deepStrictEqual(pages, tabs, swap)
-              const adopted = (yield* Effect.filter(yield* browser.defaultContext.pages, (each) =>
-                Effect.map(each.url, (url) =>
-                  String(url) === "about:newtab")))[0]!
+              const adopted = (yield* Effect.filter(
+                yield* browser.defaultContext.pages,
+                (each) => Effect.map(each.url, (url) => String(url) === "about:newtab")
+              ))[0]!
               const page = yield* adopted.control
               assert.strictEqual(
-                yield* page.evaluate(() =>
-                  1 + 1
-                ),
+                yield* page.evaluate(() => 1 + 1),
                 2
               )
               assert.strictEqual(yield* page.locator("body").count, 1)

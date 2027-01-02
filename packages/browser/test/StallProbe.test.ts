@@ -1,14 +1,14 @@
 /** The macOS stall probe's parts that need no macOS: when it pings and captures, what it samples, and shortening. */
-import { spawn, spawnSync } from "node:child_process"
 import type * as ChildProcess from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { afterEach, assert, describe, it, vi } from "vitest"
-import { pingId, selectProcesses, settings, shorten, watch } from "./integration/stallProbe.ts"
 import type { Capture } from "./integration/stallProbe.ts"
+import { pingId, selectProcesses, settings, shorten, watch } from "./integration/stallProbe.ts"
 
 // Exercise the command output limits before the probe picks the processes to sample.
 const host = vi.hoisted(() => ({ ps: "", hung: false }))
@@ -170,10 +170,10 @@ describe("stall probe", () => {
     const ping = traced.find(([kind]) => kind === "stall-probe-ping")?.[1] as {
       waiting: Array<{ id: number; method: string }>
     }
-    assert.deepStrictEqual(ping.waiting.map(({ id, method }) => [id, method]), [[3, "Page.enable"], [
-      4,
-      "Runtime.enable"
-    ]])
+    assert.deepStrictEqual(ping.waiting.map(({ id, method }) => [id, method]), [
+      [3, "Page.enable"],
+      [4, "Runtime.enable"]
+    ])
     await pass(60_000)
     watched.sent(command(5, "Browser.getVersion"))
     await pass(60_000)

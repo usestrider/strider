@@ -150,15 +150,18 @@ describe("CDP page resynchronization", () => {
             })
         })
         if (rejectScript) {
-          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-            _tag: "InitScript",
-            source: "self.initialized = true",
-            world: { _tag: "Main" },
-            phase: "user",
-            workers: false,
-            timing: "bestEffort",
-            after: []
-          })
+          yield* adapter.declare(
+            { _tag: "UserContext", context: adapter.defaultContext },
+            {
+              _tag: "InitScript",
+              source: "self.initialized = true",
+              world: { _tag: "Main" },
+              phase: "user",
+              workers: false,
+              timing: "bestEffort",
+              after: []
+            }
+          )
         }
         yield* browser.receive({
           method: "Target.attachedToTarget",
@@ -466,11 +469,10 @@ describe("CDP undecided pause recovery", () => {
               facts.push(fact)
             })
         })
-        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-          _tag: "Intercept",
-          patterns: ["*"],
-          phases: ["request"]
-        })
+        yield* adapter.declare(
+          { _tag: "UserContext", context: adapter.defaultContext },
+          { _tag: "Intercept", patterns: ["*"], phases: ["request"] }
+        )
         yield* browser.receive({
           method: "Target.attachedToTarget",
           params: {
@@ -562,11 +564,10 @@ describe("CDP undecided pause recovery", () => {
         })
         const routeScope = yield* Scope.make()
         yield* Effect.addFinalizer(() => Scope.close(routeScope, Exit.void))
-        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-          _tag: "Intercept",
-          patterns: ["*"],
-          phases: ["request"]
-        }).pipe(Scope.provide(routeScope))
+        yield* adapter.declare(
+          { _tag: "UserContext", context: adapter.defaultContext },
+          { _tag: "Intercept", patterns: ["*"], phases: ["request"] }
+        ).pipe(Scope.provide(routeScope))
         yield* browser.receive({
           method: "Target.attachedToTarget",
           params: {
@@ -668,11 +669,10 @@ describe("CDP undecided pause recovery", () => {
               facts.push(fact)
             })
         })
-        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-          _tag: "Intercept",
-          patterns: ["*"],
-          phases: ["request"]
-        })
+        yield* adapter.declare(
+          { _tag: "UserContext", context: adapter.defaultContext },
+          { _tag: "Intercept", patterns: ["*"], phases: ["request"] }
+        )
         yield* browser.receive({
           method: "Target.attachedToTarget",
           params: {
@@ -776,11 +776,10 @@ describe("CDP paused worker initialization", () => {
           }
         }).pipe(Effect.forkScoped)
         const adapter = yield* CdpAdapter.connect(browser.transport, { ownership: "attached", sink: () => Effect.void })
-        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-          _tag: "Intercept",
-          patterns: ["*/sw.js"],
-          phases: ["request"]
-        })
+        yield* adapter.declare(
+          { _tag: "UserContext", context: adapter.defaultContext },
+          { _tag: "Intercept", patterns: ["*/sw.js"], phases: ["request"] }
+        )
         const attach = (type: string, targetId: string, sessionId: string, parent?: string) =>
           browser.receive({
             method: "Target.attachedToTarget",
@@ -934,10 +933,10 @@ describe("CDP paused worker initialization", () => {
         ownership: "launched",
         sink: () => Effect.void
       })
-      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-        _tag: "Override",
-        override: { _tag: "Offline", offline: true }
-      })
+      yield* adapter.declare(
+        { _tag: "UserContext", context: adapter.defaultContext },
+        { _tag: "Override", override: { _tag: "Offline", offline: true } }
+      )
       yield* browser.receive({
         method: "Target.attachedToTarget",
         params: {
@@ -1254,24 +1253,27 @@ describe("CDP paused worker initialization", () => {
 
           const bridgeScope = yield* Scope.make()
           yield* Effect.addFinalizer(() => Scope.close(bridgeScope, Exit.void))
-          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-            _tag: "InitScript",
-            hostBridge: {
-              name: "__striderWebSocket",
-              token: "token",
-              scope: bridgeScope,
-              captured: () => Effect.void,
-              receive: () => false,
-              ended: () => {},
-              failed: () => {}
-            },
-            source: "self.bridged = true",
-            world: { _tag: "Main" },
-            phase: "user",
-            workers: true,
-            timing: "beforeAuthorScript",
-            after: []
-          }).pipe(Scope.provide(bridgeScope))
+          yield* adapter.declare(
+            { _tag: "UserContext", context: adapter.defaultContext },
+            {
+              _tag: "InitScript",
+              hostBridge: {
+                name: "__striderWebSocket",
+                token: "token",
+                scope: bridgeScope,
+                captured: () => Effect.void,
+                receive: () => false,
+                ended: () => {},
+                failed: () => {}
+              },
+              source: "self.bridged = true",
+              world: { _tag: "Main" },
+              phase: "user",
+              workers: true,
+              timing: "beforeAuthorScript",
+              after: []
+            }
+          ).pipe(Scope.provide(bridgeScope))
 
           yield* browser.receive({
             method: "Target.attachedToTarget",
@@ -2397,10 +2399,10 @@ describe("CDP paused page viewport baseline", () => {
             })
           })
           const declared = yield* Scope.make()
-          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-            _tag: "Override",
-            override: { _tag: "Viewport", width, height, deviceScaleFactor: 1, mobile }
-          }).pipe(Scope.provide(declared))
+          yield* adapter.declare(
+            { _tag: "UserContext", context: adapter.defaultContext },
+            { _tag: "Override", override: { _tag: "Viewport", width, height, deviceScaleFactor: 1, mobile } }
+          ).pipe(Scope.provide(declared))
           yield* browser.receive({
             method: "Target.attachedToTarget",
             params: {
@@ -2790,18 +2792,18 @@ describe("CDP locale declaration release", () => {
                 fact._tag === "PageReady" ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid) : Effect.void
             })
             if (mode === "remaining") {
-              yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-                _tag: "Override",
-                override: { _tag: "Locale", locale: "de-DE" }
-              })
+              yield* adapter.declare(
+                { _tag: "UserContext", context: adapter.defaultContext },
+                { _tag: "Override", override: { _tag: "Locale", locale: "de-DE" } }
+              )
             }
             const declarationScope = yield* Scope.make()
             yield* Effect.addFinalizer(() => Scope.close(declarationScope, Exit.void))
             // Installing before attachment makes configureTarget the sole source of fr-FR application.
-            yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-              _tag: "Override",
-              override: { _tag: "Locale", locale: "fr-FR" }
-            }).pipe(Scope.provide(declarationScope))
+            yield* adapter.declare(
+              { _tag: "UserContext", context: adapter.defaultContext },
+              { _tag: "Override", override: { _tag: "Locale", locale: "fr-FR" } }
+            ).pipe(Scope.provide(declarationScope))
             yield* browser.receive({
               method: "Target.attachedToTarget",
               params: {
@@ -2812,10 +2814,10 @@ describe("CDP locale declaration release", () => {
             })
             const held = yield* Deferred.await(heldLocale)
             const replacement = mode === "replacement"
-              ? yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-                _tag: "Override",
-                override: { _tag: "Locale", locale: "de-DE" }
-              }).pipe(Effect.forkScoped)
+              ? yield* adapter.declare(
+                { _tag: "UserContext", context: adapter.defaultContext },
+                { _tag: "Override", override: { _tag: "Locale", locale: "de-DE" } }
+              ).pipe(Effect.forkScoped)
               : undefined
             // Start release while configuration is awaiting its locale reply. Let runnable fibers drain:
             // the unfixed adapter sends reset-UA here, matching the retained Chromium FIFO overlap.
@@ -2912,10 +2914,10 @@ describe("CDP locale declaration release", () => {
         const gate = yield* Deferred.await(heldGate)
         const scope = yield* Scope.make()
         yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-        const installing = yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-          _tag: "Override",
-          override: { _tag: "Locale", locale: "fr-FR" }
-        }).pipe(Scope.provide(scope), Effect.forkChild)
+        const installing = yield* adapter.declare(
+          { _tag: "UserContext", context: adapter.defaultContext },
+          { _tag: "Override", override: { _tag: "Locale", locale: "fr-FR" } }
+        ).pipe(Scope.provide(scope), Effect.forkChild)
         const locale = yield* Deferred.await(heldLocale)
         // Installation holds the override permit. Configuration now queues behind it.
         yield* reply(gate)
@@ -2994,10 +2996,10 @@ describe("CDP locale declaration release", () => {
           }
         })
         const held = yield* Deferred.await(heldTree)
-        const installing = yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-          _tag: "Override",
-          override: { _tag: "Locale", locale: "fr-FR" }
-        }).pipe(Effect.forkScoped)
+        const installing = yield* adapter.declare(
+          { _tag: "UserContext", context: adapter.defaultContext },
+          { _tag: "Override", override: { _tag: "Locale", locale: "fr-FR" } }
+        ).pipe(Effect.forkScoped)
         yield* drain
         // Events received before the tree's reply are discarded, so nothing may cause one yet
         assert.isFalse(commands.some((command) => command.method === "Emulation.setLocaleOverride"))
@@ -3250,11 +3252,10 @@ describe("CDP adapter redirect headers", () => {
             }
           })
           yield* Deferred.await(ready)
-          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-            _tag: "BodyCollection",
-            bodies: ["request"],
-            maxBytes: 1024
-          })
+          yield* adapter.declare(
+            { _tag: "UserContext", context: adapter.defaultContext },
+            { _tag: "BodyCollection", bodies: ["request"], maxBytes: 1024 }
+          )
           // Chromium 155 capture lines 63, 65–70, 72, 80, unchanged payloads.
           // The vendored CDP requestWillBeSentExtraInfo contract permits either event to arrive first.
           // Synthetic variants preserve each ExtraInfo stream's hop order and exercise the absence flags.
@@ -3363,7 +3364,8 @@ describe("CDP adapter redirect headers", () => {
                 { hop: requests[1]!.request.hop, contentType: "application/json" }
               ]
             )
-          } else {for (const { request } of requests) {
+          } else {
+            for (const { request } of requests) {
               const body = yield* adapter.requestBody(request.hop)
               assert.strictEqual(new TextDecoder().decode(Option.getOrThrow(body)), "{\"q\":\"hats\"}")
               // Apply HopHeaders by hop as the model does; pass the adapter's actual body to the HAR exporter.
@@ -3404,7 +3406,8 @@ describe("CDP adapter redirect headers", () => {
                 mimeType: "application/json",
                 text: "{\"q\":\"hats\"}"
               })
-            }}
+            }
+          }
         }))
     }
   }
@@ -4030,10 +4033,13 @@ describe("Chromium public sent-header waiting", () => {
       )
       assert.deepStrictEqual(yield* Fiber.join(waiting), request.headers)
       const recorded = entry.request
-      assert.deepStrictEqual({
-        published: late.length,
-        recordedCookie: recorded.headers.find((header) => header.name.toLowerCase() === "cookie")?.value
-      }, { published: 1, recordedCookie: "flavor=REDACTED" })
+      assert.deepStrictEqual(
+        {
+          published: late.length,
+          recordedCookie: recorded.headers.find((header) => header.name.toLowerCase() === "cookie")?.value
+        },
+        { published: 1, recordedCookie: "flavor=REDACTED" }
+      )
     }).pipe(onTestClock))
 
   it.effect("gives late failure headers to earlier redirect obligations first", () =>
@@ -4814,13 +4820,15 @@ describe("Chromium route requests in native reads", () => {
               status: 302,
               headers: { location: finalUrl }
             })))
-          yield* control.route(finalUrl, ({ request }) =>
-            Deferred.succeed(pausedFinal, request).pipe(Effect.andThen(Route.continue)))
+          yield* control.route(
+            finalUrl,
+            ({ request }) => Deferred.succeed(pausedFinal, request).pipe(Effect.andThen(Route.continue))
+          )
           if (mode === "fallback") {
-            yield* control.route(finalUrl, () =>
-              Route.fallthroughWith((request) =>
-                HttpClientRequest.setHeader(request, "x-chain", "1")
-              ))
+            yield* control.route(
+              finalUrl,
+              () => Route.fallthroughWith((request) => HttpClientRequest.setHeader(request, "x-chain", "1"))
+            )
           }
           const redirectReported = yield* NetworkRequest.next(page, { url: redirectUrl })
           const finalReported = yield* NetworkRequest.next(page, { url: finalUrl })
@@ -5001,9 +5009,7 @@ describe("Chromium route requests in native reads", () => {
           assert.deepStrictEqual(
             summary(
               yield* Effect.exit(
-                links.from(paused).pipe(Effect.map(Option.map((hop) =>
-                  hop.hop
-                )))
+                links.from(paused).pipe(Effect.map(Option.map((hop) => hop.hop)))
               )
             ),
             { value: Option.some(first.hop) },
@@ -5348,10 +5354,10 @@ describe("Chromium capture document replacement", () => {
           assert.strictEqual(error.reason._tag, "CaptureInvalidated")
           if (error.reason._tag === "CaptureInvalidated") {
             const documents = h.facts.filter((fact) => fact._tag === "DocumentCommitted")
-            assert.deepStrictEqual([error.reason.document, error.reason.replacement], [
-              documents.at(-2)?.document,
-              documents.at(-1)?.document
-            ])
+            assert.deepStrictEqual(
+              [error.reason.document, error.reason.replacement],
+              [documents.at(-2)?.document, documents.at(-1)?.document]
+            )
           }
         }
         if (preparation !== "native") assert.strictEqual(yield* Queue.size(h.captures), 0)
@@ -6246,10 +6252,10 @@ describe("Chromium video writer lifetime", () => {
           return target.path
         })
       }))
-      yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
-        _tag: "Downloads",
-        behavior: { _tag: "Allow", directory: "/tmp" }
-      })
+      yield* h.connection.declare(
+        { _tag: "UserContext", context: h.connection.defaultContext },
+        { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/tmp" } }
+      )
       const page = yield* h.page.control
       const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
         Deadline.within("1 second")
@@ -6270,10 +6276,10 @@ describe("Chromium video writer lifetime", () => {
       const h = yield* sentHeaders(true).pipe(Effect.provideService(VideoWriter.VideoWriter, {
         write: (_frames, target) => Effect.succeed(target.path)
       }))
-      yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
-        _tag: "Downloads",
-        behavior: { _tag: "Allow", directory: "/tmp" }
-      })
+      yield* h.connection.declare(
+        { _tag: "UserContext", context: h.connection.defaultContext },
+        { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/tmp" } }
+      )
       const page = yield* h.page.control
       yield* page.capability(Capability.Video).pipe(Effect.forkScoped)
       // No realm has been announced. Navigation can replace it while the page session survives.
@@ -6300,10 +6306,10 @@ describe("Chromium video writer lifetime", () => {
           return target.path
         })
       }))
-      yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
-        _tag: "Downloads",
-        behavior: { _tag: "Allow", directory: "/tmp" }
-      })
+      yield* h.connection.declare(
+        { _tag: "UserContext", context: h.connection.defaultContext },
+        { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/tmp" } }
+      )
       const page = yield* h.page.control
       const scope = yield* Scope.make()
       const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
@@ -6337,10 +6343,10 @@ describe("Chromium video writer lifetime", () => {
             Effect.as(target.path)
           )
       }))
-      yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
-        _tag: "Downloads",
-        behavior: { _tag: "Allow", directory: "/tmp" }
-      })
+      yield* h.connection.declare(
+        { _tag: "UserContext", context: h.connection.defaultContext },
+        { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/tmp" } }
+      )
       const page = yield* h.page.control
       const scope = yield* Scope.make()
       const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
@@ -6371,10 +6377,10 @@ describe("Chromium video writer lifetime", () => {
                 Effect.as(target.path)
               )
           }))
-          yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
-            _tag: "Downloads",
-            behavior: { _tag: "Allow", directory: "/tmp" }
-          })
+          yield* h.connection.declare(
+            { _tag: "UserContext", context: h.connection.defaultContext },
+            { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/tmp" } }
+          )
           const page = yield* h.page.control
           // Reusing the page after a complete stop must establish a new clock mapping.
           for (const shift of [0, 3600]) {
@@ -6421,10 +6427,10 @@ describe("Chromium video writer lifetime", () => {
       const h = yield* sentHeaders().pipe(
         Effect.provideService(VideoWriter.VideoWriter, { write: () => Effect.fail(failed) })
       )
-      yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
-        _tag: "Downloads",
-        behavior: { _tag: "Allow", directory: "/tmp" }
-      })
+      yield* h.connection.declare(
+        { _tag: "UserContext", context: h.connection.defaultContext },
+        { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/tmp" } }
+      )
       const page = yield* h.page.control
       const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } })
       yield* frame(h, 52)
@@ -6448,10 +6454,10 @@ describe("Chromium video writer lifetime", () => {
             }
           )
         }))
-        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
-          _tag: "Downloads",
-          behavior: { _tag: "Allow", directory: "/tmp" }
-        })
+        yield* h.connection.declare(
+          { _tag: "UserContext", context: h.connection.defaultContext },
+          { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/tmp" } }
+        )
         const page = yield* h.page.control
         const castScope = yield* Scope.make()
         const cast = yield* page.capability(Capability.Screencast).pipe(Scope.provide(castScope))
@@ -6492,10 +6498,10 @@ describe("Chromium video writer lifetime", () => {
           write: (frames, target) =>
             frames.pipe(Stream.runForEach((frame) => Effect.sync(() => written.push(frame))), Effect.as(target.path))
         }))
-        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
-          _tag: "Downloads",
-          behavior: { _tag: "Allow", directory: "/tmp" }
-        })
+        yield* h.connection.declare(
+          { _tag: "UserContext", context: h.connection.defaultContext },
+          { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/tmp" } }
+        )
         const page = yield* h.page.control
         const scope = yield* Scope.make()
         const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
@@ -6525,10 +6531,10 @@ describe("Chromium video writer lifetime", () => {
           write: (frames, target) =>
             frames.pipe(Stream.runForEach((frame) => Effect.sync(() => written.push(frame))), Effect.as(target.path))
         }))
-        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
-          _tag: "Downloads",
-          behavior: { _tag: "Allow", directory: "/tmp" }
-        })
+        yield* h.connection.declare(
+          { _tag: "UserContext", context: h.connection.defaultContext },
+          { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/tmp" } }
+        )
         const page = yield* h.page.control
         const scope = yield* Scope.make()
         const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
@@ -6563,10 +6569,10 @@ describe("Chromium video writer lifetime", () => {
         const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
           write: (frames, target) => Stream.runDrain(frames).pipe(Effect.as(target.path))
         }))
-        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
-          _tag: "Downloads",
-          behavior: { _tag: "Allow", directory: "/tmp" }
-        })
+        yield* h.connection.declare(
+          { _tag: "UserContext", context: h.connection.defaultContext },
+          { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/tmp" } }
+        )
         const page = yield* h.page.control
         const scope = yield* Scope.make()
         const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
@@ -6602,10 +6608,10 @@ describe("Chromium video writer lifetime", () => {
           write: (frames, target) =>
             frames.pipe(Stream.runForEach((frame) => Effect.sync(() => written.push(frame))), Effect.as(target.path))
         }))
-        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
-          _tag: "Downloads",
-          behavior: { _tag: "Allow", directory: "/tmp" }
-        })
+        yield* h.connection.declare(
+          { _tag: "UserContext", context: h.connection.defaultContext },
+          { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/tmp" } }
+        )
         const page = yield* h.page.control
         const scope = yield* Scope.make()
         const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
@@ -6635,10 +6641,10 @@ describe("Chromium video writer lifetime", () => {
         const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
           write: (_frames, target) => Effect.sync(() => writes++).pipe(Effect.as(target.path))
         }))
-        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
-          _tag: "Downloads",
-          behavior: { _tag: "Allow", directory: "/tmp" }
-        })
+        yield* h.connection.declare(
+          { _tag: "UserContext", context: h.connection.defaultContext },
+          { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/tmp" } }
+        )
         const page = yield* h.page.control
         const scope = yield* Scope.make()
         const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
@@ -6679,10 +6685,10 @@ describe("Chromium video writer lifetime", () => {
               }
             )
           }))
-          yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
-            _tag: "Downloads",
-            behavior: { _tag: "Allow", directory: "/tmp" }
-          })
+          yield* h.connection.declare(
+            { _tag: "UserContext", context: h.connection.defaultContext },
+            { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/tmp" } }
+          )
           const page = yield* h.page.control
           const recordingScope = yield* Scope.make()
           const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
@@ -6769,10 +6775,10 @@ describe("Chromium video writer lifetime", () => {
         const h = yield* sentHeaders().pipe(Effect.provideService(VideoWriter.VideoWriter, {
           write: () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
         }))
-        yield* h.connection.declare({ _tag: "UserContext", context: h.connection.defaultContext }, {
-          _tag: "Downloads",
-          behavior: { _tag: "Allow", directory: "/tmp" }
-        })
+        yield* h.connection.declare(
+          { _tag: "UserContext", context: h.connection.defaultContext },
+          { _tag: "Downloads", behavior: { _tag: "Allow", directory: "/tmp" } }
+        )
         const page = yield* h.page.control
         const scope = yield* Scope.make()
         const video = yield* page.capability(Capability.Video, { size: { width: 800, height: 600 } }).pipe(
@@ -8140,16 +8146,19 @@ describe("CDP WebSocket bridge", () => {
             ? Deferred.succeed(ready, undefined).pipe(Effect.asVoid)
             : Effect.void
       })
-      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-        _tag: "InitScript",
-        hostBridge: bridge,
-        source: "",
-        world: { _tag: "Main" },
-        phase: "user",
-        workers: false,
-        timing: "beforeAuthorScript",
-        after: []
-      })
+      yield* adapter.declare(
+        { _tag: "UserContext", context: adapter.defaultContext },
+        {
+          _tag: "InitScript",
+          hostBridge: bridge,
+          source: "",
+          world: { _tag: "Main" },
+          phase: "user",
+          workers: false,
+          timing: "beforeAuthorScript",
+          after: []
+        }
+      )
       yield* browser.receive({
         method: "Target.attachedToTarget",
         params: {
@@ -8258,16 +8267,19 @@ describe("CDP WebSocket bridge", () => {
                 }
               })
           })
-          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-            _tag: "InitScript",
-            hostBridge: bridge,
-            source: "",
-            world: { _tag: "Main" },
-            phase: "user",
-            workers: false,
-            timing: "beforeAuthorScript",
-            after: []
-          })
+          yield* adapter.declare(
+            { _tag: "UserContext", context: adapter.defaultContext },
+            {
+              _tag: "InitScript",
+              hostBridge: bridge,
+              source: "",
+              world: { _tag: "Main" },
+              phase: "user",
+              workers: false,
+              timing: "beforeAuthorScript",
+              after: []
+            }
+          )
           yield* browser.receive({
             method: "Target.attachedToTarget",
             params: {
@@ -8831,16 +8843,19 @@ describe("CDP WebSocket bridge", () => {
                 }
               })
           })
-          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-            _tag: "InitScript",
-            hostBridge: bridge,
-            source: "",
-            world: { _tag: "Main" },
-            phase: "user",
-            workers: false,
-            timing: "beforeAuthorScript",
-            after: []
-          })
+          yield* adapter.declare(
+            { _tag: "UserContext", context: adapter.defaultContext },
+            {
+              _tag: "InitScript",
+              hostBridge: bridge,
+              source: "",
+              world: { _tag: "Main" },
+              phase: "user",
+              workers: false,
+              timing: "beforeAuthorScript",
+              after: []
+            }
+          )
           yield* browser.receive({
             method: "Target.attachedToTarget",
             params: {
@@ -9047,16 +9062,19 @@ describe("CDP WebSocket bridge", () => {
                 : Effect.void
             }
           })
-          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-            _tag: "InitScript",
-            hostBridge: bridge,
-            source: "",
-            world: { _tag: "Main" },
-            phase: "user",
-            workers: false,
-            timing: "beforeAuthorScript",
-            after: []
-          })
+          yield* adapter.declare(
+            { _tag: "UserContext", context: adapter.defaultContext },
+            {
+              _tag: "InitScript",
+              hostBridge: bridge,
+              source: "",
+              world: { _tag: "Main" },
+              phase: "user",
+              workers: false,
+              timing: "beforeAuthorScript",
+              after: []
+            }
+          )
           yield* browser.receive({
             method: "Target.attachedToTarget",
             params: {
@@ -10129,10 +10147,13 @@ describe("CDP popup attachment", () => {
         T1: { windowId: 1, width: 800, height: 600 },
         T2: { windowId: 1, width: 800, height: 600 }
       })
-      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-        _tag: "Override",
-        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
-      })
+      yield* adapter.declare(
+        { _tag: "UserContext", context: adapter.defaultContext },
+        {
+          _tag: "Override",
+          override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+        }
+      )
       yield* attach("S1", "T1", true)
       yield* browser.receive({
         sessionId: "S1",
@@ -10161,10 +10182,13 @@ describe("CDP popup attachment", () => {
       const { adapter, attach, browser, viewports } = yield* popupHarness("launched", {
         T2: { windowId: 2, width: 600, height: 334 }
       })
-      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-        _tag: "Override",
-        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
-      })
+      yield* adapter.declare(
+        { _tag: "UserContext", context: adapter.defaultContext },
+        {
+          _tag: "Override",
+          override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+        }
+      )
       yield* attach("S1", "T1", true)
       yield* browser.receive({
         sessionId: "S1",
@@ -10195,10 +10219,13 @@ describe("CDP popup attachment", () => {
         T2: { windowId: 2, width: 600, height: 334 },
         T3: { windowId: 3, width: 600, height: 334 }
       })
-      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-        _tag: "Override",
-        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
-      })
+      yield* adapter.declare(
+        { _tag: "UserContext", context: adapter.defaultContext },
+        {
+          _tag: "Override",
+          override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+        }
+      )
       yield* attach("S1", "T1", false)
       yield* browser.receive({
         sessionId: "S1",
@@ -10253,10 +10280,13 @@ describe("CDP popup attachment", () => {
       })
       yield* attach("S2", "T2", false, "T1")
       assert.deepStrictEqual(viewports("S2"), [])
-      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-        _tag: "Override",
-        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
-      })
+      yield* adapter.declare(
+        { _tag: "UserContext", context: adapter.defaultContext },
+        {
+          _tag: "Override",
+          override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+        }
+      )
       yield* browser.lose("test complete")
       assert.deepStrictEqual(viewports("S1"), [{
         width: 700,
@@ -10282,10 +10312,13 @@ describe("CDP popup attachment", () => {
         T1: { windowId: 1, width: 800, height: 600 },
         T2: { windowId: 2, width: 600, height: 334 }
       })
-      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-        _tag: "Override",
-        override: { _tag: "Viewport", width: 390, height: 844, deviceScaleFactor: 3, mobile: true }
-      })
+      yield* adapter.declare(
+        { _tag: "UserContext", context: adapter.defaultContext },
+        {
+          _tag: "Override",
+          override: { _tag: "Viewport", width: 390, height: 844, deviceScaleFactor: 3, mobile: true }
+        }
+      )
       yield* attach("S1", "T1", true)
       yield* browser.receive({
         sessionId: "S1",
@@ -10321,10 +10354,13 @@ describe("CDP popup attachment", () => {
         },
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36"
       )
-      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-        _tag: "Override",
-        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
-      })
+      yield* adapter.declare(
+        { _tag: "UserContext", context: adapter.defaultContext },
+        {
+          _tag: "Override",
+          override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+        }
+      )
       yield* attach("S1", "T1", true)
       yield* browser.receive({
         sessionId: "S1",
@@ -10395,10 +10431,13 @@ describe("CDP popup attachment", () => {
               },
               userAgent
             )
-            yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-              _tag: "Override",
-              override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
-            })
+            yield* adapter.declare(
+              { _tag: "UserContext", context: adapter.defaultContext },
+              {
+                _tag: "Override",
+                override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+              }
+            )
             yield* attach("S1", "T1", true)
             yield* browser.receive({
               sessionId: "S1",
@@ -10448,10 +10487,13 @@ describe("CDP popup attachment", () => {
               [],
               `expected no confirmation window lookup for ${userAgent}`
             )
-            yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-              _tag: "Override",
-              override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
-            })
+            yield* adapter.declare(
+              { _tag: "UserContext", context: adapter.defaultContext },
+              {
+                _tag: "Override",
+                override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+              }
+            )
             yield* browser.lose("test complete")
             assert.deepStrictEqual(viewports("S2"), [{
               width: 700,
@@ -10475,10 +10517,13 @@ describe("CDP popup attachment", () => {
         T4: { windowId: 4, width: 450, height: 384 },
         T5: { windowId: 1, width: 800, height: 600 }
       })
-      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-        _tag: "Override",
-        override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
-      })
+      yield* adapter.declare(
+        { _tag: "UserContext", context: adapter.defaultContext },
+        {
+          _tag: "Override",
+          override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+        }
+      )
       yield* attach("S1", "T1", true)
       yield* attachIframe("S1", "IF1", "F1", "T1")
       yield* attachIframe("IF1", "IF2", "F2", "F1")
@@ -10610,10 +10655,13 @@ describe("CDP popup attachment", () => {
             [],
             `expected no confirmation window lookup for ${userAgent}`
           )
-          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-            _tag: "Override",
-            override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
-          })
+          yield* adapter.declare(
+            { _tag: "UserContext", context: adapter.defaultContext },
+            {
+              _tag: "Override",
+              override: { _tag: "Viewport", width: 700, height: 700, deviceScaleFactor: 2, mobile: false }
+            }
+          )
           yield* browser.lose("test complete")
           assert.deepStrictEqual(viewports("S2"), [{
             width: 700,
@@ -13557,15 +13605,18 @@ describe("CDP worker beforeScriptExecution pause", () => {
                 ? Deferred.succeed(workerRealm, fact.realm).pipe(Effect.asVoid)
                 : Effect.void
           })
-          yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-            _tag: "InitScript",
-            source: "self.__initRan = true",
-            world: { _tag: "Main" },
-            phase: "user",
-            workers: true,
-            timing: "beforeAuthorScript",
-            after: []
-          })
+          yield* adapter.declare(
+            { _tag: "UserContext", context: adapter.defaultContext },
+            {
+              _tag: "InitScript",
+              source: "self.__initRan = true",
+              world: { _tag: "Main" },
+              phase: "user",
+              workers: true,
+              timing: "beforeAuthorScript",
+              after: []
+            }
+          )
           yield* browser.receive({
             method: "Target.attachedToTarget",
             params: {
@@ -13722,10 +13773,10 @@ describe("CDP focus emulation", () => {
           ownership: "attached",
           sink: () => Effect.void
         })
-        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-          _tag: "Override",
-          override: { _tag: "FocusEmulation", enabled: true }
-        }).pipe(Effect.provideService(Scope.Scope, yield* Effect.scope))
+        yield* adapter.declare(
+          { _tag: "UserContext", context: adapter.defaultContext },
+          { _tag: "Override", override: { _tag: "FocusEmulation", enabled: true } }
+        ).pipe(Effect.provideService(Scope.Scope, yield* Effect.scope))
         const attach = (session: string, sessionId: string, targetId: string, type: string) =>
           browser.receive({
             ...(session === "" ? {} : { sessionId: session }),
@@ -13839,10 +13890,8 @@ describe("CDP settings that frames of a renderer share", () => {
           })
       })
       for (const override of overrides) {
-        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-          _tag: "Override",
-          override
-        }).pipe(Effect.provideService(Scope.Scope, yield* Effect.scope))
+        yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, { _tag: "Override", override })
+          .pipe(Effect.provideService(Scope.Scope, yield* Effect.scope))
       }
       for (const [at] of renderers.entries()) {
         const type = at < pageCount ? "page" : "iframe"
@@ -13998,10 +14047,10 @@ describe("CDP settings that frames of a renderer share", () => {
       Effect.gen(function*() {
         const { adapter, pages, since } = yield* framed(drain, ["main", "main"], [], 2)
         const declare = Effect.fnUntraced(function*(page: Target.NavigableId, scope: Scope.Scope) {
-          yield* adapter.declare({ _tag: "Page", page }, {
-            _tag: "Override",
-            override: { _tag: "Locale", locale: "fr-FR" }
-          }).pipe(Effect.provideService(Scope.Scope, scope))
+          yield* adapter.declare(
+            { _tag: "Page", page },
+            { _tag: "Override", override: { _tag: "Locale", locale: "fr-FR" } }
+          ).pipe(Effect.provideService(Scope.Scope, scope))
         })
         const released = yield* Scope.make()
         yield* declare(pages[0]!, released)
@@ -14019,10 +14068,11 @@ describe("CDP settings that frames of a renderer share", () => {
   it.effect("send a moved frame its locale while a frame it left hasn't answered", () =>
     withProtocolScheduler((drain) =>
       Effect.gen(function*() {
-        const { moveWhileSiblingBusy, since } = yield* framed(drain, ["main", "first", "first"], [
-          ...settings,
-          { _tag: "Locale", locale: "fr-FR" }
-        ])
+        const { moveWhileSiblingBusy, since } = yield* framed(
+          drain,
+          ["main", "first", "first"],
+          [...settings, { _tag: "Locale", locale: "fr-FR" }]
+        )
         const sent = () =>
           since().filter((command) => command.sessionId === "S2" && command.method === "Emulation.setLocaleOverride")
         const before = sent().length
