@@ -245,6 +245,63 @@ export const attaching = (
         timeout
       )
 
+      // ── A clock on a page Strider didn't open ──
+
+      // WebKit refuses `page.back()`
+      if (name !== "WebKit") {
+        /** A page with a dedicated worker, which `ask` has tell its year. */
+        const workerPage = `<h1>Clock</h1><script>const worker = new Worker(URL.createObjectURL(new Blob(
+          ["onmessage = () => postMessage(new Date().getUTCFullYear())"], { type: "text/javascript" })))
+          window.ask = () => new Promise((resolve) => {
+            worker.onmessage = (event) => resolve(event.data)
+            worker.postMessage(0)
+          })
+          ask()</script>`
+        // Firefox runs no clock in workers
+        const workers = name !== "Firefox"
+
+        /**
+         * Installs a clock on a page while an earlier document of it is cached, and restores that one: the year it and
+         * its worker are in.
+         */
+        const restoredYears = Effect.fnUntraced(function*(tab: Page.Page, again: Effect.Effect<unknown, unknown>) {
+          const { origin } = yield* site
+          yield* tab.goto(fixtureUrl(origin, workerPage), { waitUntil: "load" })
+          yield* tab.goto(fixtureUrl(origin, "<h1>Next</h1>"), { waitUntil: "load" })
+          yield* tab.clock.install({ mode: "fixed", at: "2000-01-01T00:00:00Z" }, { workers })
+          yield* again
+          assert.strictEqual(Option.getOrThrow(yield* tab.back())._tag, "Restored")
+          const year = yield* tab.evaluateInMainWorld(() => new Date().getUTCFullYear())
+          const inWorker = workers
+            ? yield* tab.evaluateInMainWorld(() => (Reflect.get(window, "ask") as () => Promise<number>)())
+            : year
+          return [year, inWorker]
+        })
+
+        // Each in a browser of its own, since control of the default context outlasts the case that took it
+        it.effect(
+          "brings a restored page to a clock installed with control of just the page",
+          () =>
+            Effect.gen(function*() {
+              const browser = yield* Browser.Browser
+              const first = (yield* browser.defaultContext.pages)[0]!
+              const tab = yield* first.control
+              assert.deepStrictEqual(yield* restoredYears(tab, Effect.void), [2000, 2000])
+            }).pipe(Effect.scoped, Effect.provide(Layer.fresh(backend))),
+          timeout
+        )
+
+        it.effect("keeps a page's clock when the page is controlled and inspected again", () =>
+          Effect.gen(function*() {
+            const browser = yield* Browser.Browser
+            const context = yield* browser.defaultContext.control
+            const first = (yield* context.pages)[0]!
+            const tab = yield* first.control
+            const again = Effect.andThen(first.control, first.inspect)
+            assert.deepStrictEqual(yield* restoredYears(tab, again), [2000, 2000])
+          }).pipe(Effect.scoped, Effect.provide(Layer.fresh(backend))), timeout)
+      }
+
       // ── A page Strider didn't open, driven straight away ──
 
       if (Option.isSome(persistent)) {
