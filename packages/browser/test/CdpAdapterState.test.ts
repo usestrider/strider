@@ -11476,6 +11476,150 @@ describe("CDP click cleanup", () => {
 
 // ── A redirect's headers ──
 
+describe("CDP script calls into a page being left", () => {
+  /** A page with a cross-site iframe and that iframe's worker, each with a realm on a session of its own. */
+  const leaving = Effect.fnUntraced(function*(traversal: boolean, unfolded = false) {
+    const sent: Array<string> = []
+    const recording = (key: string) =>
+      ({
+        ...session,
+        key: key as Protocol.SessionKey,
+        send: (command: { method: string }) =>
+          Effect.sync(() => {
+            if (command.method === "Runtime.callFunctionOn") sent.push(key)
+            return { result: { type: "undefined" } }
+          })
+      }) as unknown as ProtocolClient.Session
+    let received = () => {}
+    const { state, page, target } = yield* withPage(
+      { ...session, drainObserved: Effect.suspend(() => (received(), Effect.void)) } as ProtocolClient.Session
+    )
+    const main = state.frames.get("T1")!
+    const show = (frame: State.FrameEntry, loaderId: string) =>
+      Tree.commit(
+        state,
+        frame,
+        { loaderId, url: "about:blank", origin: "null" },
+        () => ({ _tag: "InitialBlank" }),
+        undefined,
+        "test"
+      )
+    show(main, "top")
+    const realmOn = (key: string, kind: State.TargetKind, frame: State.FrameEntry | undefined, by = target) => {
+      const child: State.TargetEntry = {
+        ...target,
+        kind,
+        targetId: key,
+        session: recording(key),
+        page,
+        frame: kind === "iframe" ? frame : undefined,
+        attachedBy: by,
+        scripts: new Map()
+      }
+      if (frame !== undefined && kind === "iframe") frame.owner = child
+      const realm = Tree.addRealm(state, {
+        uniqueId: key,
+        contextId: 1,
+        target: child,
+        frame: kind === "iframe" ? frame : undefined,
+        world: CdpInput.utilityWorld,
+        origin: "null"
+      })
+      if (kind === "iframe") frame!.document!.realms.add(realm)
+      return { target: child, realm }
+    }
+    const child = Tree.addFrame(state, "child", main, target)
+    show(child, "child")
+    const iframe = realmOn("iframe", "iframe", child)
+    const worker = realmOn("worker", "worker", undefined, iframe.target)
+    const url = "https://example.test/next"
+    const navigation = Tree.startNavigation(state, main, "next", url, "crossDocument", false, 0)
+    Object.assign(navigation, { traversal })
+    const handlers = Evaluation.register(Kit.handlers<State.Event>())
+    const clear = () => handlers.apply("Runtime.executionContextsCleared", {}, { state, target, received: 1 })
+    if (unfolded) received = () => (received = () => {}, clear())
+    else clear()
+    yield* state.buffer.flush
+    const call = (realm: State.RealmEntry) =>
+      Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => {}",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.exit, Effect.forkChild)
+    const commit = Effect.suspend(() => {
+      Tree.commit(
+        state,
+        main,
+        { loaderId: "next", url, origin: url },
+        () => ({ _tag: "Navigation", navigation: navigation.id }),
+        navigation,
+        "test"
+      )
+      return state.buffer.flush
+    })
+    return { state, page, main, iframe, worker, navigation, sent, call, commit, realmOn, show }
+  })
+
+  const assertGone = <A, E>(exit: Exit.Exit<A, E>) => {
+    const error = Option.getOrThrow(Exit.findErrorOption(exit)) as Adapter.AdapterError
+    assert.strictEqual(error.reason._tag, "Gone")
+  }
+
+  for (const [when, unfolded] of [["folded", false], ["received and not yet folded", true]] as const) {
+    for (const [what, pick] of [["iframe", "iframe"], ["iframe's worker", "worker"]] as const) {
+      it.effect(`holds a call into an ${what} once the page's clear is ${when}, until the commit ends it`, () =>
+        withProtocolScheduler((drain) =>
+          Effect.gen(function*() {
+            const harness = yield* leaving(true, unfolded)
+            const calling = yield* harness.call(harness[pick].realm)
+            yield* drain
+            assert.isUndefined(calling.pollUnsafe())
+            assert.deepStrictEqual(harness.sent, [])
+            yield* harness.commit
+            // The worker's own end follows the commit
+            if (pick === "worker") {
+              yield* drain
+              assert.isUndefined(calling.pollUnsafe())
+              Tree.removeRealm(harness.state, harness.worker.realm, new Target.RealmDestroyed({}))
+              yield* harness.state.buffer.flush
+            }
+            assertGone(yield* Fiber.join(calling))
+            assert.deepStrictEqual(harness.sent, [])
+          })
+        ).pipe(Effect.scoped))
+    }
+  }
+
+  for (const traversal of [true, false]) {
+    it.effect(`sends a held call when a ${traversal ? "traversal" : "navigation"} ends without a commit`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const { state, iframe, navigation, sent, call } = yield* leaving(traversal)
+          const calling = yield* call(iframe.realm)
+          yield* drain
+          assert.deepStrictEqual(sent, [])
+          Tree.endNavigation(state, navigation, { _tag: "Canceled", reason: "beforeunload" }, "test", 2)
+          yield* state.buffer.flush
+          assert.isTrue(Exit.isSuccess(yield* Fiber.join(calling)))
+          assert.deepStrictEqual(sent, ["iframe"])
+        })
+      ).pipe(Effect.scoped))
+  }
+
+  it.effect("sends a call into a frame the incoming document added", () =>
+    Effect.gen(function*() {
+      const { state, page, main, sent, call, realmOn, show } = yield* leaving(true)
+      const added = Tree.attachFrame(state, "added", main, page.target)
+      show(added, "added")
+      const { realm } = realmOn("added", "iframe", added)
+      yield* state.buffer.flush
+      assert.isTrue(Exit.isSuccess(yield* Fiber.join(yield* call(realm))))
+      assert.deepStrictEqual(sent, ["added"])
+    }).pipe(Effect.scoped))
+})
+
 const origin = "http://127.0.0.1:8000"
 
 /** A hop's request event; for a redirect, with the response that ended the hop before and whether it had ExtraInfo. */

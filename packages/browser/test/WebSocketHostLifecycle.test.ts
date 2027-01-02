@@ -1912,3 +1912,48 @@ for (const kind of ["observation", "route"] as const) {
       )
     }))
 }
+
+it.effect("ends a routed socket whose ack finds its realm gone, closing its handler's scope", () => {
+  const closed = Deferred.makeUnsafe<void>()
+  const opened = Deferred.makeUnsafe<void>()
+  const sending = Deferred.makeUnsafe<void>()
+  const commit = Deferred.makeUnsafe<void>()
+  const realm = Target.RealmId.make("R-left")
+  const origin = { _tag: "Worker" as const, realm }
+  return harness(
+    (getBridge) =>
+      Effect.gen(function*() {
+        const context = yield* Browser.newContext()
+        yield* context.routeWebSocket("**", (socket) =>
+          Effect.gen(function*() {
+            yield* Effect.addFinalizer(() => Deferred.succeed(closed, undefined))
+            yield* socket.open({ fromPage: (_message, page) => page.send({ _tag: "Text", data: "pong" }) })
+            yield* Deferred.succeed(opened, undefined)
+          }), { implementation: "script" })
+        const bridge = getBridge()
+        const receive = (payload: object) =>
+          bridge.receive(
+            realm,
+            Effect.succeed(JSON.stringify({ token: bridge.token, id: "1", ...payload })),
+            origin,
+            { isAlive: () => true }
+          )
+        receive({ type: "create", url: "ws://example.com/", protocols: [] })
+        yield* Deferred.await(opened)
+        receive({ type: "message", direction: "page", sequence: 1, bytes: 4, message: { _tag: "Text", data: "ping" } })
+        yield* Deferred.await(sending)
+        bridge.ended(realm, new Target.DocumentReplaced({}))
+        yield* Deferred.succeed(commit, undefined)
+        yield* Deferred.await(closed)
+      }),
+    (_realm, request) =>
+      Effect.gen(function*() {
+        if (request.functionDeclaration.includes("\"type\":\"send\"")) {
+          yield* Deferred.succeed(sending, undefined)
+          yield* Deferred.await(commit)
+          return yield* Effect.fail(Kit.gone({ _tag: "Realm", id: realm }, new Target.DocumentReplaced({})))
+        }
+        return { _tag: "Value" as const, value: { type: "undefined" as const } }
+      })
+  )
+})
