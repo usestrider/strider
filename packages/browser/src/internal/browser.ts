@@ -397,7 +397,7 @@ const makeDeniedContext = (
       set: () => cookie("CookieJar.set"),
       remove: () => cookie("CookieJar.remove"),
       clear: Effect.suspend(() => cookie("CookieJar.clear"))
-    },
+    } satisfies Record<keyof CookieJar.CookieJar, unknown>,
     setStorageState: () =>
       Effect.fail(
         new UserContext.UserContextError({
@@ -419,8 +419,9 @@ const makeDeniedContext = (
       install: () => declaration("UserContext.clock"),
       adjust: () => notInstalled("PageClock.adjust"),
       setTime: () => notInstalled("PageClock.setTime"),
+      pauseAt: () => notInstalled("PageClock.pauseAt"),
       resume: Effect.suspend(() => notInstalled("PageClock.resume"))
-    },
+    } satisfies Record<keyof PageClock.PageClock, unknown>,
     route: (pattern: Url.Filter) => {
       const snapshot = UrlPattern.snapshot(pattern)
       const reason = notPermitted("UserContext.route")
@@ -465,7 +466,7 @@ const makeDeniedContext = (
     emulate: () => declaration("UserContext.emulate"),
     grant: () => declaration("UserContext.grant"),
     deny: () => declaration("UserContext.deny")
-  } as unknown as UserContext.UserContext
+  } satisfies Record<keyof UserContext.UserContext, unknown> as unknown as UserContext.UserContext
   Handles.registerContext(context, { runtime, entry, grant: Option.none() })
   return context
 }
