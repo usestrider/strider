@@ -38,8 +38,8 @@ describe("many-pages phase diagnostics", () => {
       const script = `
         import { runScenarios } from ${JSON.stringify(entry)};
         import { expectedPhases, phaseStart, phaseEnd } from ${
-        JSON.stringify(root + "benchmarks/many-pages-phases.ts")
-      };
+          JSON.stringify(root + "benchmarks/many-pages-phases.ts")
+        };
         const expected = Array(20).fill("1").join(",");
         let fail = false;
         const run = async () => {

@@ -704,9 +704,11 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
   const handlers = Tools.toolkit.of({
     tabs: () =>
       run(
-        Effect.flatMap(browserPages, (pages) =>
-          Effect.forEach(pages, (page) =>
-            Effect.map(page.url, (url) => ({ tab: String(page.id), url: String(url) }))))
+        Effect.flatMap(
+          browserPages,
+          (pages) =>
+            Effect.forEach(pages, (page) => Effect.map(page.url, (url) => ({ tab: String(page.id), url: String(url) })))
+        )
       ),
     control: ({ name, tab, url }) =>
       run(Effect.gen(function*() {
@@ -773,8 +775,10 @@ export const makeSession = Effect.fnUntraced(function*(options: Options) {
     pages: () =>
       run(Effect.gen(function*() {
         const pages = yield* refresh
-        return yield* Effect.forEach(pages, (page) =>
-          Effect.map(page.url, (url) => ({ page: nameById.get(page.id)!, url: String(url) })))
+        return yield* Effect.forEach(
+          pages,
+          (page) => Effect.map(page.url, (url) => ({ page: nameById.get(page.id)!, url: String(url) }))
+        )
       })),
     newPage: ({ name, url, waitUntil }) =>
       run(Effect.gen(function*() {

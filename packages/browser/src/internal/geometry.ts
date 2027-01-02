@@ -261,10 +261,12 @@ export const dom = function(
         height: size.height +
           (style.boxSizing === "border-box" ? 0 : borders[1]! + borders[3]! - rawBorders[1]! - rawBorders[3]!)
       }
-      const points = [[0, 0], [measuredSize.width, 0], [measuredSize.width, measuredSize.height], [
-        0,
-        measuredSize.height
-      ]]
+      const points = [
+        [0, 0],
+        [measuredSize.width, 0],
+        [measuredSize.width, measuredSize.height],
+        [0, measuredSize.height]
+      ]
       const converted = points.map(([x, y]) => {
         const p = view.webkitConvertPointFromNodeToPage!(element, new view.WebKitPoint!(x! * factor, y! * factor))
         return { x: p.x - scrollX, y: p.y - scrollY }

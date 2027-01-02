@@ -39,13 +39,14 @@ const capabilityError = (capability: string, reason: Capability.CapabilityErrorR
   new Capability.CapabilityError({ capability, reason, diagnostics: Operation.diagnostics(id) })
 
 /** An adapter failure, as a capability's: the page's end, or the capability's error. */
-const fromAdapter = (runtime: Runtime.Runtime, capability: string, id: Diagnostics.OperationId) =>
-(
-  error: Adapter.AdapterError | Deadline.Timeout
-): Capability.CapabilityError | Target.TargetGone | Deadline.Timeout => {
-  const mapped = Operation.fromAdapter(error, id, runtime.backend)
-  return mapped._tag !== "Reason" ? mapped.error : capabilityError(capability, mapped.reason, id)
-}
+const fromAdapter =
+  (runtime: Runtime.Runtime, capability: string, id: Diagnostics.OperationId) =>
+  (
+    error: Adapter.AdapterError | Deadline.Timeout
+  ): Capability.CapabilityError | Target.TargetGone | Deadline.Timeout => {
+    const mapped = Operation.fromAdapter(error, id, runtime.backend)
+    return mapped._tag !== "Reason" ? mapped.error : capabilityError(capability, mapped.reason, id)
+  }
 
 /** The page's end, as a `TargetGone`. */
 const gone = (page: Model.PageEntry, reason: Target.CloseReason, id: Diagnostics.OperationId) =>

@@ -245,24 +245,27 @@ export const fromRemote = (value: Adapter.RemoteValue): Effect.Effect<unknown, F
  * not materialized first, so any other answer, whatever its type, is a backend's answer the library can't read:
  * `BackendFailure{kind: "IncompatibleResponse"}` naming the operation, its hint naming the type that came back.
  */
-export const fromRemoteLiteral = <const Literals extends ReadonlyArray<string>>(
-  literals: Literals,
-  method: string
-) =>
-(value: Adapter.RemoteValue): Effect.Effect<Literals[number], Failure> => {
-  if (value.type === "string" && literals.includes(value.value)) {
-    return Effect.succeed(value.value as Literals[number])
-  }
-  const answer = value.type === "string" ? `the string ${JSON.stringify(value.value)}` : `a value of type ${value.type}`
-  return Effect.fail({
-    _tag: "Reason" as const,
-    reason: new Reason.BackendFailure({
-      kind: "IncompatibleResponse",
-      method,
-      hint: `The page answered ${answer}, not one of ${literals.join(", ")}`
+export const fromRemoteLiteral =
+  <const Literals extends ReadonlyArray<string>>(
+    literals: Literals,
+    method: string
+  ) =>
+  (value: Adapter.RemoteValue): Effect.Effect<Literals[number], Failure> => {
+    if (value.type === "string" && literals.includes(value.value)) {
+      return Effect.succeed(value.value as Literals[number])
+    }
+    const answer = value.type === "string"
+      ? `the string ${JSON.stringify(value.value)}`
+      : `a value of type ${value.type}`
+    return Effect.fail({
+      _tag: "Reason" as const,
+      reason: new Reason.BackendFailure({
+        kind: "IncompatibleResponse",
+        method,
+        hint: `The page answered ${answer}, not one of ${literals.join(", ")}`
+      })
     })
-  })
-}
+  }
 
 export interface Call {
   readonly releaseResult?: boolean | undefined
@@ -611,11 +614,10 @@ export class HandleImpl<A> implements JSHandle.JSHandle<A> {
       if (primitive.has(this.value.type)) return properties as ReadonlyMap<string, JSHandle.JSHandle>
       const collected = yield* Scope.make()
       return yield* Effect.gen({ self: this }, function*() {
-        const entries = (yield* this.hold((value): ReadonlyArray<readonly [string, unknown]> =>
-          Object.keys(value as object).map((key) =>
-            [key, (value as Record<string, unknown>)[key]] as const
-          )
-        ).pipe(Scope.provide(collected))) as unknown as HandleImpl<ReadonlyArray<readonly [string, unknown]>>
+        const entries =
+          (yield* this.hold((value): ReadonlyArray<readonly [string, unknown]> =>
+            Object.keys(value as object).map((key) => [key, (value as Record<string, unknown>)[key]] as const)
+          ).pipe(Scope.provide(collected))) as unknown as HandleImpl<ReadonlyArray<readonly [string, unknown]>>
         const keys = yield* entries.evaluate((entries) => entries.map(([key]) => key))
         for (const [index, key] of keys.entries()) {
           properties.set(key, yield* entries.hold((entries, at: number) => entries[at]![1], index))

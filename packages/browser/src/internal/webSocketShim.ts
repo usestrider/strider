@@ -813,8 +813,7 @@ export const source = (
   rank: Rank,
   secret: string,
   bidi = false
-) =>
-  `${holder} ??= ${join(secret)};
+) => `${holder} ??= ${join(secret)};
   ${
     bidi ?
       `globalThis[${JSON.stringify(name)}](${holder});` :
@@ -831,8 +830,7 @@ export const observeSource = (
   transport: "binding" | "console",
   secret: string,
   bidi = false
-) =>
-  `${holder} ??= ${join(secret)};
+) => `${holder} ??= ${join(secret)};
   ${
     bidi ?
       `globalThis[${JSON.stringify(name)}](${holder});` :

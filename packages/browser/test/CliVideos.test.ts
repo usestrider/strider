@@ -106,8 +106,10 @@ describe("CLI video recordings", () => {
           name: "main",
           page: main.page,
           path,
-          record: Effect.tap(main.record(path), () =>
-            Deferred.succeed(acquired, undefined).pipe(Effect.andThen(Deferred.await(resume))))
+          record: Effect.tap(
+            main.record(path),
+            () => Deferred.succeed(acquired, undefined).pipe(Effect.andThen(Deferred.await(resume)))
+          )
         }).pipe(Effect.forkChild)
         yield* Deferred.await(acquired)
         const ending = yield* (event === "release" ? videos.ended(main.id) : videos.finish).pipe(

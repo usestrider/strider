@@ -30,8 +30,9 @@ The guides' TypeScript blocks (`ts` or `typescript` fences in the MDX of `websit
 quotes too) are checked in the same `tsc` run, with the same settings. An error in one names the guide, the line and
 the column, `website/src/content/docs/index.mdx(18,5): error TS2322: …`.
 
-dprint formats the repository with Effect's own settings (`dprint.json`), but it reads Markdown, not MDX, so
-`strider-docs format` formats the guides' blocks itself: each TypeScript or JSON block goes through
+dprint formats the repository with Effect's own settings (`dprint.json`). Its TypeScript plugin is newer than
+Effect's, because up to 0.96.1 how a line was laid out could depend on the rest of the file. dprint reads Markdown,
+not MDX, so `strider-docs format` formats the guides' blocks itself: each TypeScript or JSON block goes through
 `dprint fmt --stdin` with those settings and a line width of 88, the width of the site's column, and is written back
 in place. `pnpm lint-fix` runs it, and `pnpm lint` runs it with `--check`, naming each block that isn't formatted.
 

@@ -295,19 +295,20 @@ for (const [name, backend] of backends) {
         () =>
           Effect.gen(function*() {
             const page = yield* Browser.newPage()
-            yield* page.context.routeWebSocket("**/socket", (connection) =>
-              connection.open({ fromPage: (message, endpoint) => endpoint.send(message) }), {
-              implementation: "script",
-              timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
-            })
+            yield* page.context.routeWebSocket(
+              "**/socket",
+              (connection) => connection.open({ fromPage: (message, endpoint) => endpoint.send(message) }),
+              {
+                implementation: "script",
+                timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
+              }
+            )
             const result = yield* page.evaluateInMainWorld(() =>
               new Promise<{ length: number; exact: boolean }>((resolve) => {
                 const expected = "\0".repeat(1024 * 1024)
                 const socket = new WebSocket("ws://example.invalid/socket")
-                socket.onopen = () =>
-                  socket.send(expected)
-                socket.onmessage = (event) =>
-                  resolve({ length: event.data.length, exact: event.data === expected })
+                socket.onopen = () => socket.send(expected)
+                socket.onmessage = (event) => resolve({ length: event.data.length, exact: event.data === expected })
                 socket.onclose = () => resolve({ length: -1, exact: false })
               })
             )
@@ -530,32 +531,33 @@ for (const [name, backend] of backends) {
               const started = yield* Deferred.make<void>()
               const release = yield* Deferred.make<void>()
               let completed = false
-              const registration = yield* page.context.routeWebSocket("**/ws-final-delayed", (connection) =>
-                connection.connectToServer({
-                  fromServer: Effect.fnUntraced(function*(message, endpoints) {
-                    yield* Deferred.succeed(started, undefined)
-                    yield* Deferred.await(release)
-                    if (!drop) {
-                      yield* endpoints.page.send(message)
-                    }
-                    completed = true
-                  })
-                }), {
-                implementation: "script",
-                timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
-              })
+              const registration = yield* page.context.routeWebSocket(
+                "**/ws-final-delayed",
+                (connection) =>
+                  connection.connectToServer({
+                    fromServer: Effect.fnUntraced(function*(message, endpoints) {
+                      yield* Deferred.succeed(started, undefined)
+                      yield* Deferred.await(release)
+                      if (!drop) {
+                        yield* endpoints.page.send(message)
+                      }
+                      completed = true
+                    })
+                  }),
+                {
+                  implementation: "script",
+                  timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
+                }
+              )
               yield* page.evaluateInMainWorld(() => {
                 document.querySelector("#native")!.textContent = "pending"
                 document.querySelector("#out")!.textContent = "pending"
                 const seen: Array<string> = []
                 ;(globalThis as any).seen = seen
                 const socket = new WebSocket(location.origin.replace("http:", "ws:") + "/ws-final-delayed")
-                socket.onopen = () =>
-                  socket.send("ready")
-                socket.onmessage = (event) =>
-                  seen.push("message:" + event.data)
-                socket.onerror = () =>
-                  seen.push("error")
+                socket.onopen = () => socket.send("ready")
+                socket.onmessage = (event) => seen.push("message:" + event.data)
+                socket.onerror = () => seen.push("error")
                 socket.onclose = () => {
                   seen.push("close")
                   document.querySelector("#out")!.textContent = JSON.stringify(seen)
@@ -805,12 +807,10 @@ for (const [name, backend] of backends) {
             )
             const routed = { leaked, page: yield* ask(first), other: yield* ask(second) }
             yield* route.remove
-            assert.deepStrictEqual({ ...routed, removed: yield* ask(first) }, {
-              leaked: [],
-              page: "page",
-              other: "context after",
-              removed: "context after"
-            })
+            assert.deepStrictEqual(
+              { ...routed, removed: yield* ask(first) },
+              { leaked: [], page: "page", other: "context after", removed: "context after" }
+            )
           }),
         60_000
       )
@@ -820,11 +820,14 @@ for (const [name, backend] of backends) {
           if (name === "Firefox") return
           const served = yield* site
           const page = yield* Browser.newPage()
-          yield* page.routeWebSocket("**/socket", (connection) =>
-            connection.open({ fromPage: (message, endpoint) => endpoint.send(message) }), {
-            implementation: "script",
-            workers: true
-          })
+          yield* page.routeWebSocket(
+            "**/socket",
+            (connection) => connection.open({ fromPage: (message, endpoint) => endpoint.send(message) }),
+            {
+              implementation: "script",
+              workers: true
+            }
+          )
           yield* page.goto(`${served.origin}/empty`, { waitUntil: "load" })
           const ask = () =>
             page.evaluateInMainWorld(() =>
@@ -846,8 +849,7 @@ for (const [name, backend] of backends) {
           // A context route's registration and removal leave the page route's worker setup in place
           const context = yield* page.context.routeWebSocket("**/socket", (connection) =>
             connection.open({
-              fromPage: (_, endpoint) =>
-                endpoint.send({ _tag: "Text", data: "context" })
+              fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data: "context" })
             }), {
             implementation: "script",
             timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript",
@@ -929,10 +931,14 @@ for (const [name, backend] of backends) {
         Effect.gen(function*() {
           const served = yield* site
           const page = yield* Browser.newPage()
-          yield* page.routeWebSocket("**/socket", (connection) =>
-            connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data: "page" }) }), {
-            implementation: "script"
-          })
+          yield* page.routeWebSocket(
+            "**/socket",
+            (connection) =>
+              connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data: "page" }) }),
+            {
+              implementation: "script"
+            }
+          )
           const child = `<script>
             const ws = new WebSocket('ws://example.invalid/socket');
             ws.onopen = () => ws.send('ping');
@@ -1017,21 +1023,27 @@ for (const [name, backend] of backends) {
             for (const { close, path } of cases) {
               const received = yield* Deferred.make<{ readonly code: number; readonly reason: string }>()
               recorder.closes.set(path, received)
-              const registration = yield* page.context.routeWebSocket(`${recorder.origin}${path}`, (connection) =>
-                Effect.gen(function*() {
-                  const server = yield* connection.connectToServer({})
-                  yield* connection.page.close(close)
-                  return server
-                }), {
-                implementation: "script",
-                timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
-              })
-              const seen = yield* page.evaluateInMainWorld((url: string) =>
-                new Promise<{ code: number; reason: string }>((resolve) => {
-                  const socket = new WebSocket(url)
-                  socket.onclose = (event) =>
-                    resolve({ code: event.code, reason: event.reason })
-                }), `${recorder.origin}${path}`)
+              const registration = yield* page.context.routeWebSocket(
+                `${recorder.origin}${path}`,
+                (connection) =>
+                  Effect.gen(function*() {
+                    const server = yield* connection.connectToServer({})
+                    yield* connection.page.close(close)
+                    return server
+                  }),
+                {
+                  implementation: "script",
+                  timing: name === "WebKit" ? "bestEffort" : "beforeAuthorScript"
+                }
+              )
+              const seen = yield* page.evaluateInMainWorld(
+                (url: string) =>
+                  new Promise<{ code: number; reason: string }>((resolve) => {
+                    const socket = new WebSocket(url)
+                    socket.onclose = (event) => resolve({ code: event.code, reason: event.reason })
+                  }),
+                `${recorder.origin}${path}`
+              )
               const server = yield* Deferred.await(received)
               yield* registration.remove
               const expected = "code" in close ? close : { code: 1005, reason: "" }
@@ -1286,52 +1298,59 @@ for (const [name, backend] of backends) {
                 })
               )
               yield* route.remove
-              const seen = yield* page.evaluateInMainWorld(({ keep }) =>
-                new Promise<{ atReturn: number; total: number; wrong: Array<string | undefined> }>((resolve) => {
-                  const state = window as any
-                  const atReturn: number = state.added
-                  setTimeout(async () => {
-                    state.stop = true
-                    const frames = Array.from(
-                      document.querySelectorAll("iframe"),
-                      (frame) => frame.contentWindow as any
-                    )
-                    const check = async (frame: any, index: number) => {
-                      const native = String(frame.WebSocket).includes("[native code]")
-                      const globals = Object.getOwnPropertyNames(frame).filter((key) => key.startsWith("__strider_ws_"))
-                      const ask = (path: string) =>
-                        new Promise<string>((done) => {
-                          const socket = new frame.WebSocket("ws://" + location.host + path)
-                          socket.onopen = () => socket.send("ping")
-                          let reply: string | undefined
-                          socket.onmessage = (event: any) => {
-                            reply = String(event.data)
-                            socket.close()
-                          }
-                          socket.onclose = () => done(reply ?? "no reply, closed")
-                          setTimeout(() => done(reply ?? "no reply, readyState " + socket.readyState), 2000)
-                        })
-                      // With no other route the iframe's WebSocket is the browser's; with one, that route answers.
-                      const removed = await ask("/ws-echo")
-                      // The kept route's script shows in the replaced WebSocket; its answering is sampled, as each
-                      // routed socket costs a round trip through the host.
-                      const kept = !keep || (!native && (index % 16 !== 0 || await ask("/ws-kept") === "kept"))
-                      const ok = removed === "ping" &&
-                        kept && globals.length === 0 && (keep || native)
-                      return ok
-                        ? undefined
-                        : `#${index} native=${native} globals=${globals.length} removed=${removed} kept=${kept}`
-                    }
-                    // Eight frames at a time, so their sockets don't crowd each other.
-                    const results: Array<string | undefined> = []
-                    for (let first = 0; first < frames.length; first += 8) {
-                      results.push(
-                        ...await Promise.all(frames.slice(first, first + 8).map((frame, i) => check(frame, first + i)))
+              const seen = yield* page.evaluateInMainWorld(
+                ({ keep }) =>
+                  new Promise<{ atReturn: number; total: number; wrong: Array<string | undefined> }>((resolve) => {
+                    const state = window as any
+                    const atReturn: number = state.added
+                    setTimeout(async () => {
+                      state.stop = true
+                      const frames = Array.from(
+                        document.querySelectorAll("iframe"),
+                        (frame) => frame.contentWindow as any
                       )
-                    }
-                    resolve({ atReturn, total: frames.length, wrong: results.filter((each) => each !== undefined) })
-                  }, 50)
-                }), { keep })
+                      const check = async (frame: any, index: number) => {
+                        const native = String(frame.WebSocket).includes("[native code]")
+                        const globals = Object.getOwnPropertyNames(frame).filter((key) =>
+                          key.startsWith("__strider_ws_")
+                        )
+                        const ask = (path: string) =>
+                          new Promise<string>((done) => {
+                            const socket = new frame.WebSocket("ws://" + location.host + path)
+                            socket.onopen = () => socket.send("ping")
+                            let reply: string | undefined
+                            socket.onmessage = (event: any) => {
+                              reply = String(event.data)
+                              socket.close()
+                            }
+                            socket.onclose = () => done(reply ?? "no reply, closed")
+                            setTimeout(() => done(reply ?? "no reply, readyState " + socket.readyState), 2000)
+                          })
+                        // With no other route the iframe's WebSocket is the browser's; with one, that route answers.
+                        const removed = await ask("/ws-echo")
+                        // The kept route's script shows in the replaced WebSocket; its answering is sampled, as each
+                        // routed socket costs a round trip through the host.
+                        const kept = !keep || (!native && (index % 16 !== 0 || await ask("/ws-kept") === "kept"))
+                        const ok = removed === "ping" &&
+                          kept && globals.length === 0 && (keep || native)
+                        return ok
+                          ? undefined
+                          : `#${index} native=${native} globals=${globals.length} removed=${removed} kept=${kept}`
+                      }
+                      // Eight frames at a time, so their sockets don't crowd each other.
+                      const results: Array<string | undefined> = []
+                      for (let first = 0; first < frames.length; first += 8) {
+                        results.push(
+                          ...await Promise.all(
+                            frames.slice(first, first + 8).map((frame, i) => check(frame, first + i))
+                          )
+                        )
+                      }
+                      resolve({ atReturn, total: frames.length, wrong: results.filter((each) => each !== undefined) })
+                    }, 50)
+                  }),
+                { keep }
+              )
               assert.isBelow(seen.atReturn, 500, "the page stopped adding iframes before the removal returned")
               assert.deepStrictEqual(seen.wrong, [], `${seen.atReturn} of ${seen.total} iframes added by the return`)
             }),

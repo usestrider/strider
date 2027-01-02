@@ -933,19 +933,16 @@ export const register = <E, R>(
         if (connections.has(owner)) return
         // The page sends the URL: check it against this route's pattern as the shim did.
         if (!matches(message.url ?? "")) {
-          return yield* command({ realm, realmState: state, id: message.id }, {
-            type: "fail",
-            reason: "constructor url"
-          }).pipe(
+          return yield* command(
+            { realm, realmState: state, id: message.id },
+            { type: "fail", reason: "constructor url" }
+          ).pipe(
             Effect.andThen(command({ realm, realmState: state, id: message.id }, { type: "drain" }))
           )
         }
         const lease = allocation.admit(owner, 1)
         const reject = () =>
-          command({ realm, realmState: state, id: message.id }, {
-            type: "fail",
-            reason: "constructor admission"
-          }).pipe(
+          command({ realm, realmState: state, id: message.id }, { type: "fail", reason: "constructor admission" }).pipe(
             Effect.andThen(command({ realm, realmState: state, id: message.id }, { type: "drain" }))
           )
         if (lease === undefined) return yield* reject()
@@ -1573,17 +1570,18 @@ export const register = <E, R>(
     /** The ids of the sockets this route has in a realm. */
     const held = (realm: Target.RealmId) =>
       Array.from(connections.values()).flatMap((each) => each.realm === realm ? [each.id] : [])
-    const declaring = (restored: boolean) => (realm: Target.RealmId) =>
-      `(old) => {
+    const declaring = (restored: boolean) => (realm: Target.RealmId) => `(old) => {
                   const holder = old ?? ${Shim.join(restoring.secret)};
                   ${
-        restored
-          ? `holder.reconnect(${JSON.stringify(token)}, ${JSON.stringify(name)}, ${JSON.stringify(held(realm))});`
-          : ""
-      }
+                    restored
+                      ? `holder.reconnect(${JSON.stringify(token)}, ${JSON.stringify(name)}, ${
+                        JSON.stringify(held(realm))
+                      });`
+                      : ""
+                  }
                   holder.add(${JSON.stringify(name)}, ${JSON.stringify(token)}, ${JSON.stringify(shimPattern)}, ${
-        JSON.stringify(transport)
-      }, ${rank});
+                    JSON.stringify(transport)
+                  }, ${rank});
                   return holder;
                 }`
     const installInto = (

@@ -27,12 +27,15 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
   })
   const entry = Option.getOrThrow(fold.page(pageId))
   // Only model reads are available: accidentally adding feature declarations or protocol calls fails here.
-  const adapter = new Proxy({ info: { protocol } }, {
-    get(target, key) {
-      if (key === "info") return target.info
-      throw new Error(`Unexpected adapter work: ${String(key)}`)
+  const adapter = new Proxy(
+    { info: { protocol } },
+    {
+      get(target, key) {
+        if (key === "info") return target.info
+        throw new Error(`Unexpected adapter work: ${String(key)}`)
+      }
     }
-  })
+  )
   const runtime = { model: { ...fold, adapter } } as unknown as Runtime.Runtime
   const page = {} as Page.ObservedPage
   const context = {} as UserContext.ObservedUserContext

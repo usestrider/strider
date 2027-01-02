@@ -589,9 +589,9 @@ if (config.mode === "uninstrumented") {
                 assert.ok(tracingComplete.stream !== undefined, `Missing trace stream handle on ${entry.name}#${i}`)
                 const chunks: Array<string> = []
                 while (true) {
-                  const part = (yield* Effect.promise(() =>
-                    sidecarSend("IO.read", { handle: tracingComplete!.stream })
-                  )).result as { data?: string; eof?: boolean }
+                  const part =
+                    (yield* Effect.promise(() => sidecarSend("IO.read", { handle: tracingComplete!.stream })))
+                      .result as { data?: string; eof?: boolean }
                   if (part.data !== undefined && part.data.length > 0) chunks.push(part.data)
                   if (part.eof === true) break
                 }

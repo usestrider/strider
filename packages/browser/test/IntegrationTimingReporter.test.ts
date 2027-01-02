@@ -252,8 +252,8 @@ describe("Linux integration timing reporter", () => {
         include: ["packages/browser/test/fixtures/timings/*.fixture.ts"],
         fileParallelism: false,
         reporters: ["default", [${
-        JSON.stringify(fileURLToPath(new URL("./integration/timingReporter.ts", import.meta.url)))
-      },
+          JSON.stringify(fileURLToPath(new URL("./integration/timingReporter.ts", import.meta.url)))
+        },
           { directory: ${JSON.stringify(directory)} }]]
       }
     }`

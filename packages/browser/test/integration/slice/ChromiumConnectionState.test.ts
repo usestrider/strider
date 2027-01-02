@@ -743,14 +743,14 @@ describe("connecting to a Chromium that has a dedicated worker", () => {
         const context = yield* (yield* client(endpoint)).defaultContext.control
         // The blank startup tab has no worker and reads at once
         const pages = yield* Effect.forEach(yield* context.pages, (page) => page.control)
-        const errors = yield* Effect.forEach(pages, (page) =>
-          page.workers.waitFor((workers) =>
-            workers.length === 1
-          ).pipe(Deadline.within("1 second"), Effect.flip), { concurrency: "unbounded" })
+        const errors = yield* Effect.forEach(
+          pages,
+          (page) =>
+            page.workers.waitFor((workers) => workers.length === 1).pipe(Deadline.within("1 second"), Effect.flip),
+          { concurrency: "unbounded" }
+        )
         assert.isTrue(
-          errors.some((error) =>
-            /dialog/.test(error.message)
-          ),
+          errors.some((error) => /dialog/.test(error.message)),
           errors.map(String).join("\n")
         )
         yield* Deferred.succeed(release, undefined)

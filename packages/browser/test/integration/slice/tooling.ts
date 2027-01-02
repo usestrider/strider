@@ -1058,15 +1058,17 @@ export const tooling = (name: string, backend: Layer.Layer<Browser.Browser, unkn
             // Each iframe's tree is under it, in process or out
             for (const name of ["In frame", "Cross site"]) {
               assert.isTrue(
-                findNode(tree, (node) =>
-                  node.role === "Iframe" && findNode(node, (inside) =>
-                    inside.role === "button" && inside.name === name)),
+                findNode(
+                  tree,
+                  (node) =>
+                    node.role === "Iframe" &&
+                    findNode(node, (inside) => inside.role === "button" && inside.name === name)
+                ),
                 name
               )
             }
             // Ignored nodes are left out: no generic container with no name is kept for the main element's parent
-            assert.isFalse(findNode(tree, (node) =>
-              node.properties.ignored === true))
+            assert.isFalse(findNode(tree, (node) => node.properties.ignored === true))
           }))
         }), timeout)
 

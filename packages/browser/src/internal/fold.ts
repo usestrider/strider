@@ -297,8 +297,10 @@ export const make = Effect.fnUntraced(function*(options: {
       }
       busy = true
       return Effect.uninterruptible(
-        Effect.flatMap(Effect.exit(Effect.updateContext(step, (_: Context.Context<never>) => context)), (exit) =>
-          Effect.as(drain, exit))
+        Effect.flatMap(
+          Effect.exit(Effect.updateContext(step, (_: Context.Context<never>) => context)),
+          (exit) => Effect.as(drain, exit)
+        )
       ).pipe(Effect.flatten)
     })
 
@@ -1945,10 +1947,13 @@ export const make = Effect.fnUntraced(function*(options: {
           if (download === undefined) return
           downloads.delete(fact.download)
           const outcome = fact.outcome
-          yield* update(download.state, (state): Model.DownloadState =>
-            state.status._tag !== "InProgress" ? state : outcome._tag === "Completed"
-              ? { status: { _tag: "Completed" }, path: outcome.path }
-              : { ...state, status: { _tag: "Canceled" } })
+          yield* update(
+            download.state,
+            (state): Model.DownloadState =>
+              state.status._tag !== "InProgress" ? state : outcome._tag === "Completed"
+                ? { status: { _tag: "Completed" }, path: outcome.path }
+                : { ...state, status: { _tag: "Canceled" } }
+          )
           return
         }
         case "ObligationOpened": {
@@ -1978,9 +1983,7 @@ export const make = Effect.fnUntraced(function*(options: {
             const routes = [
               ...(Option.isSome(owner.page) ? [...owner.page.value.state.getUnsafe().routes].reverse() : []),
               ...(Option.isSome(owner.context) ? [...owner.context.value.state.getUnsafe().routes].reverse() : [])
-            ].filter((route) =>
-              route.phase === paused.phase
-            )
+            ].filter((route) => route.phase === paused.phase)
             Queue.offerUnsafe(obligations, {
               _tag: "PausedRequest",
               obligation: fact.obligation,
@@ -2000,11 +2003,12 @@ export const make = Effect.fnUntraced(function*(options: {
               obligation: fact.obligation,
               chooser,
               page,
-              handler: Option.flatMap(page, (page) =>
-                Option.fromUndefinedOr(page.state.getUnsafe().chooserHandlers.at(-1))),
+              handler: Option.flatMap(
+                page,
+                (page) => Option.fromUndefinedOr(page.state.getUnsafe().chooserHandlers.at(-1))
+              ),
               context,
-              owned: Option.exists(context, (context) =>
-                context.state.getUnsafe().settings.owned)
+              owned: Option.exists(context, (context) => context.state.getUnsafe().settings.owned)
             })
             return
           }
@@ -2022,8 +2026,7 @@ export const make = Effect.fnUntraced(function*(options: {
               prompt: Option.some({ id: prompt.prompt, kind: prompt.kind, blocking: "confirmed" })
             }))
           }
-          const context = Option.map(page, (page) =>
-            page.contextEntry)
+          const context = Option.map(page, (page) => page.contextEntry)
           Queue.offerUnsafe(obligations, {
             _tag: "Prompt",
             obligation: fact.obligation,

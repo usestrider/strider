@@ -113,18 +113,20 @@ export const continued = (
     const { runtime } = Handles.target(target as Page.Page | UserContext.UserContext).behind
     const hop = runtime.model.hop(request.hop)
     if (Option.isNone(hop)) return Option.none()
-    return Option.map((yield* hop.value.state.get).continued, ({ body, headers, method, url }) =>
-      new NetworkRequest.Continued({
-        url,
-        method,
-        headers: Option.match(headers, {
-          onNone: () =>
-            hop.value.request.headers,
-          onSome: (given) => HeaderFields.headersOf(HeaderFields.fieldsOf(given))
-        }),
-        // A copy, so a caller's change to it isn't what a HAR records
-        body: Option.map(body, (bytes) => bytes.slice())
-      }))
+    return Option.map(
+      (yield* hop.value.state.get).continued,
+      ({ body, headers, method, url }) =>
+        new NetworkRequest.Continued({
+          url,
+          method,
+          headers: Option.match(headers, {
+            onNone: () => hop.value.request.headers,
+            onSome: (given) => HeaderFields.headersOf(HeaderFields.fieldsOf(given))
+          }),
+          // A copy, so a caller's change to it isn't what a HAR records
+          body: Option.map(body, (bytes) => bytes.slice())
+        })
+    )
   }).pipe(Operation.named("NetworkRequest.continued", { attributes: { "browser.hop.id": request.hop } }))
 
 export const history = plain.history
@@ -455,7 +457,7 @@ export const stream = (target: Target, filter?: BodyFilter, where?: Subscription
 /** Whether a retained hop belongs to this exact page or context entry. */
 const ownsHop = (target: ReturnType<typeof Handles.target>, hop: Model.HopEntry): boolean =>
   (target._tag === "Page" ? Option.getOrUndefined(hop.page) : Option.getOrUndefined(hop.context)) ===
-    target.behind.entry
+  target.behind.entry
 
 /** An immediate read of existing terminal facts, valid only while the original owner remains observable. */
 const observation = <A>(
@@ -607,25 +609,26 @@ export const response = (
       const existing = (yield* hop.state.get).response
       if (Option.isSome(existing)) return existing
       const record = yield* Operation.record
-      const ended = Effect.flatMap(Deferred.await(hop.end), (end) =>
-        Effect.flatMap(hop.state.get, (state) =>
-          Option.isSome(state.response) ?
-            Effect.succeed(state.response)
-            : end._tag === "Failed" && end.connectionLost === true ?
-            Effect.fail(unavailable("targetClosed"))
-            : end._tag === "Forgotten" ?
-            Effect.fail(unavailable("evicted"))
-            : Effect.succeed(Option.none<NetworkResponse.NetworkResponse>())))
+      const ended = Effect.flatMap(
+        Deferred.await(hop.end),
+        (end) =>
+          Effect.flatMap(hop.state.get, (state) =>
+            Option.isSome(state.response) ?
+              Effect.succeed(state.response)
+              : end._tag === "Failed" && end.connectionLost === true ?
+              Effect.fail(unavailable("targetClosed"))
+              : end._tag === "Forgotten" ?
+              Effect.fail(unavailable("evicted"))
+              : Effect.succeed(Option.none<NetworkResponse.NetworkResponse>()))
+      )
       const arrived = hop.state.changes.pipe(
-        Stream.filterMap(Filter.fromPredicateOption((state: Model.HopState) =>
-          state.response
-        )),
+        Stream.filterMap(Filter.fromPredicateOption((state: Model.HopState) => state.response)),
         Stream.runHead
       )
       const closed = Deferred.await(targetClosed).pipe(
-        Effect.andThen(Effect.suspend(() =>
-          Deferred.isDoneUnsafe(hop.end) ? ended : Effect.fail(unavailable("targetClosed"))
-        ))
+        Effect.andThen(
+          Effect.suspend(() => Deferred.isDoneUnsafe(hop.end) ? ended : Effect.fail(unavailable("targetClosed")))
+        )
       )
       const release = Deferred.await(released).pipe(Effect.andThen(Effect.fail(unavailable("released"))))
       return yield* record.bound(

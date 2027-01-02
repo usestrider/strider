@@ -138,22 +138,25 @@ export const node = (
   children: Children,
   options?: NodeOptions | undefined
 ): AriaPattern =>
-  Data.registerPattern({ [TypeId]: TypeId }, {
-    _tag: "Node",
-    role,
-    name: matcher(name),
-    children: Data.childrenOf(children),
-    states: {
-      level: options?.level,
-      checked: options?.checked,
-      pressed: options?.pressed,
-      expanded: options?.expanded,
-      selected: options?.selected,
-      disabled: options?.disabled,
-      invalid: options?.invalid,
-      focused: options?.focused
+  Data.registerPattern(
+    { [TypeId]: TypeId },
+    {
+      _tag: "Node",
+      role,
+      name: matcher(name),
+      children: Data.childrenOf(children),
+      states: {
+        level: options?.level,
+        checked: options?.checked,
+        pressed: options?.pressed,
+        expanded: options?.expanded,
+        selected: options?.selected,
+        disabled: options?.disabled,
+        invalid: options?.invalid,
+        focused: options?.focused
+      }
     }
-  })
+  )
 
 /**
  * A text node; a string `value` is matched whole after collapsing whitespace.
@@ -257,10 +260,10 @@ export const exactly = (...children: ReadonlyArray<AriaPattern>): Children =>
  * @since 0.1.0
  */
 export const including = (...children: ReadonlyArray<AriaPattern>): Children =>
-  Data.registerChildren({ [ChildrenTypeId]: ChildrenTypeId }, {
-    _tag: "Including",
-    patterns: children.map(Data.pattern)
-  })
+  Data.registerChildren(
+    { [ChildrenTypeId]: ChildrenTypeId },
+    { _tag: "Including", patterns: children.map(Data.pattern) }
+  )
 
 /**
  * Children are not compared.

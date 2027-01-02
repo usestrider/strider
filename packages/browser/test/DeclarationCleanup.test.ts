@@ -158,12 +158,16 @@ it.effect("finishes route removal called by the route handler's finalizer", () =
       Effect.gen(function*() {
         const context = yield* Browser.newContext()
         const registration = yield* Deferred.make<Effect.Effect<void>>()
-        const route = yield* context.routeWebSocket("**", (socket) =>
-          socket.open({}).pipe(Effect.ensuring(Effect.gen(function*() {
-            const remove = yield* Deferred.await(registration)
-            yield* Deferred.succeed(started, undefined)
-            yield* remove
-          }))), { implementation: "script" })
+        const route = yield* context.routeWebSocket(
+          "**",
+          (socket) =>
+            socket.open({}).pipe(Effect.ensuring(Effect.gen(function*() {
+              const remove = yield* Deferred.await(registration)
+              yield* Deferred.succeed(started, undefined)
+              yield* remove
+            }))),
+          { implementation: "script" }
+        )
         yield* Deferred.succeed(registration, route.remove)
         const bridge = getBridge()
         const realm = Target.RealmId.make("realm")

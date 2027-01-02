@@ -201,7 +201,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
         for (const destroyed of state.contextDestructions) destroyed(context)
       }
       return !(method === "browsingContext.contextCreated" &&
-            Windows.hidden(state, (params as BrowsingContext.Info).context)) &&
+        Windows.hidden(state, (params as BrowsingContext.Info).context)) &&
           !(method === "browsingContext.contextCreated" && Windows.holds(state, params as BrowsingContext.Info)) &&
           Preloads.claim(state, method, params, received, () => state.buffer.later(settlePreloads(state))) ||
         RestoredEvents.hold(state, method, params, received)

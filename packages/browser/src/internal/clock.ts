@@ -900,13 +900,13 @@ const installer = (
  * Runs an operation in a document that has the shim: a function declaration for `evaluate`, whose promise
  * resolves to `"missing"`, `"done"`, `"stopped"`, or `"threw "` and the JSON of the first error a timer threw.
  */
-const operationSource = (
-  key: string,
-  name: "adjust" | "setTime" | "pause" | "resume",
-  args: ReadonlyArray<number | null>
-) =>
-(sync: Sync, budget: number) =>
-  `function() {
+const operationSource =
+  (
+    key: string,
+    name: "adjust" | "setTime" | "pause" | "resume",
+    args: ReadonlyArray<number | null>
+  ) =>
+  (sync: Sync, budget: number) => `function() {
   const clock = globalThis[Symbol.for(${JSON.stringify(key)})];
   if (clock === undefined) return "missing";
   return clock.${name}(${[...args.map(String), JSON.stringify(sync), String(budget)].join(", ")});
@@ -1165,14 +1165,15 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
     })).pipe(Effect.orDie)
 
   /** A declaration's failure as this clock's operation reports it, with `failed` making its own error of a reason. */
-  const declareFailure = <E>(
-    id: Diagnostics.OperationId,
-    failed: (reason: Extract<Operation.Failure, { _tag: "Reason" }>["reason"]) => E
-  ) =>
-  (error: Adapter.AdapterError | Deadline.Timeout) => {
-    const mapped = Operation.fromAdapter(error, id, owner.runtime.backend)
-    return mapped._tag === "Reason" ? failed(mapped.reason) : mapped.error
-  }
+  const declareFailure =
+    <E>(
+      id: Diagnostics.OperationId,
+      failed: (reason: Extract<Operation.Failure, { _tag: "Reason" }>["reason"]) => E
+    ) =>
+    (error: Adapter.AdapterError | Deadline.Timeout) => {
+      const mapped = Operation.fromAdapter(error, id, owner.runtime.backend)
+      return mapped._tag === "Reason" ? failed(mapped.reason) : mapped.error
+    }
 
   const declare = Effect.fnUntraced(function*(installed: Installed) {
     const script = yield* Scope.fork(installed.scope)

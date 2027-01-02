@@ -172,364 +172,368 @@ export const info = { product: "Fake", version: "1", protocol: "fake", revision:
  * Connects the fake for the layer's scope, its first page to play `steps`; `Browser.layerTest` makes what it
  * reports itself as, so this module needn't load `Browser.ts`, which loads it.
  */
-export const connect = (
-  steps: ReadonlyArray<Step>,
-  describe: { readonly info: Browser.Info; readonly capabilities: Browser.CapabilitySet }
-) =>
-(sink: Adapter.Sink) =>
-  Effect.gen(function*() {
-    const scope = yield* Effect.scope
-    const ids = Adapter.makeIds()
-    const registry = Declarations.make()
-    // One fact at a time, in order, as a backend's fold delivers them
-    const lock = yield* Semaphore.make(1)
-    const emit = (...facts: ReadonlyArray<Adapter.Fact>) =>
-      lock.withPermits(1)(Effect.forEach(facts, sink, { discard: true }))
-    const pages = new Map<Target.NavigableId, FakePage>()
-    const contexts = new Set<UserContext.Id>()
-    const cookies = new Map<UserContext.Id, ReadonlyArray<Adapter.Cookie>>()
-    const prompts = new Map<Adapter.ObligationId, Dialog>()
-    let playing = false
+export const connect =
+  (
+    steps: ReadonlyArray<Step>,
+    describe: { readonly info: Browser.Info; readonly capabilities: Browser.CapabilitySet }
+  ) =>
+  (sink: Adapter.Sink) =>
+    Effect.gen(function*() {
+      const scope = yield* Effect.scope
+      const ids = Adapter.makeIds()
+      const registry = Declarations.make()
+      // One fact at a time, in order, as a backend's fold delivers them
+      const lock = yield* Semaphore.make(1)
+      const emit = (...facts: ReadonlyArray<Adapter.Fact>) =>
+        lock.withPermits(1)(Effect.forEach(facts, sink, { discard: true }))
+      const pages = new Map<Target.NavigableId, FakePage>()
+      const contexts = new Set<UserContext.Id>()
+      const cookies = new Map<UserContext.Id, ReadonlyArray<Adapter.Cookie>>()
+      const prompts = new Map<Adapter.ObligationId, Dialog>()
+      let playing = false
 
-    const defaultContext = ids.userContext()
-    contexts.add(defaultContext)
-    yield* emit({ _tag: "UserContextAdded", context: defaultContext, isDefault: true })
+      const defaultContext = ids.userContext()
+      contexts.add(defaultContext)
+      yield* emit({ _tag: "UserContextAdded", context: defaultContext, isDefault: true })
 
-    /** Adds a page with its initial blank document. */
-    const addPage = Effect.fnUntraced(
-      function*(context: UserContext.Id, kind: "tab" | "popup", opener: Option.Option<Target.NavigableId>) {
-        const page: FakePage = {
-          id: ids.navigable(),
-          context,
-          document: ids.document(),
-          url: "about:blank",
-          ended: false
-        }
-        pages.set(page.id, page)
-        yield* emit(
-          {
-            _tag: "PageAdded",
-            page: page.id,
+      /** Adds a page with its initial blank document. */
+      const addPage = Effect.fnUntraced(
+        function*(context: UserContext.Id, kind: "tab" | "popup", opener: Option.Option<Target.NavigableId>) {
+          const page: FakePage = {
+            id: ids.navigable(),
             context,
-            kind,
-            origin: kind === "popup" ? { _tag: "Opened", opener } : { _tag: "Created" },
-            url: Urls.reported(page.url)
-          },
-          {
-            _tag: "DocumentCommitted",
-            document: page.document,
-            navigable: page.id,
-            url: Urls.reported(page.url),
-            origin: "null",
-            name: Option.none(),
-            createdBy: { _tag: "InitialBlank" },
-            replaced: Option.none(),
-            evidence: "fake: the page's initial document"
-          },
-          { _tag: "DocumentReadiness", document: page.document, readiness: "complete" },
-          { _tag: "PageReady", page: page.id }
-        )
-        return page
-      }
-    )
+            document: ids.document(),
+            url: "about:blank",
+            ended: false
+          }
+          pages.set(page.id, page)
+          yield* emit(
+            {
+              _tag: "PageAdded",
+              page: page.id,
+              context,
+              kind,
+              origin: kind === "popup" ? { _tag: "Opened", opener } : { _tag: "Created" },
+              url: Urls.reported(page.url)
+            },
+            {
+              _tag: "DocumentCommitted",
+              document: page.document,
+              navigable: page.id,
+              url: Urls.reported(page.url),
+              origin: "null",
+              name: Option.none(),
+              createdBy: { _tag: "InitialBlank" },
+              replaced: Option.none(),
+              evidence: "fake: the page's initial document"
+            },
+            { _tag: "DocumentReadiness", document: page.document, readiness: "complete" },
+            { _tag: "PageReady", page: page.id }
+          )
+          return page
+        }
+      )
 
-    /** Commits a new document in the page, as a navigation's. */
-    const commit = Effect.fnUntraced(
-      function*(page: FakePage, url: string, initiatedAs: Adapter.InitiatedAs, ready: boolean) {
-        const navigation = ids.navigation()
-        const replaced = page.document
-        page.document = ids.document()
-        page.url = url
-        yield* emit(
-          {
-            _tag: "NavigationStarted",
-            navigation,
-            navigable: page.id,
-            url: Urls.reported(url),
-            initiatedAs,
-            sameDocument: false
-          },
-          {
-            _tag: "DocumentCommitted",
-            document: page.document,
-            navigable: page.id,
-            url: Urls.reported(url),
-            origin,
-            name: Option.none(),
-            createdBy: { _tag: "Navigation", navigation },
-            replaced: Option.some(replaced),
-            evidence: "fake: commit"
-          },
-          {
-            _tag: "NavigationEnded",
-            navigation,
-            outcome: { _tag: "Committed", document: page.document, response: Option.none() },
-            evidence: "fake: commit"
-          },
-          ...(ready
-            ? [
-              { _tag: "DocumentReadiness", document: page.document, readiness: "interactive" },
-              { _tag: "DocumentReadiness", document: page.document, readiness: "complete" }
-            ] as const
-            : [])
-        )
-        return navigation
-      }
-    )
-
-    const end = (page: FakePage, reason: Target.CloseReason, evidence: string) =>
-      Effect.suspend(() => {
-        if (page.ended) return Effect.void
-        page.ended = true
-        return emit({ _tag: "NavigableRemoved", navigable: page.id, reason, evidence })
-      })
-
-    const play = (page: FakePage): Effect.Effect<void> =>
-      Effect.gen(function*() {
-        for (const step of steps) {
-          if (page.ended) return
-          switch (step._tag) {
-            case "Tick":
-              yield* Effect.sleep(tick)
-              break
-            case "Commit":
-              yield* commit(page, `${origin}/`, "crossDocument", false)
-              break
-            case "Load":
-              yield* emit(
+      /** Commits a new document in the page, as a navigation's. */
+      const commit = Effect.fnUntraced(
+        function*(page: FakePage, url: string, initiatedAs: Adapter.InitiatedAs, ready: boolean) {
+          const navigation = ids.navigation()
+          const replaced = page.document
+          page.document = ids.document()
+          page.url = url
+          yield* emit(
+            {
+              _tag: "NavigationStarted",
+              navigation,
+              navigable: page.id,
+              url: Urls.reported(url),
+              initiatedAs,
+              sameDocument: false
+            },
+            {
+              _tag: "DocumentCommitted",
+              document: page.document,
+              navigable: page.id,
+              url: Urls.reported(url),
+              origin,
+              name: Option.none(),
+              createdBy: { _tag: "Navigation", navigation },
+              replaced: Option.some(replaced),
+              evidence: "fake: commit"
+            },
+            {
+              _tag: "NavigationEnded",
+              navigation,
+              outcome: { _tag: "Committed", document: page.document, response: Option.none() },
+              evidence: "fake: commit"
+            },
+            ...(ready
+              ? [
                 { _tag: "DocumentReadiness", document: page.document, readiness: "interactive" },
                 { _tag: "DocumentReadiness", document: page.document, readiness: "complete" }
-              )
-              break
-            case "Response": {
-              const url = Urls.reported(`${origin}/${step.name}`)
-              const hop = ids.hop(ids.request(), 0)
-              yield* emit(
-                {
-                  _tag: "RequestSent",
-                  request: new NetworkRequest.NetworkRequest({
+              ] as const
+              : [])
+          )
+          return navigation
+        }
+      )
+
+      const end = (page: FakePage, reason: Target.CloseReason, evidence: string) =>
+        Effect.suspend(() => {
+          if (page.ended) return Effect.void
+          page.ended = true
+          return emit({ _tag: "NavigableRemoved", navigable: page.id, reason, evidence })
+        })
+
+      const play = (page: FakePage): Effect.Effect<void> =>
+        Effect.gen(function*() {
+          for (const step of steps) {
+            if (page.ended) return
+            switch (step._tag) {
+              case "Tick":
+                yield* Effect.sleep(tick)
+                break
+              case "Commit":
+                yield* commit(page, `${origin}/`, "crossDocument", false)
+                break
+              case "Load":
+                yield* emit(
+                  { _tag: "DocumentReadiness", document: page.document, readiness: "interactive" },
+                  { _tag: "DocumentReadiness", document: page.document, readiness: "complete" }
+                )
+                break
+              case "Response": {
+                const url = Urls.reported(`${origin}/${step.name}`)
+                const hop = ids.hop(ids.request(), 0)
+                yield* emit(
+                  {
+                    _tag: "RequestSent",
+                    request: new NetworkRequest.NetworkRequest({
+                      hop,
+                      method: "GET",
+                      url,
+                      headers: Headers.empty,
+                      headerFields: [],
+                      resourceType: "fetch",
+                      cause: Option.none(),
+                      initiator: { _tag: "Document", navigable: page.id, navigation: Option.none() },
+                      wallTime: Date.now(),
+                      at: Adapter.now()
+                    })
+                  },
+                  {
+                    _tag: "ResponseReceived",
+                    response: new NetworkResponse.NetworkResponse({
+                      hop,
+                      url,
+                      status: 200 as NetworkResponse.StatusCode,
+                      statusText: "OK",
+                      httpVersion: Option.some("http/1.1"),
+                      serverAddress: Option.none(),
+                      securityDetails: Option.none(),
+                      headers: Headers.empty,
+                      headerFields: [],
+                      servedBy: "network",
+                      at: Adapter.now()
+                    })
+                  },
+                  {
+                    _tag: "RequestFinished",
                     hop,
-                    method: "GET",
-                    url,
-                    headers: Headers.empty,
-                    headerFields: [],
-                    resourceType: "fetch",
-                    cause: Option.none(),
-                    initiator: { _tag: "Document", navigable: page.id, navigation: Option.none() },
-                    wallTime: Date.now(),
+                    transferBytes: Option.none(),
+                    bodyBytes: Option.none(),
+                    requestHeadersBytes: Option.none(),
+                    responseHeadersBytes: Option.none(),
                     at: Adapter.now()
-                  })
-                },
-                {
-                  _tag: "ResponseReceived",
-                  response: new NetworkResponse.NetworkResponse({
-                    hop,
-                    url,
-                    status: 200 as NetworkResponse.StatusCode,
-                    statusText: "OK",
-                    httpVersion: Option.some("http/1.1"),
-                    serverAddress: Option.none(),
-                    securityDetails: Option.none(),
-                    headers: Headers.empty,
-                    headerFields: [],
-                    servedBy: "network",
-                    at: Adapter.now()
-                  })
-                },
-                {
-                  _tag: "RequestFinished",
-                  hop,
-                  transferBytes: Option.none(),
-                  bodyBytes: Option.none(),
-                  requestHeadersBytes: Option.none(),
-                  responseHeadersBytes: Option.none(),
-                  at: Adapter.now()
-                }
-              )
-              break
+                  }
+                )
+                break
+              }
+              case "Dialog": {
+                const obligation = ids.obligation()
+                const prompt = ids.prompt()
+                prompts.set(obligation, { prompt, page })
+                yield* emit({
+                  _tag: "ObligationOpened",
+                  obligation,
+                  subject: { _tag: "Prompt", prompt, page: page.id, kind: step.kind, message: "", defaultValue: "" }
+                })
+                break
+              }
+              case "Popup":
+                yield* addPage(page.context, "popup", Option.some(page.id))
+                break
+              case "Crash":
+                return yield* end(page, new Target.PageCrashed({}), "fake: crash")
+              case "Close":
+                return yield* end(page, new Target.PageClosed({ by: "script" }), "fake: |")
             }
-            case "Dialog": {
-              const obligation = ids.obligation()
-              const prompt = ids.prompt()
-              prompts.set(obligation, { prompt, page })
-              yield* emit({
-                _tag: "ObligationOpened",
-                obligation,
-                subject: { _tag: "Prompt", prompt, page: page.id, kind: step.kind, message: "", defaultValue: "" }
-              })
-              break
-            }
-            case "Popup":
-              yield* addPage(page.context, "popup", Option.some(page.id))
-              break
-            case "Crash":
-              return yield* end(page, new Target.PageCrashed({}), "fake: crash")
-            case "Close":
-              return yield* end(page, new Target.PageClosed({ by: "script" }), "fake: |")
           }
-        }
-      })
+        })
 
-    const pageOf = (id: Target.NavigableId) =>
-      Effect.suspend(() => {
-        const page = pages.get(id)
-        return page === undefined || page.ended
-          ? Effect.fail(
-            new Adapter.AdapterError({
-              reason: { _tag: "Gone", target: { _tag: "Page", id }, reason: new Target.PageClosed({ by: "command" }) }
-            })
-          )
-          : Effect.succeed(page)
-      })
-
-    const ended = yield* Deferred.make<Transport.ConnectionLost>()
-    const adapter: Adapter.AdapterConnection = {
-      ownership: "attached",
-      info: describe.info,
-      capabilities: yield* SubscriptionRef.make(describe.capabilities),
-      pauseScope: "browser",
-      continueKeepsCookie: false,
-      defaultFocus: "system",
-      closing: () => Effect.void,
-      reportsDocumentOpen: false,
-      answersUnderDialog: false,
-      writesJpeg: false,
-      defaultContext,
-      closed: Deferred.await(ended),
-      closeBrowser: () =>
-        Effect.asVoid(
-          Deferred.succeed(
-            ended,
-            new Transport.ConnectionLost({ initiator: "local", description: "The browser closed" })
-          )
-        ),
-      createUserContext: Effect.fnUntraced(function*() {
-        const context = ids.userContext()
-        contexts.add(context)
-        yield* emit({ _tag: "UserContextAdded", context, isDefault: false, created: true })
-        return context
-      }),
-      removeUserContext: Effect.fnUntraced(function*(context: UserContext.Id) {
-        if (!contexts.delete(context)) return
-        for (const page of pages.values()) if (page.context === context) page.ended = true
-        yield* emit({ _tag: "UserContextRemoved", context })
-      }),
-      createPage: Effect.fnUntraced(function*(context: UserContext.Id) {
-        const page = yield* addPage(context, "tab", Option.none())
-        // The first page plays the timeline, in the layer's scope
-        if (!playing) {
-          playing = true
-          yield* Effect.forkIn(play(page), scope)
-        }
-        return page.id
-      }),
-      closePage: (id, options) =>
+      const pageOf = (id: Target.NavigableId) =>
         Effect.suspend(() => {
           const page = pages.get(id)
-          return page === undefined
-            ? Effect.void
-            : end(page, new Target.PageClosed({ by: "command", reason: options.reason }), "fake: closePage")
+          return page === undefined || page.ended
+            ? Effect.fail(
+              new Adapter.AdapterError({
+                reason: { _tag: "Gone", target: { _tag: "Page", id }, reason: new Target.PageClosed({ by: "command" }) }
+              })
+            )
+            : Effect.succeed(page)
+        })
+
+      const ended = yield* Deferred.make<Transport.ConnectionLost>()
+      const adapter: Adapter.AdapterConnection = {
+        ownership: "attached",
+        info: describe.info,
+        capabilities: yield* SubscriptionRef.make(describe.capabilities),
+        pauseScope: "browser",
+        continueKeepsCookie: false,
+        defaultFocus: "system",
+        closing: () => Effect.void,
+        reportsDocumentOpen: false,
+        answersUnderDialog: false,
+        writesJpeg: false,
+        defaultContext,
+        closed: Deferred.await(ended),
+        closeBrowser: () =>
+          Effect.asVoid(
+            Deferred.succeed(
+              ended,
+              new Transport.ConnectionLost({ initiator: "local", description: "The browser closed" })
+            )
+          ),
+        createUserContext: Effect.fnUntraced(function*() {
+          const context = ids.userContext()
+          contexts.add(context)
+          yield* emit({ _tag: "UserContextAdded", context, isDefault: false, created: true })
+          return context
         }),
-      viewportSize: (id) =>
-        Effect.map(pageOf(id), (page) => Declarations.viewportSize(registry, { page: page.id, context: page.context })),
-      activatePage: (id) => Effect.asVoid(pageOf(id)),
-      collectGarbage: (id) => Effect.asVoid(pageOf(id)),
-      navigate: (id, url, options) =>
-        Option.isSome(options.referrer)
-          ? unsupported("navigation.referrer", noRequests)
-          : Option.isSome(options.referrerPolicy)
-          ? unsupported("navigation.referrerPolicy", noRequests)
-          : Effect.flatMap(pageOf(id), (page) => commit(page, url, "crossDocument", true)),
-      reload: (id) => Effect.flatMap(pageOf(id), (page) => commit(page, page.url, "reload", true)),
-      traverse: (id) => Effect.as(pageOf(id), Option.none<PageNavigation.Id>()),
-      restored: () => Effect.void,
-      realm: () => unsupported("engine"),
-      worldHeld: () => false,
-      evaluate: () => unsupported("engine"),
-      releaseHandles: () => Effect.void,
-      // Every page of this browser is listed as it is made
-      announced: () => Effect.void,
-      settled: () => Effect.void,
-      textInsertion: "native",
-      dispatchInput: () => Effect.mapError(unsupported("input.native"), Adapter.unsent),
-      contentFrame: () => unsupported("engine"),
-      focusedElement: () => unsupported("engine"),
-      releaseNodes: () => Effect.void,
-      geometry: () => unsupported("Locator.boundingBox"),
-      resolve: (obligation, decision) =>
-        Effect.suspend(() => {
-          const open = prompts.get(obligation)
-          if (open === undefined) return Effect.void
-          prompts.delete(obligation)
-          return emit(
-            { _tag: "ObligationEnded", obligation, reason: "resolved", evidence: "fake: resolve" },
-            {
-              _tag: "PromptClosed",
-              prompt: open.prompt,
-              outcome: decision._tag === "Accept"
-                ? { _tag: "Accepted", text: decision.promptText }
-                : { _tag: "Dismissed" }
-            }
+        removeUserContext: Effect.fnUntraced(function*(context: UserContext.Id) {
+          if (!contexts.delete(context)) return
+          for (const page of pages.values()) if (page.context === context) page.ended = true
+          yield* emit({ _tag: "UserContextRemoved", context })
+        }),
+        createPage: Effect.fnUntraced(function*(context: UserContext.Id) {
+          const page = yield* addPage(context, "tab", Option.none())
+          // The first page plays the timeline, in the layer's scope
+          if (!playing) {
+            playing = true
+            yield* Effect.forkIn(play(page), scope)
+          }
+          return page.id
+        }),
+        closePage: (id, options) =>
+          Effect.suspend(() => {
+            const page = pages.get(id)
+            return page === undefined
+              ? Effect.void
+              : end(page, new Target.PageClosed({ by: "command", reason: options.reason }), "fake: closePage")
+          }),
+        viewportSize: (id) =>
+          Effect.map(
+            pageOf(id),
+            (page) => Declarations.viewportSize(registry, { page: page.id, context: page.context })
+          ),
+        activatePage: (id) => Effect.asVoid(pageOf(id)),
+        collectGarbage: (id) => Effect.asVoid(pageOf(id)),
+        navigate: (id, url, options) =>
+          Option.isSome(options.referrer)
+            ? unsupported("navigation.referrer", noRequests)
+            : Option.isSome(options.referrerPolicy)
+            ? unsupported("navigation.referrerPolicy", noRequests)
+            : Effect.flatMap(pageOf(id), (page) => commit(page, url, "crossDocument", true)),
+        reload: (id) => Effect.flatMap(pageOf(id), (page) => commit(page, page.url, "reload", true)),
+        traverse: (id) => Effect.as(pageOf(id), Option.none<PageNavigation.Id>()),
+        restored: () => Effect.void,
+        realm: () => unsupported("engine"),
+        worldHeld: () => false,
+        evaluate: () => unsupported("engine"),
+        releaseHandles: () => Effect.void,
+        // Every page of this browser is listed as it is made
+        announced: () => Effect.void,
+        settled: () => Effect.void,
+        textInsertion: "native",
+        dispatchInput: () => Effect.mapError(unsupported("input.native"), Adapter.unsent),
+        contentFrame: () => unsupported("engine"),
+        focusedElement: () => unsupported("engine"),
+        releaseNodes: () => Effect.void,
+        geometry: () => unsupported("Locator.boundingBox"),
+        resolve: (obligation, decision) =>
+          Effect.suspend(() => {
+            const open = prompts.get(obligation)
+            if (open === undefined) return Effect.void
+            prompts.delete(obligation)
+            return emit(
+              { _tag: "ObligationEnded", obligation, reason: "resolved", evidence: "fake: resolve" },
+              {
+                _tag: "PromptClosed",
+                prompt: open.prompt,
+                outcome: decision._tag === "Accept"
+                  ? { _tag: "Accepted", text: decision.promptText }
+                  : { _tag: "Dismissed" }
+              }
+            )
+          }),
+        declare: Effect.fnUntraced(function*(scope, declaration) {
+          const id = ids.registration()
+          registry.add(scope, declaration, id)
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              registry.remove(id)
+            })
           )
+          return id
         }),
-      declare: Effect.fnUntraced(function*(scope, declaration) {
-        const id = ids.registration()
-        registry.add(scope, declaration, id)
-        yield* Effect.addFinalizer(() =>
+        screenshot: () => unsupported("screenshot", "nothing is painted"),
+        pdf: () => unsupported("pdf", "nothing is painted"),
+        pdfStream: () => unsupported("pdf", "nothing is painted"),
+        accessibilityTree: () => unsupported("capability.axTree"),
+        screencast: () => unsupported("capability.screencast", "nothing is painted"),
+        video: () => unsupported("capability.video", "nothing is painted"),
+        createAuthenticator: () =>
+          unsupported("capability.virtualAuthenticator", "Native virtual authenticators require Chromium CDP"),
+        releaseAuthenticator: () => Effect.void,
+        authenticatorCredentials: () =>
+          unsupported("capability.virtualAuthenticator", "Native virtual authenticators require Chromium CDP"),
+        updateAuthenticator: () =>
+          unsupported("capability.virtualAuthenticator", "Native virtual authenticators require Chromium CDP"),
+        cookies: (context) => Effect.succeed(cookies.get(context) ?? []),
+        setCookies: (context, added) =>
+          // Expiry is read on Effect's clock, which the timeline runs on, so under `TestClock` it moves only as the test
+          // adjusts it; a cookie set to expire in the past is removed
+          Effect.map(Clock.currentTimeMillis, (millis) => {
+            const now = millis / 1000
+            cookies.set(context, [
+              ...(cookies.get(context) ?? []).filter((cookie) => !added.some((each) => sameCookie(each, cookie))),
+              ...added.filter((cookie) => Option.isNone(cookie.expires) || cookie.expires.value > now)
+            ])
+          }),
+        deleteCookies: (context, deleted) =>
           Effect.sync(() => {
-            registry.remove(id)
-          })
-        )
-        return id
-      }),
-      screenshot: () => unsupported("screenshot", "nothing is painted"),
-      pdf: () => unsupported("pdf", "nothing is painted"),
-      pdfStream: () => unsupported("pdf", "nothing is painted"),
-      accessibilityTree: () => unsupported("capability.axTree"),
-      screencast: () => unsupported("capability.screencast", "nothing is painted"),
-      video: () => unsupported("capability.video", "nothing is painted"),
-      createAuthenticator: () =>
-        unsupported("capability.virtualAuthenticator", "Native virtual authenticators require Chromium CDP"),
-      releaseAuthenticator: () => Effect.void,
-      authenticatorCredentials: () =>
-        unsupported("capability.virtualAuthenticator", "Native virtual authenticators require Chromium CDP"),
-      updateAuthenticator: () =>
-        unsupported("capability.virtualAuthenticator", "Native virtual authenticators require Chromium CDP"),
-      cookies: (context) => Effect.succeed(cookies.get(context) ?? []),
-      setCookies: (context, added) =>
-        // Expiry is read on Effect's clock, which the timeline runs on, so under `TestClock` it moves only as the test
-        // adjusts it; a cookie set to expire in the past is removed
-        Effect.map(Clock.currentTimeMillis, (millis) => {
-          const now = millis / 1000
-          cookies.set(context, [
-            ...(cookies.get(context) ?? []).filter((cookie) => !added.some((each) => sameCookie(each, cookie))),
-            ...added.filter((cookie) => Option.isNone(cookie.expires) || cookie.expires.value > now)
-          ])
-        }),
-      deleteCookies: (context, deleted) =>
-        Effect.sync(() => {
-          cookies.set(
-            context,
-            (cookies.get(context) ?? []).filter((cookie) => !deleted.some((each) => sameCookie(each, cookie)))
-          )
-        }),
-      clearCookies: (context) => Effect.sync(() => void cookies.delete(context)),
-      permissionNames: (name) => [name],
-      fulfilledContent: (fulfillment) => Option.some(ContentCoding.contentOf(fulfillment)),
-      grantPermissions: () => Effect.void,
-      resetPermissions: () => Effect.void,
-      responseBody: () => Effect.succeed(new Uint8Array()),
-      captureRequestBody: () => Effect.succeed({ _tag: "Unavailable", why: "notCollected" }),
-      requestBody: () => Effect.succeedNone,
-      pausedRequestBody: () => Effect.succeedNone,
-      pausedResponseBody: () => unsupported("interception.responseBody", "the timeline's requests are never paused"),
-      continuedResponseBody: () => Effect.succeed(Option.none()),
-      setInputFiles: () => unsupported("fileChooser"),
-      downloadPath: () => Effect.succeedNone,
-      cancelDownload: () => unsupported("downloads.cancel", "the timeline has no downloads")
-    }
-    return adapter
-  })
+            cookies.set(
+              context,
+              (cookies.get(context) ?? []).filter((cookie) => !deleted.some((each) => sameCookie(each, cookie)))
+            )
+          }),
+        clearCookies: (context) => Effect.sync(() => void cookies.delete(context)),
+        permissionNames: (name) => [name],
+        fulfilledContent: (fulfillment) => Option.some(ContentCoding.contentOf(fulfillment)),
+        grantPermissions: () => Effect.void,
+        resetPermissions: () => Effect.void,
+        responseBody: () => Effect.succeed(new Uint8Array()),
+        captureRequestBody: () => Effect.succeed({ _tag: "Unavailable", why: "notCollected" }),
+        requestBody: () => Effect.succeedNone,
+        pausedRequestBody: () => Effect.succeedNone,
+        pausedResponseBody: () => unsupported("interception.responseBody", "the timeline's requests are never paused"),
+        continuedResponseBody: () => Effect.succeed(Option.none()),
+        setInputFiles: () => unsupported("fileChooser"),
+        downloadPath: () => Effect.succeedNone,
+        cancelDownload: () => unsupported("downloads.cancel", "the timeline has no downloads")
+      }
+      return adapter
+    })
 
 interface Dialog {
   readonly prompt: ReturnType<Adapter.Ids["prompt"]>

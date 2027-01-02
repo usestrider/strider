@@ -117,12 +117,15 @@ describe("Shared-context digest control", () => {
       yield* publish(other, "uncontrolled-tab")
       yield* TestClock.adjust("1 millis")
       const during = yield* digest(session)
-      assert.includeMembers([...during], [
-        "console error on remote: during-control",
-        "uncaught Error: during-control on remote",
-        "console error on a worker: owned-worker-error",
-        "uncaught Error: owned-worker-error on a worker"
-      ])
+      assert.includeMembers(
+        [...during],
+        [
+          "console error on remote: during-control",
+          "uncaught Error: during-control on remote",
+          "console error on a worker: owned-worker-error",
+          "uncaught Error: owned-worker-error on a worker"
+        ]
+      )
       assert.isFalse(during.some((line) => line.includes("uncontrolled-tab")))
       yield* session.toolkit.handle("release", { page: "remote" }).pipe(Effect.flatMap(Stream.runDrain))
       yield* publish(page, "after-release")

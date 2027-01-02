@@ -3999,8 +3999,11 @@ export const pageEnded = (page: Model.PageEntry) =>
   Effect.flatMap(
     Deferred.await(page.closed),
     (reason) =>
-      Effect.flatMap(Operation.currentDiagnostics, (diagnostics) =>
-        Effect.fail(new Target.TargetGone({ target: { _tag: "Page", id: page.id }, reason, diagnostics })))
+      Effect.flatMap(
+        Operation.currentDiagnostics,
+        (diagnostics) =>
+          Effect.fail(new Target.TargetGone({ target: { _tag: "Page", id: page.id }, reason, diagnostics }))
+      )
   )
 
 /**

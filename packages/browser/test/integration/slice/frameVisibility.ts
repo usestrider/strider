@@ -45,8 +45,8 @@ export const frameVisibility = <R>(
           `<iframe id="same" style="visibility:hidden" src="${fixtureUrl(origin, counter("Same"))}"></iframe>
 <iframe id="cross" style="visibility:hidden" src="${fixtureUrl(crossSite, counter("Cross"))}"></iframe>
 <div style="visibility:hidden"><iframe id="shown" style="visibility:visible" src="${
-            fixtureUrl(origin, counter("Shown"))
-          }"></iframe></div>`
+  fixtureUrl(origin, counter("Shown"))
+}"></iframe></div>`
         ),
         { waitUntil: "load" }
       )
@@ -151,15 +151,18 @@ export const frameVisibility = <R>(
       const none = page.frame(page.locator("#none"))
       assert.isFalse(yield* empty.locator("button").isVisible)
       // Three frames, and no click sends anything, so they wait out their deadlines together
-      const errors = yield* Effect.all({
-        hidden: hidden.getByRole("button", { name: "Add" }).click().pipe(Deadline.within("1 second"), Effect.flip),
-        empty: empty.locator("button").click().pipe(Deadline.within("1 second"), Effect.flip),
-        // With the visible check off, where only the missing box refuses it
-        none: none.locator("button").click({ checks: { visible: false } }).pipe(
-          Deadline.within("1 second"),
-          Effect.flip
-        )
-      }, { concurrency: "unbounded" })
+      const errors = yield* Effect.all(
+        {
+          hidden: hidden.getByRole("button", { name: "Add" }).click().pipe(Deadline.within("1 second"), Effect.flip),
+          empty: empty.locator("button").click().pipe(Deadline.within("1 second"), Effect.flip),
+          // With the visible check off, where only the missing box refuses it
+          none: none.locator("button").click({ checks: { visible: false } }).pipe(
+            Deadline.within("1 second"),
+            Effect.flip
+          )
+        },
+        { concurrency: "unbounded" }
+      )
       for (const error of [errors.hidden, errors.empty]) {
         assert(Deadline.isTimeout(error), String(error))
         assert(
@@ -681,11 +684,15 @@ export const frameVisibility = <R>(
             assert.include(reason.by, by, name)
             assert.strictEqual(yield* input.readValue, "", name)
           }), { concurrency: "unbounded", discard: true }),
-        Effect.forEach([actions.locator("button"), page.anyFrame.locator("button")], (button) =>
-          Effect.gen(function*() {
-            const error = yield* button.click().pipe(Deadline.within("1 second"), Effect.flip)
-            assert.strictEqual(lastReason(error)._tag, "Inert", String(error))
-          }), { concurrency: "unbounded", discard: true }),
+        Effect.forEach(
+          [actions.locator("button"), page.anyFrame.locator("button")],
+          (button) =>
+            Effect.gen(function*() {
+              const error = yield* button.click().pipe(Deadline.within("1 second"), Effect.flip)
+              assert.strictEqual(lastReason(error)._tag, "Inert", String(error))
+            }),
+          { concurrency: "unbounded", discard: true }
+        ),
         Effect.gen(function*() {
           const error = yield* page.locator("#source").dragTo(actions.locator("#target"), { html: "synthetic" }).pipe(
             Deadline.within("1 second"),

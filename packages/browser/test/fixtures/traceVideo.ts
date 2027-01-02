@@ -111,13 +111,18 @@ export const scenario = Effect.fnUntraced(
       })),
       path: Option.none()
     } as unknown as Runtime.Runtime
-    const trace = yield* Trace.start(runtime, { _tag: "Page", entry: page }, {
-      screenshots: "off",
-      screencast: "native",
-      domSnapshots: false,
-      responseBodyLimit: undefined,
-      scriptBodies: false
-    }, yield* Effect.scope)
+    const trace = yield* Trace.start(
+      runtime,
+      { _tag: "Page", entry: page },
+      {
+        screenshots: "off",
+        screencast: "native",
+        domSnapshots: false,
+        responseBodyLimit: undefined,
+        scriptBodies: false
+      },
+      yield* Effect.scope
+    )
     yield* Effect.yieldNow
     assert.strictEqual(acquisitions, 1)
     beforeExport?.()

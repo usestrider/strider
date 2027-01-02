@@ -44,11 +44,11 @@ describe("permission declarations in force", () => {
         at("https://a.test", ["notifications", "geolocation"], "granted"),
         at(undefined, ["notifications"], "denied")
       ]),
-      [[undefined, "notifications", "denied"], ["https://a.test", "geolocation", "granted"], [
-        "https://a.test",
-        "notifications",
-        "denied"
-      ]]
+      [
+        [undefined, "notifications", "denied"],
+        ["https://a.test", "geolocation", "granted"],
+        ["https://a.test", "notifications", "denied"]
+      ]
     )
   })
 
@@ -66,11 +66,11 @@ describe("permission declarations in force", () => {
         at("https://a.test", ["notifications"], "granted"),
         at(undefined, ["geolocation"], "granted")
       ]),
-      [[undefined, "geolocation", "granted"], ["https://a.test", "notifications", "granted"], [
-        "https://a.test",
-        "geolocation",
-        "granted"
-      ]]
+      [
+        [undefined, "geolocation", "granted"],
+        ["https://a.test", "notifications", "granted"],
+        ["https://a.test", "geolocation", "granted"]
+      ]
     )
   })
 })

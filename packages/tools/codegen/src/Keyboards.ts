@@ -144,15 +144,13 @@ export interface Layout {
 }
 
 ${
-    layouts.map(([name, source, layout]) =>
-      `/** From \`${source}\`. */
+  layouts.map(([name, source, layout]) => `/** From \`${source}\`. */
 const ${name}: Layout = {
   keys: ${table(layout.keys)},
   dead: ${table(layout.dead)},
   composed: ${table(layout.composed)}
-}`
-    ).join("\n\n")
-  }
+}`).join("\n\n")
+}
 
 /** Every layout, by name. */
 export const layouts = { ${layouts.map(([name]) => name).join(", ")} } as const

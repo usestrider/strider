@@ -812,39 +812,40 @@ const certainEnd = (state: State, page: PageEntry): Effect.Effect<L1Target.Close
  * a command while it tears down a page that closed itself, and report the detach after. So the page is asked one
  * question first ({@link askingAfter}).
  */
-export const reportingGone = (
-  state: State,
-  page: PageEntry,
-  own: boolean,
-  document?: L1Target.DocumentId
-) =>
-<A, R>(effect: Effect.Effect<A, Adapter.AdapterError, R>): Effect.Effect<A, Adapter.AdapterError, R> =>
-  Effect.catch(effect, (failure) => {
-    if (failure.reason._tag !== "Protocol") return Effect.fail(failure)
-    const error = failure.reason.error
-    const gone = (reason: L1Target.CloseReason) => Kit.gone({ _tag: "Page", id: page.id }, reason)
-    // A frame Chromium doesn't know says nothing of the page, whichever session refused it
-    const frame = error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame"
-    const targetGone = frame || Kit.isTargetGone(error)
-    if (!targetGone && error.reason._tag !== "Rejected") return Effect.fail(failure)
-    if (targetGone) {
-      if (own && !frame) return Effect.fail(gone(pageEnd(state, page, error)))
-      // Only the connection's or the model's loss is the page's too: a frame's crash isn't
-      if (
-        error.reason._tag === "SessionEnded" &&
-        (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
-      ) {
-        return Effect.fail(gone(state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error)!))
+export const reportingGone =
+  (
+    state: State,
+    page: PageEntry,
+    own: boolean,
+    document?: L1Target.DocumentId
+  ) =>
+  <A, R>(effect: Effect.Effect<A, Adapter.AdapterError, R>): Effect.Effect<A, Adapter.AdapterError, R> =>
+    Effect.catch(effect, (failure) => {
+      if (failure.reason._tag !== "Protocol") return Effect.fail(failure)
+      const error = failure.reason.error
+      const gone = (reason: L1Target.CloseReason) => Kit.gone({ _tag: "Page", id: page.id }, reason)
+      // A frame Chromium doesn't know says nothing of the page, whichever session refused it
+      const frame = error.reason._tag === "Rejected" && error.reason.reason === "NoSuchFrame"
+      const targetGone = frame || Kit.isTargetGone(error)
+      if (!targetGone && error.reason._tag !== "Rejected") return Effect.fail(failure)
+      if (targetGone) {
+        if (own && !frame) return Effect.fail(gone(pageEnd(state, page, error)))
+        // Only the connection's or the model's loss is the page's too: a frame's crash isn't
+        if (
+          error.reason._tag === "SessionEnded" &&
+          (error.reason.why === "connectionLost" || error.reason.why === "modelUnavailable")
+        ) {
+          return Effect.fail(gone(state.endedPages.get(page.id) ?? Kit.sessionEndReason(state, error)!))
+        }
       }
-    }
-    return Effect.flatMap(certainEnd(state, page), (certain) => {
-      if (certain !== undefined) return Effect.fail(gone(certain))
-      if (targetGone && document !== undefined) {
-        return Effect.fail(Kit.gone({ _tag: "Document", id: document }, new L1Target.DocumentReplaced({})))
-      }
-      return error.reason._tag === "Rejected" ? askingAfter(state, page, failure) : Effect.fail(failure)
+      return Effect.flatMap(certainEnd(state, page), (certain) => {
+        if (certain !== undefined) return Effect.fail(gone(certain))
+        if (targetGone && document !== undefined) {
+          return Effect.fail(Kit.gone({ _tag: "Document", id: document }, new L1Target.DocumentReplaced({})))
+        }
+        return error.reason._tag === "Rejected" ? askingAfter(state, page, failure) : Effect.fail(failure)
+      })
     })
-  })
 
 /**
  * Settles a refusal that nothing yet explains, by sending the page one command that runs no script and that Chromium

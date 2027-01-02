@@ -255,10 +255,11 @@ describe("Chromium claims", () => {
                 assert.isTrue((yield* browser.targets).some((info) => info.targetId === saved.target.targetId))
               })
             ).pipe(Effect.provide(browser.connect))
-            yield* until(browser.targets, (infos) =>
-              !infos.some((info) =>
-                info.targetId === saved.target.targetId || info.targetId === saved.tab.targetId
-              ))
+            yield* until(
+              browser.targets,
+              (infos) =>
+                !infos.some((info) => info.targetId === saved.target.targetId || info.targetId === saved.tab.targetId)
+            )
           }),
         60_000
       )
@@ -471,10 +472,13 @@ describe("Chromium claims", () => {
           const browser = yield* launch.pipe(Effect.map(staleTargetMetadata))
           const { origin } = yield* serve
           const saved = yield* killedClient(browser, `${origin}/ordinary-killed`, "ordinary")
-          yield* until(browser.targets, (infos) =>
-            !infos.some((info) =>
-              info.targetId === saved.target.targetId || info.browserContextId === saved.target.browserContextId
-            ))
+          yield* until(
+            browser.targets,
+            (infos) =>
+              !infos.some((info) =>
+                info.targetId === saved.target.targetId || info.browserContextId === saved.target.browserContextId
+              )
+          )
           const contexts = yield* Target.getBrowserContexts().pipe(Protocol.on(browser.observer.browser))
           assert.notInclude(contexts.browserContextIds, saved.target.browserContextId)
         }), 60_000)
@@ -1473,10 +1477,13 @@ describe("Chromium claims", () => {
             )
             assert.strictEqual(Option.getOrThrow(Exit.findErrorOption(result))._tag, "Timeout")
           })).pipe(Effect.provide(browser.connect))
-          yield* until(browser.targets, (infos) =>
-            !infos.some((info) =>
-              info.targetId === saved.target.targetId || info.browserContextId === saved.target.browserContextId
-            ))
+          yield* until(
+            browser.targets,
+            (infos) =>
+              !infos.some((info) =>
+                info.targetId === saved.target.targetId || info.browserContextId === saved.target.browserContextId
+              )
+          )
           const contexts = yield* Target.getBrowserContexts().pipe(Protocol.on(browser.observer.browser))
           assert.notInclude(contexts.browserContextIds, saved.target.browserContextId)
         }), 60_000)
@@ -1729,9 +1736,12 @@ describe("Chromium claims", () => {
                 }
               })
               for (
-                const settings of [{ dialogs: "leaveOpen" as const }, { eventLog: 0 }, { downloads: "deny" as const }, {
-                  emulation: { locale: "fr-FR" }
-                }]
+                const settings of [
+                  { dialogs: "leaveOpen" as const },
+                  { eventLog: 0 },
+                  { downloads: "deny" as const },
+                  { emulation: { locale: "fr-FR" } }
+                ]
               ) {
                 assert.strictEqual(
                   reason(

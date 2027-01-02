@@ -77,8 +77,10 @@ describe("Page.addLocatorHandler", () => {
     Effect.gen(function*() {
       const page = yield* Browser.newPage()
       const other = yield* Browser.newPage()
-      const error = yield* page.addLocatorHandler(other.locator("#overlay"), () =>
-        Effect.die("A foreign-page handler must never run")).pipe(Effect.flip)
+      const error = yield* page.addLocatorHandler(
+        other.locator("#overlay"),
+        () => Effect.die("A foreign-page handler must never run")
+      ).pipe(Effect.flip)
       assert.strictEqual(error._tag, "PageError")
       if (error._tag === "PageError") {
         assert.strictEqual(error.operation, "Page.addLocatorHandler")

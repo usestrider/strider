@@ -24,8 +24,9 @@ const harness = Effect.fnUntraced(
       session: (id: Parameters<typeof client.session>[0]) =>
         client.session(id).pipe(Effect.map((session) => ({
           ...session,
-          subscribe: ((...args: Parameters<typeof session.subscribe>) =>
-            session.subscribe(...args).pipe(Scope.provide(subscriptionScope))) as unknown as typeof session.subscribe
+          subscribe:
+            ((...args: Parameters<typeof session.subscribe>) =>
+              session.subscribe(...args).pipe(Scope.provide(subscriptionScope))) as unknown as typeof session.subscribe
         })))
     }
     const ids = Kit.makeIds()
