@@ -619,13 +619,11 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
 
       it.effect("completes a guarded fill on an open page with a custom closed getter", () =>
         Effect.gen(function*() {
-          const { url } = yield* fixture(() =>
-            `<body>Before<script>
+          const { url } = yield* fixture(() => `<body>Before<script>
             document.designMode = "on"
             Object.defineProperty(window, "closed", { configurable: true, get: () => true })
             window.oninput = () => { document.title = document.body.innerText }
-            </script></body>`
-          )
+            </script></body>`)
           yield* Effect.scoped(Effect.gen(function*() {
             const page = yield* SharedContext.newPage
             yield* page.goto(url)
@@ -640,8 +638,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
         "reports the parsed initial popup document when the page wraps event registration",
         () =>
           Effect.gen(function*() {
-            const { url } = yield* fixture(() =>
-              `<button onclick="openEditor()">Open</button><script>
+            const { url } = yield* fixture(() => `<button onclick="openEditor()">Open</button><script>
               function openEditor() {
                 const popup = window.open()
                 const listen = popup.addEventListener.bind(popup)
@@ -650,8 +647,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
                   return listen(type, ...args)
                 }
               }
-              </script>`
-            )
+              </script>`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               yield* page.goto(url)
@@ -668,8 +664,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
         "settles a guarded fill when an initial popup hides editing events through a saved method",
         () =>
           Effect.gen(function*() {
-            const { url } = yield* fixture(() =>
-              `<button onclick="openEditor()">Open</button><script>
+            const { url } = yield* fixture(() => `<button onclick="openEditor()">Open</button><script>
               function openEditor() {
                 const popup = window.open()
                 const doc = popup.document
@@ -684,8 +679,7 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
                   popup.close()
                 }, true)
               }
-              </script>`
-            )
+              </script>`)
             yield* Effect.scoped(Effect.gen(function*() {
               const page = yield* SharedContext.newPage
               yield* page.goto(url)
@@ -1212,9 +1206,10 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
               const closes = yield* DialogClose.history(page)
               assert.deepStrictEqual(
                 closes.entries.map((close) => [close.outcome, close.decidedBy]),
-                [[{ _tag: "Dismissed" }, { _tag: "Handler" }], [{ _tag: "Accepted", text: Option.none() }, {
-                  _tag: "Handler"
-                }]]
+                [
+                  [{ _tag: "Dismissed" }, { _tag: "Handler" }],
+                  [{ _tag: "Accepted", text: Option.none() }, { _tag: "Handler" }]
+                ]
               )
             }))
           }),
@@ -1332,8 +1327,10 @@ export const events = (name: string, backend: Layer.Layer<Browser.Browser, unkno
             // Where cookies are listed only through a page, an export waits at that read, before any document's
             if (yield* fullySupports("cookies")) {
               const began = Date.now()
-              const blocked = yield* Effect.flatMap(page.context.control, (context) =>
-                context.exportStorageState.pipe(Deadline.within("5 seconds"), Effect.flip))
+              const blocked = yield* Effect.flatMap(
+                page.context.control,
+                (context) => context.exportStorageState.pipe(Deadline.within("5 seconds"), Effect.flip)
+              )
               assert.include(String(blocked), "Stop?")
               assert.isBelow(Date.now() - began, 2000)
             }

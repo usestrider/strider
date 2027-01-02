@@ -327,8 +327,11 @@ export const serve = (
           upstream.end()
         })
         server.on("error", (error) => resume(Effect.fail(error)))
-        server.listen(0, "127.0.0.1", () =>
-          resume(Effect.succeed({ server, sockets, port: (server.address() as net.AddressInfo).port })))
+        server.listen(
+          0,
+          "127.0.0.1",
+          () => resume(Effect.succeed({ server, sockets, port: (server.address() as net.AddressInfo).port }))
+        )
       }
     ),
     ({ server, sockets }) =>
@@ -336,8 +339,6 @@ export const serve = (
         for (const socket of sockets) {
           socket.destroy()
         }
-        server.close(() =>
-          resume(Effect.void)
-        )
+        server.close(() => resume(Effect.void))
       })
   ).pipe(Effect.map(({ port }) => ({ port })))

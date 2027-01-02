@@ -209,12 +209,13 @@ export const fulfilledBodies = (name: string, backend: Layer.Layer<Browser.Brows
           Effect.gen(function*() {
             const origin = yield* site
             const page = yield* SharedContext.newPage
-            yield* page.route(`${origin}/document`, () =>
-              Route.fulfill(HttpServerResponse.text(`{"foo":"bar"}`, { contentType: "application/json" })))
+            yield* page.route(
+              `${origin}/document`,
+              () => Route.fulfill(HttpServerResponse.text(`{"foo":"bar"}`, { contentType: "application/json" }))
+            )
             const responded = yield* NetworkResponse.next(page, {
               url: `${origin}/document`,
-              body: (message) =>
-                message.text
+              body: (message) => message.text
             })
             yield* page.goto(`${origin}/document`, { waitUntil: "load" })
             const response = yield* responded
@@ -230,12 +231,14 @@ export const fulfilledBodies = (name: string, backend: Layer.Layer<Browser.Brows
           Effect.gen(function*() {
             const origin = yield* site
             const page = yield* SharedContext.newPage
-            yield* page.route(`${origin}/missing.css`, () =>
-              Route.fulfill(HttpServerResponse.text("fulfilled missing", { status: 404, contentType: "text/plain" })))
+            yield* page.route(
+              `${origin}/missing.css`,
+              () =>
+                Route.fulfill(HttpServerResponse.text("fulfilled missing", { status: 404, contentType: "text/plain" }))
+            )
             const responded = yield* NetworkResponse.next(page, {
               url: `${origin}/missing.css`,
-              body: (message) =>
-                message.text
+              body: (message) => message.text
             })
             yield* page.goto(`${origin}/styled`, { waitUntil: "load" })
             const response = yield* responded

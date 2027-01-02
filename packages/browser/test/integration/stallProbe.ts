@@ -10,8 +10,8 @@
  * stack capture, though the ping stays in the trace; silence means the browser is stuck. Any byte puts the capture off,
  * but only the ping's own reply clears the waiting commands.
  */
-import { execFile } from "node:child_process"
 import type { ChildProcess } from "node:child_process"
+import { execFile } from "node:child_process"
 import { mkdirSync, readdirSync, writeFileSync } from "node:fs"
 import { lstat, readdir } from "node:fs/promises"
 import * as path from "node:path"

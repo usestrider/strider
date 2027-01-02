@@ -1,7 +1,7 @@
 /** Body capture on a page or context that has gone fails as `TargetGone`, not as a refusal of its own. */
 import { assert, it } from "@effect/vitest"
-import { Har, NetworkRequest, NetworkResponse, Target, Trace } from "@usestrider/browser"
 import type { Page, UserContext } from "@usestrider/browser"
+import { Har, NetworkRequest, NetworkResponse, Target, Trace } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import type * as Scope from "effect/Scope"

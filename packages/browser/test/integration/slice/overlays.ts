@@ -1,7 +1,7 @@
 /** Recording overlays, `Capability.Overlay`: shown, removed, hidden, kept across navigation, and out of queries. */
 import { assert } from "@effect/vitest"
-import { Capability, Deadline } from "@usestrider/browser"
 import type { Page } from "@usestrider/browser"
+import { Capability, Deadline } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"

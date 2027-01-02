@@ -215,10 +215,10 @@ export const cancelsDownload = Effect.fnUntraced(function*(world: World) {
   const { context, page } = yield* world.newPage
   const directory = (yield* Effect.promise(() => import("node:os"))).tmpdir() +
     `/strider-canceled-${process.pid}`
-  const declared = world.adapter.declare({ _tag: "UserContext", context }, {
-    _tag: "Downloads",
-    behavior: { _tag: "Allow", directory }
-  })
+  const declared = world.adapter.declare(
+    { _tag: "UserContext", context },
+    { _tag: "Downloads", behavior: { _tag: "Allow", directory } }
+  )
   if (!(yield* supports(world, "downloads"))) {
     const error = yield* Effect.flip(declared)
     assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "downloads" })
@@ -287,34 +287,44 @@ export const conformance = (backend: Backend) =>
             yield* world.facts.when("PageReady", (fact) => fact.page === page)
           }), timeout)
 
-        it.effect("navigates: started, request and response, committed, realm, readiness", () =>
-          Effect.gen(function*() {
-            const world = yield* shared(backend)
-            const { page } = yield* world.newPage
-            const url = `${world.site.origin}/hello`
-            const { navigation, outcome } = yield* goto(world, page, url)
-            const started = yield* world.facts.when("NavigationStarted", (fact) => fact.navigation === navigation)
-            assert.strictEqual(started.navigable, page)
-            assert.strictEqual(started.initiatedAs, "crossDocument")
-            assert(outcome._tag === "Committed", `outcome ${outcome._tag}`)
-            const committed = yield* world.facts.when("DocumentCommitted", (fact) => fact.document === outcome.document)
-            assert.strictEqual(committed.url, url)
-            assert.deepStrictEqual(committed.createdBy, { _tag: "Navigation", navigation })
-            assert(Option.isSome(outcome.response), "the document's response")
-            const response = yield* world.facts.when(
-              "ResponseReceived",
-              (fact) => fact.response.hop === outcome.response.pipe(Option.getOrThrow)
-            )
-            assert.strictEqual(response.response.status, 200)
-            const request = yield* world.facts.when("RequestSent", (fact) => fact.request.hop === response.response.hop)
-            assert.strictEqual(request.request.resourceType, "document")
-            assert.deepInclude(request.request.initiator, { _tag: "Document", navigable: page })
-            yield* world.facts.when(
-              "DocumentReadiness",
-              (fact) => fact.document === outcome.document && fact.readiness === "complete"
-            )
-            assert.strictEqual(yield* evaluate(world, page, "() => document.title"), "/hello")
-          }), timeout)
+        it.effect(
+          "navigates: started, request and response, committed, realm, readiness",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
+              const url = `${world.site.origin}/hello`
+              const { navigation, outcome } = yield* goto(world, page, url)
+              const started = yield* world.facts.when("NavigationStarted", (fact) => fact.navigation === navigation)
+              assert.strictEqual(started.navigable, page)
+              assert.strictEqual(started.initiatedAs, "crossDocument")
+              assert(outcome._tag === "Committed", `outcome ${outcome._tag}`)
+              const committed = yield* world.facts.when(
+                "DocumentCommitted",
+                (fact) => fact.document === outcome.document
+              )
+              assert.strictEqual(committed.url, url)
+              assert.deepStrictEqual(committed.createdBy, { _tag: "Navigation", navigation })
+              assert(Option.isSome(outcome.response), "the document's response")
+              const response = yield* world.facts.when(
+                "ResponseReceived",
+                (fact) => fact.response.hop === outcome.response.pipe(Option.getOrThrow)
+              )
+              assert.strictEqual(response.response.status, 200)
+              const request = yield* world.facts.when(
+                "RequestSent",
+                (fact) => fact.request.hop === response.response.hop
+              )
+              assert.strictEqual(request.request.resourceType, "document")
+              assert.deepInclude(request.request.initiator, { _tag: "Document", navigable: page })
+              yield* world.facts.when(
+                "DocumentReadiness",
+                (fact) => fact.document === outcome.document && fact.readiness === "complete"
+              )
+              assert.strictEqual(yield* evaluate(world, page, "() => document.title"), "/hello")
+            }),
+          timeout
+        )
 
         it.effect("reports an EventSource's request with the eventSource resource type", () =>
           Effect.gen(function*() {
@@ -328,49 +338,52 @@ export const conformance = (backend: Backend) =>
             yield* evaluate(world, page, "() => window.source.close()")
           }), timeout)
 
-        it.effect("ends a document's request as aborted when the next commit cuts its load off", () =>
-          Effect.gen(function*() {
-            const world = yield* shared(backend)
-            const { page } = yield* world.newPage
-            const query = `?${crypto.randomUUID()}`
-            // The server sends the document's whole body and holds back its response's end
-            const { outcome } = yield* goto(world, page, `${world.site.origin}/unended${query}`)
-            assert(outcome._tag === "Committed", `outcome ${outcome._tag}`)
-            const hop = Option.getOrThrow(outcome.response)
-            yield* goto(world, page, `${world.site.origin}/hello`)
-            // Each backend words the abort its own way: net::ERR_ABORTED, NS_BINDING_ABORTED, Load request cancelled
-            const failed = yield* world.facts.when("RequestFailed", (fact) =>
-              fact.hop === hop)
-            assert.isAbove(failed.error.length, 0)
-            yield* Effect.promise(() => fetch(`${world.site.origin}/end${query}`))
-          }), timeout)
+        it.effect(
+          "ends a document's request as aborted when the next commit cuts its load off",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
+              const query = `?${crypto.randomUUID()}`
+              // The server sends the document's whole body and holds back its response's end
+              const { outcome } = yield* goto(world, page, `${world.site.origin}/unended${query}`)
+              assert(outcome._tag === "Committed", `outcome ${outcome._tag}`)
+              const hop = Option.getOrThrow(outcome.response)
+              yield* goto(world, page, `${world.site.origin}/hello`)
+              // Each backend words the abort its own way: net::ERR_ABORTED, NS_BINDING_ABORTED, Load request cancelled
+              const failed = yield* world.facts.when("RequestFailed", (fact) => fact.hop === hop)
+              assert.isAbove(failed.error.length, 0)
+              yield* Effect.promise(() => fetch(`${world.site.origin}/end${query}`))
+            }),
+          timeout
+        )
 
-        it.effect("ends a navigation another command replaces before its response as superseded by that one", () =>
-          Effect.gen(function*() {
-            const world = yield* shared(backend)
-            const { page } = yield* world.newPage
-            const query = `?${crypto.randomUUID()}`
-            // The server answers the first document nothing until the case ends
-            yield* Effect.addFinalizer(() =>
-              Effect.promise(() =>
-                fetch(`${world.site.origin}/end${query}`)
+        it.effect(
+          "ends a navigation another command replaces before its response as superseded by that one",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
+              const query = `?${crypto.randomUUID()}`
+              // The server answers the first document nothing until the case ends
+              yield* Effect.addFinalizer(() => Effect.promise(() => fetch(`${world.site.origin}/end${query}`)))
+              // Chromium answers a navigate command only once the document's response starts
+              yield* world.adapter.navigate(page, `${world.site.origin}/stalled${query}`, {
+                referrer: Option.none(),
+                referrerPolicy: Option.none()
+              }).pipe(Effect.ignore, Effect.forkScoped)
+              const first = yield* world.facts.when(
+                "NavigationStarted",
+                (fact) => fact.navigable === page && fact.url.endsWith(`/stalled${query}`)
               )
-            )
-            // Chromium answers a navigate command only once the document's response starts
-            yield* world.adapter.navigate(page, `${world.site.origin}/stalled${query}`, {
-              referrer: Option.none(),
-              referrerPolicy: Option.none()
-            }).pipe(Effect.ignore, Effect.forkScoped)
-            const first = yield* world.facts.when(
-              "NavigationStarted",
-              (fact) => fact.navigable === page && fact.url.endsWith(`/stalled${query}`)
-            )
-            yield* world.facts.when("RequestSent", (fact) => fact.request.url.endsWith(`/stalled${query}`))
-            const next = yield* goto(world, page, `${world.site.origin}/hello`)
-            assert.strictEqual(next.outcome._tag, "Committed")
-            const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === first.navigation)
-            assert.deepStrictEqual(ended.outcome, { _tag: "Superseded", by: next.navigation })
-          }), timeout)
+              yield* world.facts.when("RequestSent", (fact) => fact.request.url.endsWith(`/stalled${query}`))
+              const next = yield* goto(world, page, `${world.site.origin}/hello`)
+              assert.strictEqual(next.outcome._tag, "Committed")
+              const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === first.navigation)
+              assert.deepStrictEqual(ended.outcome, { _tag: "Superseded", by: next.navigation })
+            }),
+          timeout
+        )
 
         it.effect("reports same-document navigations with the document they changed", () =>
           Effect.gen(function*() {
@@ -382,12 +395,10 @@ export const conformance = (backend: Backend) =>
             const { outcome } = yield* goto(world, page, `${world.site.origin}/hello`)
             assert(outcome._tag === "Committed")
             yield* evaluate(world, page, "() => { location.hash = 'there' }")
-            const changed = yield* world.facts.when("DocumentUrlChanged", (fact) =>
-              fact.document === outcome.document)
+            const changed = yield* world.facts.when("DocumentUrlChanged", (fact) => fact.document === outcome.document)
             assert.strictEqual(changed.url, `${world.site.origin}/hello#there`)
             assert.strictEqual(changed.via, "fragment")
-            const ended = yield* world.facts.when("NavigationEnded", (fact) =>
-              fact.navigation === changed.navigation)
+            const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === changed.navigation)
             assert.deepStrictEqual(ended.outcome, { _tag: "SameDocument", document: outcome.document, via: "fragment" })
             yield* evaluate(world, page, "() => history.pushState({}, '', '/pushed')")
             const pushed = yield* world.facts.when("DocumentUrlChanged", (fact) => fact.via === "historyApi")
@@ -408,117 +419,130 @@ export const conformance = (backend: Backend) =>
             assert.strictEqual(refused.outcome._tag, "Failed")
           }), timeout)
 
-        it.effect("navigates again at once after a failure: the error page doesn't replace the next navigation", () =>
-          Effect.gen(function*() {
-            const world = yield* shared(backend)
-            const { page } = yield* world.newPage
-            const refused = yield* goto(world, page, "http://127.0.0.1:9/refused")
-            assert.strictEqual(refused.outcome._tag, "Failed")
-            const next = yield* goto(world, page, `${world.site.origin}/hello`)
-            const navigations = world.facts.facts.filter((fact) =>
-              fact._tag === "NavigationStarted" || fact._tag === "NavigationEnded" || fact._tag === "DocumentCommitted"
-            )
-            assert.strictEqual(next.outcome._tag, "Committed", JSON.stringify(navigations, null, 1))
-            // An error page is the failed navigation's document, never a navigation of its own
-            const started = world.facts.all("NavigationStarted").filter((fact) =>
-              fact.navigable === page
-            )
-            assert.deepStrictEqual(
-              started.map((fact) => fact.navigation),
-              [refused.navigation, next.navigation],
-              JSON.stringify(started)
-            )
-            for (const committed of world.facts.all("DocumentCommitted")) {
-              if (committed.createdBy._tag === "ErrorPage") {
-                assert.strictEqual(committed.createdBy.navigation, refused.navigation)
-              }
-            }
-          }), timeout)
-
-        it.effect("fails a navigation to a site whose certificate isn't trusted, at the URL it was going to", () =>
-          Effect.gen(function*() {
-            const world = yield* own(backend)
-            const { page } = yield* world.newPage
-            const { origin } = yield* tlsSite
-            const url = `${origin}/secure`
-            const { navigation, outcome } = yield* goto(world, page, url)
-            const started = world.facts.all("NavigationStarted").find((fact) =>
-              fact.navigation === navigation
-            )
-            // Where it was going, never an error page's own URL (QUIRKS.md, Q2)
-            assert.strictEqual(started?.url, url, JSON.stringify(started))
-            assert.strictEqual(outcome._tag, "Failed", JSON.stringify(outcome))
-          }), timeout)
-
-        it.effect("reloads, and moves through history: back, forward, and nowhere past the end", () =>
-          Effect.gen(function*() {
-            const world = yield* shared(backend)
-            const { page } = yield* world.newPage
-            const first = yield* goto(world, page, `${world.site.origin}/hello`)
-            assert(first.outcome._tag === "Committed")
-            yield* goto(world, page, `${world.site.origin}/json`)
-            const ended = Effect.fnUntraced(function*(navigation: PageNavigation.Id, initiatedAs: Adapter.InitiatedAs) {
-              const started = yield* world.facts.when("NavigationStarted", (fact) =>
-                fact.navigation === navigation)
-              assert.strictEqual(started.initiatedAs, initiatedAs)
-              return yield* world.facts.when("NavigationEnded", (fact) =>
-                fact.navigation === navigation)
-            })
-            const urlOf = (outcome: Adapter.NavigationOutcome) => {
-              assert(
-                outcome._tag === "Committed" || outcome._tag === "Restored",
-                `a history navigation commits or restores, not ${outcome._tag}`
+        it.effect(
+          "navigates again at once after a failure: the error page doesn't replace the next navigation",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
+              const refused = yield* goto(world, page, "http://127.0.0.1:9/refused")
+              assert.strictEqual(refused.outcome._tag, "Failed")
+              const next = yield* goto(world, page, `${world.site.origin}/hello`)
+              const navigations = world.facts.facts.filter((fact) =>
+                fact._tag === "NavigationStarted" || fact._tag === "NavigationEnded" ||
+                fact._tag === "DocumentCommitted"
               )
-              return world.facts.all("DocumentCommitted").find((fact) =>
-                fact.document === outcome.document
-              )?.url
-            }
-            if (yield* supports(world, "navigation.traverse")) {
-              const back = yield* world.adapter.traverse(page, -1)
-              assert(Option.isSome(back), "there is an entry before")
-              const backOutcome = (yield* ended(back.value, "traversal")).outcome
-              assert.strictEqual(urlOf(backOutcome), `${world.site.origin}/hello`)
-              const forward = yield* world.adapter.traverse(page, 1)
-              assert(Option.isSome(forward), "there is an entry after")
-              assert.strictEqual(
-                urlOf((yield* ended(forward.value, "traversal")).outcome),
-                `${world.site.origin}/json`
+              assert.strictEqual(next.outcome._tag, "Committed", JSON.stringify(navigations, null, 1))
+              // An error page is the failed navigation's document, never a navigation of its own
+              const started = world.facts.all("NavigationStarted").filter((fact) => fact.navigable === page)
+              assert.deepStrictEqual(
+                started.map((fact) => fact.navigation),
+                [refused.navigation, next.navigation],
+                JSON.stringify(started)
               )
-              assert.isTrue(Option.isNone(yield* world.adapter.traverse(page, 1)), "nothing after the last entry")
-            } else {
-              const refused = yield* Effect.flip(world.adapter.traverse(page, -1))
-              assert.deepInclude(refused.reason, { _tag: "Unsupported", capability: "navigation.traverse" })
-            }
-            const reload = yield* world.adapter.reload(page, { ignoreCache: false })
-            const reloaded = (yield* ended(reload, "reload")).outcome
-            assert(reloaded._tag === "Committed", `a reload commits, not ${reloaded._tag}`)
-            assert.strictEqual(urlOf(reloaded), `${world.site.origin}/json`)
-          }), timeout)
-
-        it.effect("gives a document traversal restores from the back/forward cache its realm, back and forward", () =>
-          Effect.gen(function*() {
-            const world = yield* shared(backend)
-            if (!(yield* supports(world, "navigation.traverse"))) {
-              return
-            }
-            const { page } = yield* world.newPage
-            yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
-            // Still on the window only when the cache restores the document itself
-            yield* evaluate(world, page, "() => { window.__kept = 1; return true }")
-            yield* gotoLoaded(world, page, `${world.site.origin}/child`)
-            yield* evaluate(world, page, "() => { window.__kept = 2; return true }")
-            for (const [delta, path, kept] of [[-1, "/hello", 1], [1, "/child", 2]] as const) {
-              const navigation = yield* world.adapter.traverse(page, delta)
-              assert(Option.isSome(navigation), "there is an entry")
-              const { outcome } = yield* world.facts.when("NavigationEnded", (fact) =>
-                fact.navigation === navigation.value)
-              assert(outcome._tag === "Committed" || outcome._tag === "Restored", `outcome ${outcome._tag}`)
-              assert.strictEqual(yield* evaluate(world, page, "() => location.pathname"), path)
-              if (outcome._tag === "Restored") {
-                assert.strictEqual(yield* evaluate(world, page, "() => window.__kept"), kept)
+              for (const committed of world.facts.all("DocumentCommitted")) {
+                if (committed.createdBy._tag === "ErrorPage") {
+                  assert.strictEqual(committed.createdBy.navigation, refused.navigation)
+                }
               }
-            }
-          }), timeout)
+            }),
+          timeout
+        )
+
+        it.effect(
+          "fails a navigation to a site whose certificate isn't trusted, at the URL it was going to",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* own(backend)
+              const { page } = yield* world.newPage
+              const { origin } = yield* tlsSite
+              const url = `${origin}/secure`
+              const { navigation, outcome } = yield* goto(world, page, url)
+              const started = world.facts.all("NavigationStarted").find((fact) => fact.navigation === navigation)
+              // Where it was going, never an error page's own URL (QUIRKS.md, Q2)
+              assert.strictEqual(started?.url, url, JSON.stringify(started))
+              assert.strictEqual(outcome._tag, "Failed", JSON.stringify(outcome))
+            }),
+          timeout
+        )
+
+        it.effect(
+          "reloads, and moves through history: back, forward, and nowhere past the end",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
+              const first = yield* goto(world, page, `${world.site.origin}/hello`)
+              assert(first.outcome._tag === "Committed")
+              yield* goto(world, page, `${world.site.origin}/json`)
+              const ended = Effect.fnUntraced(
+                function*(navigation: PageNavigation.Id, initiatedAs: Adapter.InitiatedAs) {
+                  const started = yield* world.facts.when("NavigationStarted", (fact) => fact.navigation === navigation)
+                  assert.strictEqual(started.initiatedAs, initiatedAs)
+                  return yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
+                }
+              )
+              const urlOf = (outcome: Adapter.NavigationOutcome) => {
+                assert(
+                  outcome._tag === "Committed" || outcome._tag === "Restored",
+                  `a history navigation commits or restores, not ${outcome._tag}`
+                )
+                return world.facts.all("DocumentCommitted").find((fact) => fact.document === outcome.document)?.url
+              }
+              if (yield* supports(world, "navigation.traverse")) {
+                const back = yield* world.adapter.traverse(page, -1)
+                assert(Option.isSome(back), "there is an entry before")
+                const backOutcome = (yield* ended(back.value, "traversal")).outcome
+                assert.strictEqual(urlOf(backOutcome), `${world.site.origin}/hello`)
+                const forward = yield* world.adapter.traverse(page, 1)
+                assert(Option.isSome(forward), "there is an entry after")
+                assert.strictEqual(
+                  urlOf((yield* ended(forward.value, "traversal")).outcome),
+                  `${world.site.origin}/json`
+                )
+                assert.isTrue(Option.isNone(yield* world.adapter.traverse(page, 1)), "nothing after the last entry")
+              } else {
+                const refused = yield* Effect.flip(world.adapter.traverse(page, -1))
+                assert.deepInclude(refused.reason, { _tag: "Unsupported", capability: "navigation.traverse" })
+              }
+              const reload = yield* world.adapter.reload(page, { ignoreCache: false })
+              const reloaded = (yield* ended(reload, "reload")).outcome
+              assert(reloaded._tag === "Committed", `a reload commits, not ${reloaded._tag}`)
+              assert.strictEqual(urlOf(reloaded), `${world.site.origin}/json`)
+            }),
+          timeout
+        )
+
+        it.effect(
+          "gives a document traversal restores from the back/forward cache its realm, back and forward",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* shared(backend)
+              if (!(yield* supports(world, "navigation.traverse"))) {
+                return
+              }
+              const { page } = yield* world.newPage
+              yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
+              // Still on the window only when the cache restores the document itself
+              yield* evaluate(world, page, "() => { window.__kept = 1; return true }")
+              yield* gotoLoaded(world, page, `${world.site.origin}/child`)
+              yield* evaluate(world, page, "() => { window.__kept = 2; return true }")
+              for (const [delta, path, kept] of [[-1, "/hello", 1], [1, "/child", 2]] as const) {
+                const navigation = yield* world.adapter.traverse(page, delta)
+                assert(Option.isSome(navigation), "there is an entry")
+                const { outcome } = yield* world.facts.when(
+                  "NavigationEnded",
+                  (fact) => fact.navigation === navigation.value
+                )
+                assert(outcome._tag === "Committed" || outcome._tag === "Restored", `outcome ${outcome._tag}`)
+                assert.strictEqual(yield* evaluate(world, page, "() => location.pathname"), path)
+                if (outcome._tag === "Restored") {
+                  assert.strictEqual(yield* evaluate(world, page, "() => window.__kept"), kept)
+                }
+              }
+            }),
+          timeout
+        )
 
         it.effect("commits a document the page itself goes back and forward to", () =>
           Effect.gen(function*() {
@@ -533,110 +557,106 @@ export const conformance = (backend: Backend) =>
             for (const [delta, path] of [[-1, "/hello"], [1, "/child"]] as const) {
               const ended = world.facts.all("NavigationEnded").length
               yield* evaluate(world, page, `() => { setTimeout(() => history.go(${delta})); return true }`)
-              const { outcome } = yield* world.facts.when("NavigationEnded", () =>
-                world.facts.all("NavigationEnded").length > ended)
+              const { outcome } = yield* world.facts.when(
+                "NavigationEnded",
+                () => world.facts.all("NavigationEnded").length > ended
+              )
               assert(outcome._tag === "Committed" || outcome._tag === "Restored", `outcome ${outcome._tag}`)
               assert.strictEqual(yield* evaluate(world, page, "() => location.pathname"), path)
             }
           }), timeout)
 
-        it.effect("says what served each response: the network, the cache, a service worker, a route", () =>
-          Effect.gen(function*() {
-            const world = yield* own(backend)
-            const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
-            // Where a cache and a service worker look alike, the capability says so
-            const entry = capabilities.entries.find((entry) =>
-              entry.name === "network.servedBy"
-            )
-            const precise = entry?.status === "supported"
-            const { context, page } = yield* world.newPage
-            const script = `${world.site.origin}/cached.js`
-            yield* goto(world, page, `${world.site.origin}/cache`)
-            const fresh = yield* world.facts.when("ResponseReceived", (fact) =>
-              fact.response.url === script)
-            assert.strictEqual(fresh.response.servedBy, "network")
-            yield* goto(world, page, `${world.site.origin}/cache?again`)
-            const cached = yield* world.facts.when(
-              "ResponseReceived",
-              (fact) =>
-                fact.response.url === script && fact.response.hop !== fresh.response.hop
-            )
-            assert.strictEqual(cached.response.servedBy, precise ? "cache" : "cacheOrServiceWorker")
-            // A route first, on a page no worker controls: WebKit's intercepts don't see a controlled page's requests
-            yield* world.adapter.declare({ _tag: "UserContext", context }, {
-              _tag: "Intercept",
-              patterns: [`${world.site.origin}/json`],
-              phases: ["request"]
-            })
-            const routed = yield* evaluate(world, page, "() => fetch('/json').then((r) => r.text())").pipe(
-              Effect.forkChild
-            )
-            const paused = yield* world.facts.when("ObligationOpened", (fact) =>
-              fact.subject._tag === "PausedRequest")
-            yield* world.adapter.resolve(paused.obligation, {
-              _tag: "Fulfill",
-              status: 200,
-              headers: { "content-type": "text/plain" },
-              body: new TextEncoder().encode("from the route")
-            })
-            assert.strictEqual(yield* Fiber.join(routed), "from the route")
-            const fromRoute = yield* world.facts.when(
-              "ResponseReceived",
-              (fact) =>
-                fact.response.url === `${world.site.origin}/json`
-            )
-            assert.strictEqual(fromRoute.response.servedBy, "route")
-            const collection = yield* Scope.make()
-            yield* world.adapter.declare({ _tag: "Page", page }, {
-              _tag: "BodyCollection",
-              bodies: ["response"],
-              maxBytes: 1024 * 1024
-            }).pipe(Scope.provide(collection))
-            yield* gotoLoaded(world, page, `${world.site.origin}/sw`)
-            assert.isTrue(yield* evaluate(world, page, "() => window.controlled"), "the page is controlled")
-            assert.strictEqual(
-              yield* evaluate(world, page, "() => fetch('/from-sw').then((r) => r.text())"),
-              "made by the worker"
-            )
-            const fromWorker = yield* world.facts.when(
-              "ResponseReceived",
-              (fact) =>
-                fact.response.url === `${world.site.origin}/from-sw`
-            )
-            assert.strictEqual(fromWorker.response.servedBy, precise ? "serviceWorker" : "cacheOrServiceWorker")
-            yield* world.facts.when("RequestFinished", (fact) =>
-              fact.hop === fromWorker.response.hop)
-            assert.strictEqual(
-              new TextDecoder().decode(yield* world.adapter.responseBody(fromWorker.response.hop)),
-              "made by the worker"
-            )
-            // A body over the collection's limit is refused as over it, or handed over whole for the caller to refuse
-            yield* Scope.close(collection, Exit.void)
-            yield* world.adapter.declare({ _tag: "Page", page }, {
-              _tag: "BodyCollection",
-              bodies: ["response"],
-              maxBytes: 8
-            })
-            yield* evaluate(world, page, "() => fetch('/from-sw?over').then((r) => r.text())")
-            const over = yield* world.facts.when(
-              "ResponseReceived",
-              (fact) =>
-                fact.response.url === `${world.site.origin}/from-sw?over`
-            )
-            yield* world.facts.when("RequestFinished", (fact) =>
-              fact.hop === over.response.hop)
-            const read = yield* Effect.exit(world.adapter.responseBody(over.response.hop))
-            if (Exit.isSuccess(read)) {
-              assert.strictEqual(read.value.length, 18)
-            } else {
-              const error = Cause.squash(read.cause)
-              assert.deepInclude(
-                (error as Adapter.AdapterError).reason,
-                { capability: "body.overLimit" },
-                String(error)
+        it.effect(
+          "says what served each response: the network, the cache, a service worker, a route",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* own(backend)
+              const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
+              // Where a cache and a service worker look alike, the capability says so
+              const entry = capabilities.entries.find((entry) => entry.name === "network.servedBy")
+              const precise = entry?.status === "supported"
+              const { context, page } = yield* world.newPage
+              const script = `${world.site.origin}/cached.js`
+              yield* goto(world, page, `${world.site.origin}/cache`)
+              const fresh = yield* world.facts.when("ResponseReceived", (fact) => fact.response.url === script)
+              assert.strictEqual(fresh.response.servedBy, "network")
+              yield* goto(world, page, `${world.site.origin}/cache?again`)
+              const cached = yield* world.facts.when(
+                "ResponseReceived",
+                (fact) => fact.response.url === script && fact.response.hop !== fresh.response.hop
               )
-            }
-          }), timeout)
+              assert.strictEqual(cached.response.servedBy, precise ? "cache" : "cacheOrServiceWorker")
+              // A route first, on a page no worker controls: WebKit's intercepts don't see a controlled page's requests
+              yield* world.adapter.declare(
+                { _tag: "UserContext", context },
+                { _tag: "Intercept", patterns: [`${world.site.origin}/json`], phases: ["request"] }
+              )
+              const routed = yield* evaluate(world, page, "() => fetch('/json').then((r) => r.text())").pipe(
+                Effect.forkChild
+              )
+              const paused = yield* world.facts.when(
+                "ObligationOpened",
+                (fact) => fact.subject._tag === "PausedRequest"
+              )
+              yield* world.adapter.resolve(paused.obligation, {
+                _tag: "Fulfill",
+                status: 200,
+                headers: { "content-type": "text/plain" },
+                body: new TextEncoder().encode("from the route")
+              })
+              assert.strictEqual(yield* Fiber.join(routed), "from the route")
+              const fromRoute = yield* world.facts.when(
+                "ResponseReceived",
+                (fact) => fact.response.url === `${world.site.origin}/json`
+              )
+              assert.strictEqual(fromRoute.response.servedBy, "route")
+              const collection = yield* Scope.make()
+              yield* world.adapter.declare(
+                { _tag: "Page", page },
+                { _tag: "BodyCollection", bodies: ["response"], maxBytes: 1024 * 1024 }
+              ).pipe(Scope.provide(collection))
+              yield* gotoLoaded(world, page, `${world.site.origin}/sw`)
+              assert.isTrue(yield* evaluate(world, page, "() => window.controlled"), "the page is controlled")
+              assert.strictEqual(
+                yield* evaluate(world, page, "() => fetch('/from-sw').then((r) => r.text())"),
+                "made by the worker"
+              )
+              const fromWorker = yield* world.facts.when(
+                "ResponseReceived",
+                (fact) => fact.response.url === `${world.site.origin}/from-sw`
+              )
+              assert.strictEqual(fromWorker.response.servedBy, precise ? "serviceWorker" : "cacheOrServiceWorker")
+              yield* world.facts.when("RequestFinished", (fact) => fact.hop === fromWorker.response.hop)
+              assert.strictEqual(
+                new TextDecoder().decode(yield* world.adapter.responseBody(fromWorker.response.hop)),
+                "made by the worker"
+              )
+              // A body over the collection's limit is refused as over it, or handed over whole for the caller to refuse
+              yield* Scope.close(collection, Exit.void)
+              yield* world.adapter.declare(
+                { _tag: "Page", page },
+                { _tag: "BodyCollection", bodies: ["response"], maxBytes: 8 }
+              )
+              yield* evaluate(world, page, "() => fetch('/from-sw?over').then((r) => r.text())")
+              const over = yield* world.facts.when(
+                "ResponseReceived",
+                (fact) => fact.response.url === `${world.site.origin}/from-sw?over`
+              )
+              yield* world.facts.when("RequestFinished", (fact) => fact.hop === over.response.hop)
+              const read = yield* Effect.exit(world.adapter.responseBody(over.response.hop))
+              if (Exit.isSuccess(read)) {
+                assert.strictEqual(read.value.length, 18)
+              } else {
+                const error = Cause.squash(read.cause)
+                assert.deepInclude(
+                  (error as Adapter.AdapterError).reason,
+                  { capability: "body.overLimit" },
+                  String(error)
+                )
+              }
+            }),
+          timeout
+        )
 
         it.effect(
           "reports a replaced document's realm removed before or after the document ends, as each backend does",
@@ -651,32 +671,30 @@ export const conformance = (backend: Backend) =>
                 ),
                 world.facts.next((fact): fact is Extract<Adapter.Fact, { _tag: "FrameAdded" }> =>
                   fact._tag === "FrameAdded" && fact.parent === page &&
-                  world.facts.all("FrameAdded").filter((other) =>
-                      other.parent === page
-                    ).indexOf(fact) === 1
+                  world.facts.all("FrameAdded").filter((other) => other.parent === page).indexOf(fact) === 1
                 )
               ])
               for (const frame of frames) {
-                yield* world.facts.when("DocumentCommitted", (fact) =>
-                  fact.navigable === frame.frame && fact.url.endsWith("/child"))
+                yield* world.facts.when(
+                  "DocumentCommitted",
+                  (fact) => fact.navigable === frame.frame && fact.url.endsWith("/child")
+                )
               }
               const navigables = [
                 page,
-                ...frames.map((frame) =>
-                  frame.frame
-                )
+                ...frames.map((frame) => frame.frame)
               ]
-              const realms = yield* Effect.forEach(navigables, (navigable) =>
-                mainRealm(world, navigable))
+              const realms = yield* Effect.forEach(navigables, (navigable) => mainRealm(world, navigable))
               // A cross-document navigation replaces the page's document and ends its frames' documents with it.
               yield* goto(world, page, `${world.site.origin}/hello`)
-              const replacement = world.facts.all("DocumentCommitted").findLast((fact) =>
-                fact.navigable === page
-              )!
-              const ends = yield* Effect.forEach(navigables, (navigable, index): Effect.Effect<Adapter.Fact> =>
-                index === 0
-                  ? Effect.succeed(replacement)
-                  : world.facts.when("NavigableRemoved", (fact) => fact.navigable === navigable))
+              const replacement = world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === page)!
+              const ends = yield* Effect.forEach(
+                navigables,
+                (navigable, index): Effect.Effect<Adapter.Fact> =>
+                  index === 0
+                    ? Effect.succeed(replacement)
+                    : world.facts.when("NavigableRemoved", (fact) => fact.navigable === navigable)
+              )
               const removals = yield* Effect.forEach(
                 realms,
                 (realm) => world.facts.when("RealmRemoved", (fact) => fact.realm === realm)
@@ -721,61 +739,67 @@ export const conformance = (backend: Backend) =>
             assert.deepInclude(refused.reason, { _tag: "Unsupported", capability: "body.redirect" })
           }), timeout)
 
-        it.effect("tracks frames, in process and out, and ends the children of a replaced document", () =>
-          Effect.gen(function*() {
-            const world = yield* shared(backend)
-            const { page } = yield* world.newPage
-            yield* goto(world, page, `${world.site.origin}/frames`)
-            const frames = yield* Effect.all([
-              world.facts.when("FrameAdded", (fact) =>
-                fact.parent === page),
-              world.facts.next((fact): fact is Extract<Adapter.Fact, { _tag: "FrameAdded" }> =>
-                fact._tag === "FrameAdded" && fact.parent === page &&
-                world.facts.all("FrameAdded").filter((other) => other.parent === page).indexOf(fact) === 1
+        it.effect(
+          "tracks frames, in process and out, and ends the children of a replaced document",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
+              yield* goto(world, page, `${world.site.origin}/frames`)
+              const frames = yield* Effect.all([
+                world.facts.when("FrameAdded", (fact) => fact.parent === page),
+                world.facts.next((fact): fact is Extract<Adapter.Fact, { _tag: "FrameAdded" }> =>
+                  fact._tag === "FrameAdded" && fact.parent === page &&
+                  world.facts.all("FrameAdded").filter((other) => other.parent === page).indexOf(fact) === 1
+                )
+              ])
+              for (const frame of frames) {
+                yield* world.facts.when(
+                  "DocumentCommitted",
+                  (fact) => fact.navigable === frame.frame && fact.url.endsWith("/child")
+                )
+                yield* mainRealm(world, frame.frame)
+              }
+              const urls: Array<string> = frames.map((frame) =>
+                world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === frame.frame)!.url
               )
-            ])
-            for (const frame of frames) {
-              yield* world.facts.when(
-                "DocumentCommitted",
-                (fact) => fact.navigable === frame.frame && fact.url.endsWith("/child")
+              assert.sameMembers(urls, [`${world.site.origin}/child`, `${world.site.crossSite}/child`])
+              // The cross-site frame is evaluated in its own process
+              const crossSite = frames[urls.indexOf(`${world.site.crossSite}/child`)]!.frame
+              assert.strictEqual(
+                yield* evaluate(world, crossSite, "() => location.host"),
+                new URL(world.site.crossSite).host
               )
-              yield* mainRealm(world, frame.frame)
-            }
-            const urls: Array<string> = frames.map((frame) =>
-              world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === frame.frame)!.url
-            )
-            assert.sameMembers(urls, [`${world.site.origin}/child`, `${world.site.crossSite}/child`])
-            // The cross-site frame is evaluated in its own process
-            const crossSite = frames[urls.indexOf(`${world.site.crossSite}/child`)]!.frame
-            assert.strictEqual(
-              yield* evaluate(world, crossSite, "() => location.host"),
-              new URL(world.site.crossSite).host
-            )
-            yield* evaluate(world, page, "() => document.querySelector('iframe').remove()")
-            const removed = yield* world.facts.when(
-              "NavigableRemoved",
-              (fact) => frames.some((frame) => frame.frame === fact.navigable)
-            )
-            assert.deepStrictEqual(removed.reason, new Target.FrameDetached({}))
-            yield* goto(world, page, `${world.site.origin}/hello`)
-            for (const frame of frames) {
-              yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable === frame.frame)
-            }
-          }), timeout)
+              yield* evaluate(world, page, "() => document.querySelector('iframe').remove()")
+              const removed = yield* world.facts.when(
+                "NavigableRemoved",
+                (fact) => frames.some((frame) => frame.frame === fact.navigable)
+              )
+              assert.deepStrictEqual(removed.reason, new Target.FrameDetached({}))
+              yield* goto(world, page, `${world.site.origin}/hello`)
+              for (const frame of frames) {
+                yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable === frame.frame)
+              }
+            }),
+          timeout
+        )
 
         it.effect("runs init scripts before author scripts, in pages and their popups", () =>
           Effect.gen(function*() {
             const world = yield* own(backend)
             const { context, page } = yield* world.newPage
-            yield* world.adapter.declare({ _tag: "UserContext", context }, {
-              _tag: "InitScript",
-              source: "window.fromInit = 'yes'",
-              world: { _tag: "Main" },
-              phase: "user",
-              workers: false,
-              timing: "beforeAuthorScript",
-              after: []
-            })
+            yield* world.adapter.declare(
+              { _tag: "UserContext", context },
+              {
+                _tag: "InitScript",
+                source: "window.fromInit = 'yes'",
+                world: { _tag: "Main" },
+                phase: "user",
+                workers: false,
+                timing: "beforeAuthorScript",
+                after: []
+              }
+            )
             yield* gotoLoaded(world, page, `${world.site.origin}/init`)
             assert.strictEqual(yield* evaluate(world, page, "() => window.seenByAuthor"), "string")
             const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
@@ -783,19 +807,22 @@ export const conformance = (backend: Backend) =>
               return
             }
             yield* evaluate(world, page, `() => { window.open("/init") }`, true)
-            const popup = yield* world.facts.when("PageAdded", (fact) =>
-              fact.origin._tag === "Opened")
+            const popup = yield* world.facts.when("PageAdded", (fact) => fact.origin._tag === "Opened")
             assert.deepStrictEqual(popup.origin, { _tag: "Opened", opener: Option.some(page) })
             assert.strictEqual(popup.kind, "popup")
-            yield* world.facts.when("PageReady", (fact) =>
-              fact.page === popup.page)
-            yield* world.facts.when("DocumentCommitted", (fact) =>
-              fact.navigable === popup.page && fact.url.endsWith("/init"))
-            yield* world.facts.when("DocumentReadiness", (fact) =>
-              world.facts.all("DocumentCommitted").some((committed) =>
-                committed.document === fact.document && committed.navigable === popup.page &&
-                committed.url.endsWith("/init")
-              ) && fact.readiness === "complete")
+            yield* world.facts.when("PageReady", (fact) => fact.page === popup.page)
+            yield* world.facts.when(
+              "DocumentCommitted",
+              (fact) => fact.navigable === popup.page && fact.url.endsWith("/init")
+            )
+            yield* world.facts.when(
+              "DocumentReadiness",
+              (fact) =>
+                world.facts.all("DocumentCommitted").some((committed) =>
+                  committed.document === fact.document && committed.navigable === popup.page &&
+                  committed.url.endsWith("/init")
+                ) && fact.readiness === "complete"
+            )
             assert.strictEqual(yield* evaluate(world, popup.page, "() => window.seenByAuthor"), "string")
           }), timeout)
 
@@ -909,10 +936,10 @@ export const conformance = (backend: Backend) =>
             assert(handle._tag === "Value" && handle.value.type === "object" && handle.value.handle !== undefined)
             const incremented = yield* world.adapter.evaluate(realm, {
               functionDeclaration: "(object, by) => object.count + by",
-              arguments: [{ _tag: "Handle", handle: handle.value.handle }, {
-                _tag: "Value",
-                value: { type: "number", value: 1 }
-              }],
+              arguments: [
+                { _tag: "Handle", handle: handle.value.handle },
+                { _tag: "Value", value: { type: "number", value: 1 } }
+              ],
               awaitPromise: false,
               result: "value",
               userActivation: false
@@ -1081,139 +1108,142 @@ export const conformance = (backend: Backend) =>
             ])
           }), timeout)
 
-        it.effect("names an iframe's frame, passes a node across worlds, and sends input into a frame", () =>
-          Effect.gen(function*() {
-            const world = yield* shared(backend)
-            const { page } = yield* world.newPage
-            const fixture = (origin: string, html: string) =>
-              `${origin}/fixture?html=${encodeURIComponent(html)}`
-            const child =
-              `<body style="margin:0"><button style="position:absolute;left:10px;top:10px;width:60px;height:30px" onclick="parent.postMessage('clicked', '*')">x</button><script>parent.postMessage('loaded', '*')</script></body>`
-            yield* goto(
-              world,
-              page,
-              fixture(
-                world.site.origin,
-                `<body style="margin:0"><script>window.got = []; addEventListener('message', (e) => got.push(e.data))</script><iframe id="cross" src="${
-                  fixture(world.site.crossSite, child)
-                }" style="position:absolute;left:100px;top:50px;width:200px;height:100px;border:5px solid red;padding:3px"></iframe></body>`
+        it.effect(
+          "names an iframe's frame, passes a node across worlds, and sends input into a frame",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
+              const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+              const child =
+                `<body style="margin:0"><button style="position:absolute;left:10px;top:10px;width:60px;height:30px" onclick="parent.postMessage('clicked', '*')">x</button><script>parent.postMessage('loaded', '*')</script></body>`
+              yield* goto(
+                world,
+                page,
+                fixture(
+                  world.site.origin,
+                  `<body style="margin:0"><script>window.got = []; addEventListener('message', (e) => got.push(e.data))</script><iframe id="cross" src="${
+                    fixture(world.site.crossSite, child)
+                  }" style="position:absolute;left:100px;top:50px;width:200px;height:100px;border:5px solid red;padding:3px"></iframe></body>`
+                )
               )
-            )
-            const added = yield* world.facts.when("FrameAdded")
-            yield* world.facts.when("DocumentCommitted", (fact) =>
-              fact.navigable === added.frame)
-            const realm = yield* mainRealm(world, page)
-            const loaded = Effect.flatMap(
-              world.adapter.evaluate(realm, {
-                functionDeclaration: "() => window.got.includes('loaded')",
+              const added = yield* world.facts.when("FrameAdded")
+              yield* world.facts.when("DocumentCommitted", (fact) => fact.navigable === added.frame)
+              const realm = yield* mainRealm(world, page)
+              const loaded = Effect.flatMap(
+                world.adapter.evaluate(realm, {
+                  functionDeclaration: "() => window.got.includes('loaded')",
+                  arguments: [],
+                  awaitPromise: false,
+                  result: "value",
+                  userActivation: false
+                }),
+                (result) =>
+                  result._tag === "Value" && json(result.value) === true
+                    ? Effect.void
+                    : Effect.fail("iframe child loaded message was not received")
+              )
+              yield* loaded.pipe(Effect.retry({ times: 50, schedule: Schedule.spaced("100 millis") }))
+              const iframe = yield* world.adapter.evaluate(realm, {
+                functionDeclaration: "() => document.getElementById('cross')",
                 arguments: [],
                 awaitPromise: false,
                 result: "value",
                 userActivation: false
-              }),
-              (result) =>
-                result._tag === "Value" && json(result.value) === true
-                  ? Effect.void
-                  : Effect.fail("iframe child loaded message was not received")
-            )
-            yield* loaded.pipe(Effect.retry({ times: 50, schedule: Schedule.spaced("100 millis") }))
-            const iframe = yield* world.adapter.evaluate(realm, {
-              functionDeclaration: "() => document.getElementById('cross')",
-              arguments: [],
-              awaitPromise: false,
-              result: "value",
-              userActivation: false
-            })
-            assert(iframe._tag === "Value" && iframe.value.type === "node" && iframe.value.node !== undefined)
-            // Every backend names the frame an iframe element holds, or says it can't
-            const contentFrame = world.adapter.contentFrame(iframe.value.node)
-            if (yield* supports(world, "frames.contentFrame")) {
-              assert.deepStrictEqual(yield* contentFrame, Option.some(added.frame))
-            } else {
-              assert.deepInclude((yield* Effect.flip(contentFrame)).reason, {
-                _tag: "Unsupported",
-                capability: "frames.contentFrame"
               })
-            }
-            // A node returned from one world is an argument in another
-            if (yield* supports(world, "isolatedWorlds")) {
-              const committed = world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === page)!
-              const isolated = yield* world.adapter.realm(committed.document, {
-                _tag: "Isolated",
-                name: "conformance"
-              })
-              const id = yield* world.adapter.evaluate(isolated, {
-                functionDeclaration: "(element) => element.id",
-                arguments: [{ _tag: "Node", node: iframe.value.node }],
-                awaitPromise: false,
-                result: "value",
-                userActivation: false
-              })
-              assert.deepStrictEqual(id, { _tag: "Value", value: { type: "string", value: "cross" } })
-            }
-            // Input aimed inside a cross-site frame reaches it, on every backend
-            const none = { alt: false, control: false, meta: false, shift: false }
-            const origin = { x: 100 + 5 + 3, y: 50 + 5 + 3 }
-            const matrix = Matrix.translation(origin.x, origin.y)
-            const x = origin.x + 40
-            const y = origin.y + 25
-            yield* world.adapter.dispatchInput(page, [
-              { _tag: "Mouse", type: "move", x, y, button: "none", clickCount: 0, modifiers: none, buttons: 0 },
-              { _tag: "Mouse", type: "down", x, y, button: "left", clickCount: 1, modifiers: none, buttons: 1 },
-              { _tag: "Mouse", type: "up", x, y, button: "left", clickCount: 1, modifiers: none, buttons: 0 }
-            ], { frame: added.frame, matrix, path: [{ frame: added.frame, matrix }] })
-            const clicked = Effect.flatMap(
-              world.adapter.evaluate(realm, {
-                functionDeclaration: "() => window.got.includes('clicked')",
-                arguments: [],
-                awaitPromise: false,
-                result: "value",
-                userActivation: false
-              }),
-              (result) =>
-                result._tag === "Value" && json(result.value) === true
-                  ? Effect.void
-                  : Effect.fail("iframe button clicked message was not received")
-            )
-            yield* clicked.pipe(Effect.retry({ times: 30, schedule: Schedule.spaced("100 millis") }))
-          }), timeout)
+              assert(iframe._tag === "Value" && iframe.value.type === "node" && iframe.value.node !== undefined)
+              // Every backend names the frame an iframe element holds, or says it can't
+              const contentFrame = world.adapter.contentFrame(iframe.value.node)
+              if (yield* supports(world, "frames.contentFrame")) {
+                assert.deepStrictEqual(yield* contentFrame, Option.some(added.frame))
+              } else {
+                assert.deepInclude((yield* Effect.flip(contentFrame)).reason, {
+                  _tag: "Unsupported",
+                  capability: "frames.contentFrame"
+                })
+              }
+              // A node returned from one world is an argument in another
+              if (yield* supports(world, "isolatedWorlds")) {
+                const committed = world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === page)!
+                const isolated = yield* world.adapter.realm(committed.document, {
+                  _tag: "Isolated",
+                  name: "conformance"
+                })
+                const id = yield* world.adapter.evaluate(isolated, {
+                  functionDeclaration: "(element) => element.id",
+                  arguments: [{ _tag: "Node", node: iframe.value.node }],
+                  awaitPromise: false,
+                  result: "value",
+                  userActivation: false
+                })
+                assert.deepStrictEqual(id, { _tag: "Value", value: { type: "string", value: "cross" } })
+              }
+              // Input aimed inside a cross-site frame reaches it, on every backend
+              const none = { alt: false, control: false, meta: false, shift: false }
+              const origin = { x: 100 + 5 + 3, y: 50 + 5 + 3 }
+              const matrix = Matrix.translation(origin.x, origin.y)
+              const x = origin.x + 40
+              const y = origin.y + 25
+              yield* world.adapter.dispatchInput(page, [
+                { _tag: "Mouse", type: "move", x, y, button: "none", clickCount: 0, modifiers: none, buttons: 0 },
+                { _tag: "Mouse", type: "down", x, y, button: "left", clickCount: 1, modifiers: none, buttons: 1 },
+                { _tag: "Mouse", type: "up", x, y, button: "left", clickCount: 1, modifiers: none, buttons: 0 }
+              ], { frame: added.frame, matrix, path: [{ frame: added.frame, matrix }] })
+              const clicked = Effect.flatMap(
+                world.adapter.evaluate(realm, {
+                  functionDeclaration: "() => window.got.includes('clicked')",
+                  arguments: [],
+                  awaitPromise: false,
+                  result: "value",
+                  userActivation: false
+                }),
+                (result) =>
+                  result._tag === "Value" && json(result.value) === true
+                    ? Effect.void
+                    : Effect.fail("iframe button clicked message was not received")
+              )
+              yield* clicked.pipe(Effect.retry({ times: 30, schedule: Schedule.spaced("100 millis") }))
+            }),
+          timeout
+        )
 
-        it.effect("names the focused element through closed shadow roots, or says it can't", () =>
-          Effect.gen(function*() {
-            const world = yield* shared(backend)
-            const { page } = yield* world.newPage
-            yield* goto(world, page, `${world.site.origin}/fixture?html=${encodeURIComponent("<body></body>")}`)
-            const realm = yield* mainRealm(world, page)
-            yield* world.adapter.evaluate(realm, {
-              functionDeclaration: focusNestedField,
-              arguments: [],
-              awaitPromise: false,
-              result: "value",
-              userActivation: false
-            })
-            const committed = world.facts.all("DocumentCommitted").findLast((fact) =>
-              fact.navigable === page
-            )
-            assert.isDefined(committed)
-            const focused = world.adapter.focusedElement(committed.document, {
-              _tag: "Isolated",
-              name: "__strider_utility__"
-            })
-            if (world.adapter.textInsertion === "editingCommand") {
-              assert.deepInclude((yield* Effect.flip(focused)).reason, { _tag: "Unsupported" })
-              return
-            }
-            const found = yield* focused
-            assert(Option.isSome(found))
-            assert.strictEqual(found.value.localName, "input")
-          }), timeout)
+        it.effect(
+          "names the focused element through closed shadow roots, or says it can't",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
+              yield* goto(world, page, `${world.site.origin}/fixture?html=${encodeURIComponent("<body></body>")}`)
+              const realm = yield* mainRealm(world, page)
+              yield* world.adapter.evaluate(realm, {
+                functionDeclaration: focusNestedField,
+                arguments: [],
+                awaitPromise: false,
+                result: "value",
+                userActivation: false
+              })
+              const committed = world.facts.all("DocumentCommitted").findLast((fact) => fact.navigable === page)
+              assert.isDefined(committed)
+              const focused = world.adapter.focusedElement(committed.document, {
+                _tag: "Isolated",
+                name: "__strider_utility__"
+              })
+              if (world.adapter.textInsertion === "editingCommand") {
+                assert.deepInclude((yield* Effect.flip(focused)).reason, { _tag: "Unsupported" })
+                return
+              }
+              const found = yield* focused
+              assert(Option.isSome(found))
+              assert.strictEqual(found.value.localName, "input")
+            }),
+          timeout
+        )
 
         it.effect("names the frame an object or embed element holds", () =>
           Effect.gen(function*() {
             const world = yield* shared(backend)
             const { page } = yield* world.newPage
-            const fixture = (origin: string, html: string) =>
-              `${origin}/fixture?html=${encodeURIComponent(html)}`
+            const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
             const child = (name: string) =>
               `<body data-name="${name}"><script>top.postMessage('${name}', '*')</script></body>`
             const cases = [
@@ -1247,10 +1277,8 @@ export const conformance = (backend: Backend) =>
               })
             yield* run(`() => window.got.length === ${cases.length}`).pipe(
               Effect.filterOrFail(
-                (result) =>
-                  result._tag === "Value" && json(result.value) === true,
-                () =>
-                  "a child document did not load"
+                (result) => result._tag === "Value" && json(result.value) === true,
+                () => "a child document did not load"
               ),
               Effect.retry({ times: 50, schedule: Schedule.spaced("100 millis") })
             )
@@ -1296,8 +1324,7 @@ export const conformance = (backend: Backend) =>
           Effect.gen(function*() {
             const world = yield* shared(backend)
             const { page } = yield* world.newPage
-            const fixture = (origin: string, html: string) =>
-              `${origin}/fixture?html=${encodeURIComponent(html)}`
+            const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
             const child = (name: string) =>
               `<!doctype html><body style="margin:0" data-name="${name}"><button style="position:absolute;left:0;top:0;width:100%;height:100%" onmouseenter="parent.postMessage('${name}:enter', '*')" onmouseleave="parent.postMessage('${name}:leave', '*')">${name}</button><script>parent.postMessage('${name}:loaded', '*')</script></body>`
             const iframe = (id: string, left: number, name: string) =>
@@ -1563,62 +1590,65 @@ export const conformance = (backend: Backend) =>
             assert.deepStrictEqual(failures, [])
           }), timeout)
 
-        it.effect("sends input into a cross-site frame that has not drawn its first frame yet", () =>
-          Effect.gen(function*() {
-            const world = yield* shared(backend)
-            const { page } = yield* world.newPage
-            const fixture = (origin: string, html: string) =>
-              `${origin}/fixture?html=${encodeURIComponent(html)}`
-            // The child says it has loaded, then holds its main thread for a second, so it draws nothing
-            // until after the input request below has started
-            const child =
-              `<body style="margin:0"><button style="position:absolute;left:10px;top:10px;width:60px;height:30px" onclick="parent.postMessage('clicked', '*')">x</button><script>parent.postMessage('loaded', '*'); const end = performance.now() + 1000; while (performance.now() < end) {}</script></body>`
-            yield* goto(
-              world,
-              page,
-              fixture(
-                world.site.origin,
-                `<body style="margin:0"><script>window.got = []; addEventListener('message', (e) => got.push(e.data))</script><iframe id="cross" src="${
-                  fixture(world.site.crossSite, child)
-                }" style="position:absolute;left:100px;top:50px;width:200px;height:100px;border:5px solid red;padding:3px"></iframe></body>`
+        it.effect(
+          "sends input into a cross-site frame that has not drawn its first frame yet",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
+              const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+              // The child says it has loaded, then holds its main thread for a second, so it draws nothing
+              // until after the input request below has started
+              const child =
+                `<body style="margin:0"><button style="position:absolute;left:10px;top:10px;width:60px;height:30px" onclick="parent.postMessage('clicked', '*')">x</button><script>parent.postMessage('loaded', '*'); const end = performance.now() + 1000; while (performance.now() < end) {}</script></body>`
+              yield* goto(
+                world,
+                page,
+                fixture(
+                  world.site.origin,
+                  `<body style="margin:0"><script>window.got = []; addEventListener('message', (e) => got.push(e.data))</script><iframe id="cross" src="${
+                    fixture(world.site.crossSite, child)
+                  }" style="position:absolute;left:100px;top:50px;width:200px;height:100px;border:5px solid red;padding:3px"></iframe></body>`
+                )
               )
-            )
-            const added = yield* world.facts.when("FrameAdded")
-            const realm = yield* mainRealm(world, page)
-            const loaded = yield* world.adapter.evaluate(realm, {
-              functionDeclaration:
-                "() => window.got.includes('loaded') || new Promise((resolve) => addEventListener('message', (e) => { if (e.data === 'loaded') resolve(true) }))",
-              arguments: [],
-              awaitPromise: true,
-              result: "value",
-              userActivation: false
-            })
-            assert(loaded._tag === "Value" && json(loaded.value) === true)
-            const none = { alt: false, control: false, meta: false, shift: false }
-            const origin = { x: 100 + 5 + 3, y: 50 + 5 + 3 }
-            const matrix = Matrix.translation(origin.x, origin.y)
-            const x = origin.x + 40
-            const y = origin.y + 25
-            yield* world.adapter.dispatchInput(page, [
-              { _tag: "Mouse", type: "move", x, y, button: "none", clickCount: 0, modifiers: none, buttons: 0 },
-              { _tag: "Mouse", type: "down", x, y, button: "left", clickCount: 1, modifiers: none, buttons: 1 },
-              { _tag: "Mouse", type: "up", x, y, button: "left", clickCount: 1, modifiers: none, buttons: 0 }
-            ], { frame: added.frame, matrix, path: [{ frame: added.frame, matrix }] })
-            const clicked = Effect.flatMap(
-              world.adapter.evaluate(realm, {
-                functionDeclaration: "() => window.got.includes('clicked')",
+              const added = yield* world.facts.when("FrameAdded")
+              const realm = yield* mainRealm(world, page)
+              const loaded = yield* world.adapter.evaluate(realm, {
+                functionDeclaration:
+                  "() => window.got.includes('loaded') || new Promise((resolve) => addEventListener('message', (e) => { if (e.data === 'loaded') resolve(true) }))",
                 arguments: [],
-                awaitPromise: false,
+                awaitPromise: true,
                 result: "value",
                 userActivation: false
-              }),
-              (result) =>
-                result._tag === "Value" && json(result.value) === true
-                  ? Effect.void
-                  : Effect.fail("iframe button clicked message was not received")
-            )
-            yield* clicked.pipe(Effect.retry({ times: 30, schedule: Schedule.spaced("100 millis") }))
-          }), timeout)
+              })
+              assert(loaded._tag === "Value" && json(loaded.value) === true)
+              const none = { alt: false, control: false, meta: false, shift: false }
+              const origin = { x: 100 + 5 + 3, y: 50 + 5 + 3 }
+              const matrix = Matrix.translation(origin.x, origin.y)
+              const x = origin.x + 40
+              const y = origin.y + 25
+              yield* world.adapter.dispatchInput(page, [
+                { _tag: "Mouse", type: "move", x, y, button: "none", clickCount: 0, modifiers: none, buttons: 0 },
+                { _tag: "Mouse", type: "down", x, y, button: "left", clickCount: 1, modifiers: none, buttons: 1 },
+                { _tag: "Mouse", type: "up", x, y, button: "left", clickCount: 1, modifiers: none, buttons: 0 }
+              ], { frame: added.frame, matrix, path: [{ frame: added.frame, matrix }] })
+              const clicked = Effect.flatMap(
+                world.adapter.evaluate(realm, {
+                  functionDeclaration: "() => window.got.includes('clicked')",
+                  arguments: [],
+                  awaitPromise: false,
+                  result: "value",
+                  userActivation: false
+                }),
+                (result) =>
+                  result._tag === "Value" && json(result.value) === true
+                    ? Effect.void
+                    : Effect.fail("iframe button clicked message was not received")
+              )
+              yield* clicked.pipe(Effect.retry({ times: 30, schedule: Schedule.spaced("100 millis") }))
+            }),
+          timeout
+        )
 
         it.effect(
           "sends input that names no frame into a cross-site frame that has not drawn its first frame yet",
@@ -1626,8 +1656,7 @@ export const conformance = (backend: Backend) =>
             Effect.gen(function*() {
               const world = yield* shared(backend)
               const { page } = yield* world.newPage
-              const fixture = (origin: string, html: string) =>
-                `${origin}/fixture?html=${encodeURIComponent(html)}`
+              const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
               // The child says it has loaded, then holds its main thread for a second, so it draws nothing
               // until after the input below has been sent
               const child =
@@ -1644,8 +1673,7 @@ export const conformance = (backend: Backend) =>
               )
               // The iframe follows the script that sets `got`, so its addition says the script has run; the page's load
               // would wait for the child's busy script, and so for its first draw
-              yield* world.facts.when("FrameAdded", (fact) =>
-                fact.parent === page)
+              yield* world.facts.when("FrameAdded", (fact) => fact.parent === page)
               const realm = yield* mainRealm(world, page)
               const loaded = yield* world.adapter.evaluate(realm, {
                 functionDeclaration:
@@ -1689,78 +1717,80 @@ export const conformance = (backend: Backend) =>
 
         // One page, two cross-site frames: a press in the first, which then detaches, and a press in the
         // second, which then navigates; after each, the release and the next click go to the page under the point
-        it.effect("continues frameless input after the pressed frame detaches or navigates", () =>
-          Effect.gen(function*() {
-            const world = yield* shared(backend)
-            const { page } = yield* world.newPage
-            const fixture = (origin: string, html: string) =>
-              `${origin}/fixture?html=${encodeURIComponent(html)}`
-            const child = (name: string) =>
-              `<body style="margin:0;height:100vh"><script>addEventListener('mousedown',()=>parent.postMessage('${name} down','*'));parent.postMessage('${name} loaded','*')</script></body>`
-            const frame = (id: string, top: number) =>
-              `<iframe id="${id}" src="${
-                fixture(world.site.crossSite, child(id))
-              }" style="position:absolute;left:100px;top:${top}px;width:200px;height:100px;border:0"></iframe>`
-            yield* gotoLoaded(
-              world,
-              page,
-              fixture(
-                world.site.origin,
-                `<body style="margin:0"><script>window.got=[];addEventListener('message',e=>got.push(e.data))</script><button style="position:absolute;left:10px;top:10px;width:50px;height:30px" onclick="window.clicked=true">parent</button>${
-                  frame("gone", 50)
-                }${frame("moved", 200)}</body>`
-              )
-            )
-            const message = (data: string) =>
-              evaluate(
+        it.effect(
+          "continues frameless input after the pressed frame detaches or navigates",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
+              const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+              const child = (name: string) =>
+                `<body style="margin:0;height:100vh"><script>addEventListener('mousedown',()=>parent.postMessage('${name} down','*'));parent.postMessage('${name} loaded','*')</script></body>`
+              const frame = (id: string, top: number) =>
+                `<iframe id="${id}" src="${
+                  fixture(world.site.crossSite, child(id))
+                }" style="position:absolute;left:100px;top:${top}px;width:200px;height:100px;border:0"></iframe>`
+              yield* gotoLoaded(
                 world,
                 page,
-                `() => got.includes('${data}') || new Promise(r=>addEventListener('message',e=>{if(e.data==='${data}')r(true)}))`
-              )
-            yield* message("gone loaded")
-            yield* message("moved loaded")
-            const none = { alt: false, control: false, meta: false, shift: false }
-            const send = (type: "move" | "down" | "up", x: number, y: number, buttons: number) =>
-              world.adapter.dispatchInput(page, [{
-                _tag: "Mouse",
-                type,
-                x,
-                y,
-                button: type === "move" ? "none" : "left",
-                clickCount: 1,
-                modifiers: none,
-                buttons
-              }])
-            const releaseAndClickParent = Effect.gen(function*() {
-              yield* send("move", 20, 20, 1)
-              yield* send("up", 20, 20, 0)
-              yield* send("down", 20, 20, 1)
-              yield* send("up", 20, 20, 0)
-              assert.isTrue(
-                yield* evaluate(
-                  world,
-                  page,
-                  "() => { const ok = window.clicked === true; window.clicked = false; return ok }"
+                fixture(
+                  world.site.origin,
+                  `<body style="margin:0"><script>window.got=[];addEventListener('message',e=>got.push(e.data))</script><button style="position:absolute;left:10px;top:10px;width:50px;height:30px" onclick="window.clicked=true">parent</button>${
+                    frame("gone", 50)
+                  }${frame("moved", 200)}</body>`
                 )
               )
-            })
-            // The pressed frame detaches
-            yield* send("move", 150, 80, 0)
-            yield* send("down", 150, 80, 1)
-            yield* message("gone down")
-            yield* evaluate(world, page, "() => { gone.remove(); return true }")
-            yield* world.facts.when("NavigableRemoved", (fact) =>
-              fact.navigable !== page)
-            yield* releaseAndClickParent
-            // The pressed frame navigates
-            yield* send("move", 150, 230, 0)
-            yield* send("down", 150, 230, 1)
-            yield* message("moved down")
-            const next = fixture(world.site.origin, `<script>parent.postMessage('navigated','*')</script>`)
-            yield* evaluate(world, page, `() => { moved.src = ${JSON.stringify(next)}; return true }`)
-            yield* message("navigated")
-            yield* releaseAndClickParent
-          }), timeout)
+              const message = (data: string) =>
+                evaluate(
+                  world,
+                  page,
+                  `() => got.includes('${data}') || new Promise(r=>addEventListener('message',e=>{if(e.data==='${data}')r(true)}))`
+                )
+              yield* message("gone loaded")
+              yield* message("moved loaded")
+              const none = { alt: false, control: false, meta: false, shift: false }
+              const send = (type: "move" | "down" | "up", x: number, y: number, buttons: number) =>
+                world.adapter.dispatchInput(page, [{
+                  _tag: "Mouse",
+                  type,
+                  x,
+                  y,
+                  button: type === "move" ? "none" : "left",
+                  clickCount: 1,
+                  modifiers: none,
+                  buttons
+                }])
+              const releaseAndClickParent = Effect.gen(function*() {
+                yield* send("move", 20, 20, 1)
+                yield* send("up", 20, 20, 0)
+                yield* send("down", 20, 20, 1)
+                yield* send("up", 20, 20, 0)
+                assert.isTrue(
+                  yield* evaluate(
+                    world,
+                    page,
+                    "() => { const ok = window.clicked === true; window.clicked = false; return ok }"
+                  )
+                )
+              })
+              // The pressed frame detaches
+              yield* send("move", 150, 80, 0)
+              yield* send("down", 150, 80, 1)
+              yield* message("gone down")
+              yield* evaluate(world, page, "() => { gone.remove(); return true }")
+              yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable !== page)
+              yield* releaseAndClickParent
+              // The pressed frame navigates
+              yield* send("move", 150, 230, 0)
+              yield* send("down", 150, 230, 1)
+              yield* message("moved down")
+              const next = fixture(world.site.origin, `<script>parent.postMessage('navigated','*')</script>`)
+              yield* evaluate(world, page, `() => { moved.src = ${JSON.stringify(next)}; return true }`)
+              yield* message("navigated")
+              yield* releaseAndClickParent
+            }),
+          timeout
+        )
 
         it.effect(
           "keeps a frameless release with the pressed cross-site frame in a shadow root but routes wheels by their point",
@@ -1768,8 +1798,7 @@ export const conformance = (backend: Backend) =>
             Effect.gen(function*() {
               const world = yield* shared(backend)
               const { page } = yield* world.newPage
-              const fixture = (origin: string, html: string) =>
-                `${origin}/fixture?html=${encodeURIComponent(html)}`
+              const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
               const child =
                 `<body style="margin:0;height:100vh"><script>addEventListener('mousedown', () => parent.postMessage('down', '*')); addEventListener('mouseup', () => parent.postMessage('up', '*')); addEventListener('wheel', (e) => { e.preventDefault(); parent.postMessage('child wheel', '*') }, { passive: false }); parent.postMessage('loaded', '*')</script></body>`
               yield* gotoLoaded(
@@ -1797,8 +1826,7 @@ export const conformance = (backend: Backend) =>
               })
               assert(loaded._tag === "Value" && json(loaded.value) === true)
               const none = { alt: false, control: false, meta: false, shift: false }
-              const send = (event: Adapter.InputEvent) =>
-                world.adapter.dispatchInput(page, [event])
+              const send = (event: Adapter.InputEvent) => world.adapter.dispatchInput(page, [event])
               yield* send({
                 _tag: "Mouse",
                 type: "move",
@@ -1871,8 +1899,7 @@ export const conformance = (backend: Backend) =>
             Effect.gen(function*() {
               const world = yield* shared(backend)
               const { page } = yield* world.newPage
-              const fixture = (origin: string, html: string) =>
-                `${origin}/fixture?html=${encodeURIComponent(html)}`
+              const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
               // The wrapper paints nothing of its own: a borderless frame that paints, under a transparent element
               // that takes the click. It says it has loaded, then holds its main thread for a second, so the input
               // request below starts before it is drawn
@@ -1964,11 +1991,14 @@ export const conformance = (backend: Backend) =>
             const world = yield* own(backend)
             const { context, page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/hello`)
-            yield* world.adapter.declare({ _tag: "UserContext", context }, {
-              _tag: "Intercept",
-              patterns: [`${world.site.origin}/json*`, `${world.site.origin}/headers*`],
-              phases: ["request"]
-            })
+            yield* world.adapter.declare(
+              { _tag: "UserContext", context },
+              {
+                _tag: "Intercept",
+                patterns: [`${world.site.origin}/json*`, `${world.site.origin}/headers*`],
+                phases: ["request"]
+              }
+            )
             const fulfilled = yield* evaluate(world, page, "() => fetch('/json').then((r) => r.text())").pipe(
               Effect.forkChild
             )
@@ -2008,195 +2038,206 @@ export const conformance = (backend: Backend) =>
             assert.deepInclude(headers as object, { "x-strider": "continued" })
           }), timeout)
 
-        it.effect("gives a paused request's body, a paused response's where it can, and asks about a challenge", () =>
-          Effect.gen(function*() {
-            const world = yield* own(backend)
-            const { context, page } = yield* world.newPage
-            const origin = world.site.origin
-            yield* goto(world, page, `${origin}/hello`)
-            const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
-            const decode = (bytes: Uint8Array) =>
-              new TextDecoder().decode(bytes)
-            // Every backend has the body as it was sent; a new body sends its own length
-            yield* Effect.scoped(Effect.gen(function*() {
-              yield* world.adapter.declare({ _tag: "UserContext", context }, {
-                _tag: "Intercept",
-                patterns: [`${origin}/echo*`],
-                phases: ["request"]
-              })
-              const posted = yield* evaluate(
-                world,
-                page,
-                "() => fetch('/echo', { method: 'POST', body: 'hello' }).then((r) => r.json()).then((j) => j.body)"
-              ).pipe(Effect.forkChild)
-              const opened = yield* world.facts.when(
-                "ObligationOpened",
-                (fact) =>
-                  fact.subject._tag === "PausedRequest" && fact.subject.request.url.endsWith("/echo")
-              )
-              const body = yield* world.adapter.pausedRequestBody(opened.obligation)
-              assert.strictEqual(Option.getOrUndefined(Option.map(body, decode)), "hello")
-              yield* world.adapter.resolve(opened.obligation, {
-                _tag: "Continue",
-                overrides: Option.some({ body: new TextEncoder().encode("a longer body") })
-              })
-              assert.strictEqual(yield* Fiber.join(posted), "a longer body")
-            }))
-            // A response's body at the response phase is CDP's alone
-            yield* Effect.scoped(Effect.gen(function*() {
-              yield* world.adapter.declare({ _tag: "UserContext", context }, {
-                _tag: "Intercept",
-                patterns: [`${origin}/json*`],
-                phases: ["response"]
-              })
-              const fetched = yield* evaluate(world, page, "() => fetch('/json').then((r) => r.text())").pipe(
-                Effect.forkChild
-              )
-              const opened = yield* world.facts.when(
-                "ObligationOpened",
-                (fact) => fact.subject._tag === "PausedRequest" && fact.subject.phase === "response"
-              )
-              const body = yield* Effect.exit(world.adapter.pausedResponseBody(opened.obligation))
-              if (capabilities.has("interception.responseBody")) {
-                assert(Exit.isSuccess(body), String(body))
-                assert.strictEqual(decode(body.value), `{"hello":"world"}`)
-              } else {
-                assert(Exit.isFailure(body))
-                assert.deepInclude((Cause.squash(body.cause) as Adapter.AdapterError).reason, {
-                  _tag: "Unsupported",
-                  capability: "interception.responseBody"
+        it.effect(
+          "gives a paused request's body, a paused response's where it can, and asks about a challenge",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* own(backend)
+              const { context, page } = yield* world.newPage
+              const origin = world.site.origin
+              yield* goto(world, page, `${origin}/hello`)
+              const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
+              const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes)
+              // Every backend has the body as it was sent; a new body sends its own length
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* world.adapter.declare(
+                  { _tag: "UserContext", context },
+                  { _tag: "Intercept", patterns: [`${origin}/echo*`], phases: ["request"] }
+                )
+                const posted = yield* evaluate(
+                  world,
+                  page,
+                  "() => fetch('/echo', { method: 'POST', body: 'hello' }).then((r) => r.json()).then((j) => j.body)"
+                ).pipe(Effect.forkChild)
+                const opened = yield* world.facts.when(
+                  "ObligationOpened",
+                  (fact) => fact.subject._tag === "PausedRequest" && fact.subject.request.url.endsWith("/echo")
+                )
+                const body = yield* world.adapter.pausedRequestBody(opened.obligation)
+                assert.strictEqual(Option.getOrUndefined(Option.map(body, decode)), "hello")
+                yield* world.adapter.resolve(opened.obligation, {
+                  _tag: "Continue",
+                  overrides: Option.some({ body: new TextEncoder().encode("a longer body") })
                 })
-              }
-              yield* world.adapter.resolve(opened.obligation, { _tag: "Continue", overrides: Option.none() })
-              assert.strictEqual(yield* Fiber.join(fetched), `{"hello":"world"}`)
-            }))
-            if (!capabilities.has("interception.auth")) {
-              return
-            }
-            // A challenge is asked about, once the request it came for is intercepted as it starts
-            yield* Effect.scoped(Effect.gen(function*() {
-              yield* world.adapter.declare({ _tag: "UserContext", context }, {
-                _tag: "Intercept",
-                patterns: [`${origin}/auth*`],
-                phases: ["auth"]
-              })
-              const navigating = yield* world.adapter.navigate(page, `${origin}/auth`, {
-                referrer: Option.none(),
-                referrerPolicy: Option.none()
-              })
-                .pipe(
+                assert.strictEqual(yield* Fiber.join(posted), "a longer body")
+              }))
+              // A response's body at the response phase is CDP's alone
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* world.adapter.declare(
+                  { _tag: "UserContext", context },
+                  { _tag: "Intercept", patterns: [`${origin}/json*`], phases: ["response"] }
+                )
+                const fetched = yield* evaluate(world, page, "() => fetch('/json').then((r) => r.text())").pipe(
                   Effect.forkChild
                 )
-              const opened = yield* world.facts.when(
-                "ObligationOpened",
-                (fact) => fact.subject._tag === "PausedRequest" && fact.subject.phase === "auth"
-              )
-              assert(opened.subject._tag === "PausedRequest")
-              assert.strictEqual(Option.getOrThrow(opened.subject.challenge).realm, "strider")
-              yield* world.adapter.resolve(opened.obligation, {
-                _tag: "ProvideCredentials",
-                username: "strider",
-                password: "secret"
-              })
-              const navigation = yield* Fiber.join(navigating)
-              const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
-              assert(ended.outcome._tag === "Committed", `outcome ${ended.outcome._tag}`)
-              yield* loaded(world, ended.outcome.document)
-              assert.strictEqual(yield* evaluate(world, page, "() => document.body.innerText"), "signed in")
-            }))
-          }), timeout)
-
-        it.effect("ends a navigation a route fails, and refuses what the backend can't do", () =>
-          Effect.gen(function*() {
-            const world = yield* own(backend)
-            const { context, page } = yield* world.newPage
-            const origin = world.site.origin
-            const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
-            // A navigation whose request is failed, or aborted where the backend can, still ends
-            yield* Effect.scoped(Effect.gen(function*() {
-              yield* world.adapter.declare({ _tag: "UserContext", context }, {
-                _tag: "Intercept",
-                patterns: [`${origin}/blocked*`],
-                phases: ["request"]
-              })
-              const navigating = yield* world.adapter.navigate(page, `${origin}/blocked`, {
-                referrer: Option.none(),
-                referrerPolicy: Option.none()
-              })
-                .pipe(
-                  Effect.forkChild
+                const opened = yield* world.facts.when(
+                  "ObligationOpened",
+                  (fact) => fact.subject._tag === "PausedRequest" && fact.subject.phase === "response"
                 )
-              const opened = yield* world.facts.when(
-                "ObligationOpened",
-                (fact) =>
-                  fact.subject._tag === "PausedRequest" && fact.subject.request.url.endsWith("/blocked")
-              )
-              const reason = capabilities.has("interception.abortReason") ? "aborted" : "failed"
-              yield* world.adapter.resolve(opened.obligation, { _tag: "Fail", error: reason })
-              const navigation = yield* Fiber.join(navigating)
-              const ended = yield* world.facts.when("NavigationEnded", (fact) =>
-                fact.navigation === navigation)
-              assert.strictEqual(ended.outcome._tag, "Failed")
-            }))
-            // Each override a backend can't apply is refused under the capability that says so, never ignored
-            const overrides: ReadonlyArray<readonly [string, Adapter.Override]> = [
-              ["emulation.touch", { _tag: "Touch", enabled: true, maxTouchPoints: 5 }],
-              ["emulation.viewport.mobile", {
-                _tag: "Viewport",
-                width: 400,
-                height: 700,
-                deviceScaleFactor: 2,
-                mobile: true
-              }],
-              ["emulation.geolocation.unavailable", { _tag: "Geolocation", position: Option.none() }],
-              ["emulation.network.throttling", { _tag: "NetworkConditions", download: 1e6, upload: 1e6, latency: 10 }],
-              ["emulation.cpuSlowdown", { _tag: "CpuThrottling", rate: 2 }]
-            ]
-            for (const [capability, override] of overrides) {
-              const declared = yield* Effect.exit(Effect.scoped(
-                world.adapter.declare({ _tag: "UserContext", context }, { _tag: "Override", override })
-              ))
-              const entry = capabilities.entries.find((each) => each.name === capability)
-              assert.isDefined(entry, capability)
-              if (entry.status === "unsupported") {
-                assert(Exit.isFailure(declared), capability)
-                assert.deepInclude((Cause.squash(declared.cause) as Adapter.AdapterError).reason, {
-                  _tag: "Unsupported",
-                  capability
-                })
-              } else {
-                assert(Exit.isSuccess(declared), `${capability}: ${String(declared)}`)
+                const body = yield* Effect.exit(world.adapter.pausedResponseBody(opened.obligation))
+                if (capabilities.has("interception.responseBody")) {
+                  assert(Exit.isSuccess(body), String(body))
+                  assert.strictEqual(decode(body.value), `{"hello":"world"}`)
+                } else {
+                  assert(Exit.isFailure(body))
+                  assert.deepInclude((Cause.squash(body.cause) as Adapter.AdapterError).reason, {
+                    _tag: "Unsupported",
+                    capability: "interception.responseBody"
+                  })
+                }
+                yield* world.adapter.resolve(opened.obligation, { _tag: "Continue", overrides: Option.none() })
+                assert.strictEqual(yield* Fiber.join(fetched), `{"hello":"world"}`)
+              }))
+              if (!capabilities.has("interception.auth")) {
+                return
               }
-            }
-          }), timeout)
+              // A challenge is asked about, once the request it came for is intercepted as it starts
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* world.adapter.declare(
+                  { _tag: "UserContext", context },
+                  { _tag: "Intercept", patterns: [`${origin}/auth*`], phases: ["auth"] }
+                )
+                const navigating = yield* world.adapter.navigate(page, `${origin}/auth`, {
+                  referrer: Option.none(),
+                  referrerPolicy: Option.none()
+                })
+                  .pipe(
+                    Effect.forkChild
+                  )
+                const opened = yield* world.facts.when(
+                  "ObligationOpened",
+                  (fact) => fact.subject._tag === "PausedRequest" && fact.subject.phase === "auth"
+                )
+                assert(opened.subject._tag === "PausedRequest")
+                assert.strictEqual(Option.getOrThrow(opened.subject.challenge).realm, "strider")
+                yield* world.adapter.resolve(opened.obligation, {
+                  _tag: "ProvideCredentials",
+                  username: "strider",
+                  password: "secret"
+                })
+                const navigation = yield* Fiber.join(navigating)
+                const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
+                assert(ended.outcome._tag === "Committed", `outcome ${ended.outcome._tag}`)
+                yield* loaded(world, ended.outcome.document)
+                assert.strictEqual(yield* evaluate(world, page, "() => document.body.innerText"), "signed in")
+              }))
+            }),
+          timeout
+        )
 
-        it.effect("runs an init script only after what it comes after ran, and reports one that throws", () =>
-          Effect.gen(function*() {
-            const world = yield* own(backend)
-            const { context, page } = yield* world.newPage
-            const script = (source: string, after: ReadonlyArray<Adapter.RegistrationId> = []) =>
-              world.adapter.declare({ _tag: "UserContext", context }, {
-                _tag: "InitScript",
-                source,
-                world: { _tag: "Main" },
-                phase: "user",
-                workers: false,
-                timing: "beforeAuthorScript",
-                after
-              })
-            const helper = yield* script("window.order = ['helper']")
-            const broken = yield* script("throw new Error('init threw')")
-            yield* script("window.order.push('after helper')", [helper])
-            yield* script("window.order.push('after broken')", [broken])
-            yield* goto(world, page, `${world.site.origin}/hello`)
-            assert.deepStrictEqual(yield* evaluate(world, page, "() => window.order"), ["helper", "after helper"])
-            const thrown = yield* world.facts.when(
-              "UncaughtException",
-              (fact) =>
-                fact.exception.message === "init threw"
-            )
-            assert.strictEqual(thrown.exception.name, "Error")
-          }), timeout)
+        it.effect(
+          "ends a navigation a route fails, and refuses what the backend can't do",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* own(backend)
+              const { context, page } = yield* world.newPage
+              const origin = world.site.origin
+              const capabilities = yield* SubscriptionRef.get(world.adapter.capabilities)
+              // A navigation whose request is failed, or aborted where the backend can, still ends
+              yield* Effect.scoped(Effect.gen(function*() {
+                yield* world.adapter.declare(
+                  { _tag: "UserContext", context },
+                  { _tag: "Intercept", patterns: [`${origin}/blocked*`], phases: ["request"] }
+                )
+                const navigating = yield* world.adapter.navigate(page, `${origin}/blocked`, {
+                  referrer: Option.none(),
+                  referrerPolicy: Option.none()
+                })
+                  .pipe(
+                    Effect.forkChild
+                  )
+                const opened = yield* world.facts.when(
+                  "ObligationOpened",
+                  (fact) => fact.subject._tag === "PausedRequest" && fact.subject.request.url.endsWith("/blocked")
+                )
+                const reason = capabilities.has("interception.abortReason") ? "aborted" : "failed"
+                yield* world.adapter.resolve(opened.obligation, { _tag: "Fail", error: reason })
+                const navigation = yield* Fiber.join(navigating)
+                const ended = yield* world.facts.when("NavigationEnded", (fact) => fact.navigation === navigation)
+                assert.strictEqual(ended.outcome._tag, "Failed")
+              }))
+              // Each override a backend can't apply is refused under the capability that says so, never ignored
+              const overrides: ReadonlyArray<readonly [string, Adapter.Override]> = [
+                ["emulation.touch", { _tag: "Touch", enabled: true, maxTouchPoints: 5 }],
+                ["emulation.viewport.mobile", {
+                  _tag: "Viewport",
+                  width: 400,
+                  height: 700,
+                  deviceScaleFactor: 2,
+                  mobile: true
+                }],
+                ["emulation.geolocation.unavailable", { _tag: "Geolocation", position: Option.none() }],
+                ["emulation.network.throttling", {
+                  _tag: "NetworkConditions",
+                  download: 1e6,
+                  upload: 1e6,
+                  latency: 10
+                }],
+                ["emulation.cpuSlowdown", { _tag: "CpuThrottling", rate: 2 }]
+              ]
+              for (const [capability, override] of overrides) {
+                const declared = yield* Effect.exit(Effect.scoped(
+                  world.adapter.declare({ _tag: "UserContext", context }, { _tag: "Override", override })
+                ))
+                const entry = capabilities.entries.find((each) => each.name === capability)
+                assert.isDefined(entry, capability)
+                if (entry.status === "unsupported") {
+                  assert(Exit.isFailure(declared), capability)
+                  assert.deepInclude((Cause.squash(declared.cause) as Adapter.AdapterError).reason, {
+                    _tag: "Unsupported",
+                    capability
+                  })
+                } else {
+                  assert(Exit.isSuccess(declared), `${capability}: ${String(declared)}`)
+                }
+              }
+            }),
+          timeout
+        )
+
+        it.effect(
+          "runs an init script only after what it comes after ran, and reports one that throws",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* own(backend)
+              const { context, page } = yield* world.newPage
+              const script = (source: string, after: ReadonlyArray<Adapter.RegistrationId> = []) =>
+                world.adapter.declare(
+                  { _tag: "UserContext", context },
+                  {
+                    _tag: "InitScript",
+                    source,
+                    world: { _tag: "Main" },
+                    phase: "user",
+                    workers: false,
+                    timing: "beforeAuthorScript",
+                    after
+                  }
+                )
+              const helper = yield* script("window.order = ['helper']")
+              const broken = yield* script("throw new Error('init threw')")
+              yield* script("window.order.push('after helper')", [helper])
+              yield* script("window.order.push('after broken')", [broken])
+              yield* goto(world, page, `${world.site.origin}/hello`)
+              assert.deepStrictEqual(yield* evaluate(world, page, "() => window.order"), ["helper", "after helper"])
+              const thrown = yield* world.facts.when(
+                "UncaughtException",
+                (fact) => fact.exception.message === "init threw"
+              )
+              assert.strictEqual(thrown.exception.name, "Error")
+            }),
+          timeout
+        )
 
         it.effect("restores the viewport when released immediately after applying it", () =>
           Effect.gen(function*() {
@@ -2230,10 +2271,8 @@ export const conformance = (backend: Backend) =>
               const declared = yield* world.adapter.declare(where, { _tag: "Override", override }).pipe(
                 Effect.as(true),
                 Effect.catchIf(
-                  (error) =>
-                    error.reason._tag === "Unsupported",
-                  () =>
-                    Effect.succeed(false)
+                  (error) => error.reason._tag === "Unsupported",
+                  () => Effect.succeed(false)
                 )
               )
               if (declared) {
@@ -2289,8 +2328,7 @@ export const conformance = (backend: Backend) =>
             const { page } = yield* world.newPage
             const before = Date.now()
             yield* goto(world, page, `${world.site.origin}/console`)
-            const hello = yield* world.facts.when("ConsoleMessage", (fact) =>
-              fact.message.text === "hello 42")
+            const hello = yield* world.facts.when("ConsoleMessage", (fact) => fact.message.text === "hello 42")
             // The browser's wall-clock time when it logged the message, which runs on this machine's clock
             assert.isAtLeast(DateTime.toEpochMillis(hello.message.timestamp), before)
             assert.isAtMost(DateTime.toEpochMillis(hello.message.timestamp), Date.now())
@@ -2315,8 +2353,10 @@ export const conformance = (backend: Backend) =>
               `() => { for (let i = 0; i < 2; i++) { console.log("again"); const end = Date.now() + 5; while (Date.now() < end); } }`
             )
             const first = yield* world.facts.when("ConsoleMessage", (fact) => fact.message.text === "again")
-            const second = yield* world.facts.when("ConsoleMessage", (fact) =>
-              fact.message.text === "again" && fact !== first)
+            const second = yield* world.facts.when(
+              "ConsoleMessage",
+              (fact) => fact.message.text === "again" && fact !== first
+            )
             assert.isAbove(
               DateTime.toEpochMillis(second.message.timestamp),
               DateTime.toEpochMillis(first.message.timestamp)
@@ -2355,35 +2395,36 @@ export const conformance = (backend: Backend) =>
             assert.strictEqual(texts, "worker {a: 1}")
           }), timeout)
 
-        it.effect("keeps console Error message lines and removes frames with parenthesized source URLs", () =>
-          Effect.gen(function*() {
-            const world = yield* shared(backend)
-            const { page } = yield* world.newPage
-            yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
-            yield* evaluate(
-              world,
-              page,
-              `() => {
+        it.effect(
+          "keeps console Error message lines and removes frames with parenthesized source URLs",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* shared(backend)
+              const { page } = yield* world.newPage
+              yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
+              yield* evaluate(
+                world,
+                page,
+                `() => {
                 console.log(new Error("boom\\n    at message text"))
                 console.log(new Error("boom\\n    at see native"))
                 console.log([new Error("boom\\n…")])
                 console.log(new Function('return new Error("boom")\\n//# sourceURL=https://example.test/a(b).js')())
               }`
-            )
-            yield* world.facts.when("ConsoleMessage", () =>
-              world.facts.all("ConsoleMessage").length >= 4)
-            assert.deepStrictEqual(
-              world.facts.all("ConsoleMessage").map((fact) =>
-                fact.message.text
-              ),
-              [
-                "Error: boom\n    at message text",
-                "Error: boom\n    at see native",
-                world.adapter.info.protocol === "bidi" ? "[Error]" : "[Error: boom\n…]",
-                "Error: boom"
-              ]
-            )
-          }), timeout)
+              )
+              yield* world.facts.when("ConsoleMessage", () => world.facts.all("ConsoleMessage").length >= 4)
+              assert.deepStrictEqual(
+                world.facts.all("ConsoleMessage").map((fact) => fact.message.text),
+                [
+                  "Error: boom\n    at message text",
+                  "Error: boom\n    at see native",
+                  world.adapter.info.protocol === "bidi" ? "[Error]" : "[Error: boom\n…]",
+                  "Error: boom"
+                ]
+              )
+            }),
+          timeout
+        )
 
         it.effect("captures overridden viewports and full pages beyond the native view", () =>
           Effect.gen(function*() {
@@ -2401,10 +2442,13 @@ export const conformance = (backend: Backend) =>
             )
             for (const [width, height] of [[640, 480], [1000, 700]] as const) {
               yield* Effect.scoped(Effect.gen(function*() {
-                yield* world.adapter.declare({ _tag: "Page", page }, {
-                  _tag: "Override",
-                  override: { _tag: "Viewport", width, height, deviceScaleFactor: 1, mobile: false }
-                })
+                yield* world.adapter.declare(
+                  { _tag: "Page", page },
+                  {
+                    _tag: "Override",
+                    override: { _tag: "Viewport", width, height, deviceScaleFactor: 1, mobile: false }
+                  }
+                )
                 for (const fullPage of [false, true]) {
                   const png = yield* world.adapter.screenshot(page, {
                     format: "png",
@@ -2466,16 +2510,17 @@ export const conformance = (backend: Backend) =>
               const key = `${width}x${height}`
               seen[key] = []
               yield* Effect.scoped(Effect.gen(function*() {
-                yield* world.adapter.declare({ _tag: "Page", page }, {
-                  _tag: "Override",
-                  override: { _tag: "Viewport", width, height, deviceScaleFactor: 1, mobile: false }
-                })
+                yield* world.adapter.declare(
+                  { _tag: "Page", page },
+                  {
+                    _tag: "Override",
+                    override: { _tag: "Viewport", width, height, deviceScaleFactor: 1, mobile: false }
+                  }
+                )
                 const frames = yield* world.adapter.screencast(page)
                 yield* frames.pipe(
                   Stream.take(6),
-                  Stream.runForEach((frame) =>
-                    Effect.sync(() => seen[key]!.push([frame.width, frame.height]))
-                  ),
+                  Stream.runForEach((frame) => Effect.sync(() => seen[key]!.push([frame.width, frame.height]))),
                   Effect.timeout("3 seconds"),
                   Effect.ignore
                 )
@@ -2485,15 +2530,17 @@ export const conformance = (backend: Backend) =>
           }), timeout)
 
         for (const scrolled of [false, true]) {
-          it.effect(`keeps wrapped text layout in viewport clips (${scrolled ? "scrolled" : "initial"})`, () =>
-            Effect.gen(function*() {
-              const world = yield* shared(backend)
-              const { page } = yield* world.newPage
-              yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
-              const clip = (yield* evaluate(
-                world,
-                page,
-                `() => {
+          it.effect(
+            `keeps wrapped text layout in viewport clips (${scrolled ? "scrolled" : "initial"})`,
+            () =>
+              Effect.gen(function*() {
+                const world = yield* shared(backend)
+                const { page } = yield* world.newPage
+                yield* gotoLoaded(world, page, `${world.site.origin}/hello`)
+                const clip = (yield* evaluate(
+                  world,
+                  page,
+                  `() => {
                 document.documentElement.style.cssText = 'overflow-y:scroll';
                 document.body.style.cssText = 'margin:0;padding:40px 50px;height:3000px;box-sizing:border-box;background:white';
                 document.body.innerHTML = '<div id="wrapped" style="font:20px/24px monospace;height:120px;overflow:hidden;margin-top:${
@@ -2503,22 +2550,22 @@ export const conformance = (backend: Backend) =>
                 const r = document.querySelector('#wrapped').getBoundingClientRect();
                 return { x:r.x+scrollX, y:r.y+scrollY, width:r.width, height:r.height, scrollX, scrollY };
               }`
-              )) as { x: number; y: number; width: number; height: number; scrollX: number; scrollY: number }
-              const { scrollX, scrollY, ...region } = clip
-              const options = {
-                format: "png" as const,
-                quality: Option.none(),
-                fullPage: false,
-                scale: "device" as const,
-                omitBackground: false,
-                clipScale: 1
-              }
-              const viewport = yield* world.adapter.screenshot(page, { ...options, clip: Option.none() })
-              const clipped = yield* world.adapter.screenshot(page, { ...options, clip: Option.some(region) })
-              const difference = yield* evaluate(
-                world,
-                page,
-                `async () => {
+                )) as { x: number; y: number; width: number; height: number; scrollX: number; scrollY: number }
+                const { scrollX, scrollY, ...region } = clip
+                const options = {
+                  format: "png" as const,
+                  quality: Option.none(),
+                  fullPage: false,
+                  scale: "device" as const,
+                  omitBackground: false,
+                  clipScale: 1
+                }
+                const viewport = yield* world.adapter.screenshot(page, { ...options, clip: Option.none() })
+                const clipped = yield* world.adapter.screenshot(page, { ...options, clip: Option.some(region) })
+                const difference = yield* evaluate(
+                  world,
+                  page,
+                  `async () => {
                 const load = async (data) => { const image = new Image(); image.src = 'data:image/png;base64,' + data; await image.decode(); return image; };
                 const viewport = await load('${Buffer.from(viewport).toString("base64")}');
                 const clipped = await load('${Buffer.from(clipped).toString("base64")}');
@@ -2532,9 +2579,11 @@ export const conformance = (backend: Backend) =>
                 let different = 0; for(let i=0;i<actual.length;i++) if(actual[i]!==expected[i]) different++;
                 return { different, width:clipped.width, height:clipped.height };
               }`
-              )
-              assert.deepStrictEqual(difference, { different: 0, width: clip.width, height: clip.height })
-            }), timeout)
+                )
+                assert.deepStrictEqual(difference, { different: 0, width: clip.width, height: clip.height })
+              }),
+            timeout
+          )
         }
 
         it.effect("captures distinct partly and wholly offscreen markers", () =>
@@ -2589,11 +2638,10 @@ export const conformance = (backend: Backend) =>
           Effect.gen(function*() {
             const world = yield* shared(backend)
             const { page } = yield* world.newPage
-            yield* world.adapter.declare({ _tag: "Page", page }, {
-              _tag: "BodyCollection",
-              bodies: ["response"],
-              maxBytes: 1024 * 1024
-            })
+            yield* world.adapter.declare(
+              { _tag: "Page", page },
+              { _tag: "BodyCollection", bodies: ["response"], maxBytes: 1024 * 1024 }
+            )
             const { outcome } = yield* goto(world, page, `${world.site.origin}/json`)
             assert(outcome._tag === "Committed")
             const body = yield* world.adapter.responseBody(Option.getOrThrow(outcome.response))
@@ -2640,9 +2688,7 @@ export const conformance = (backend: Backend) =>
             const { context, page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/cookie`)
             const cookies = yield* world.adapter.cookies(context)
-            const flavor = cookies.find((cookie) =>
-              cookie.name === "flavor"
-            )
+            const flavor = cookies.find((cookie) => cookie.name === "flavor")
             assert.isDefined(flavor)
             assert.strictEqual(Redacted.value(flavor.value), "oat")
             yield* world.adapter.setCookies(context, [{
@@ -2691,8 +2737,7 @@ export const conformance = (backend: Backend) =>
             yield* declared
             yield* gotoLoaded(world, page, `${world.site.origin}/form`)
             yield* evaluate(world, page, "() => document.querySelector('#f').click()", true)
-            const opened = yield* world.facts.when("ObligationOpened", (fact) =>
-              fact.subject._tag === "FileChooser")
+            const opened = yield* world.facts.when("ObligationOpened", (fact) => fact.subject._tag === "FileChooser")
             assert(opened.subject._tag === "FileChooser")
             assert.isTrue(opened.subject.multiple)
             yield* world.adapter.resolve(opened.obligation, { _tag: "SetFiles", files: [import.meta.filename] })
@@ -2704,8 +2749,10 @@ export const conformance = (backend: Backend) =>
             // The existing path is a prefix of the missing one; the refusal must name the missing file.
             const missing = `${import.meta.filename}.missing.txt`
             yield* evaluate(world, page, "() => document.querySelector('#f').click()", true)
-            const again = yield* world.facts.when("ObligationOpened", (fact) =>
-              fact.subject._tag === "FileChooser" && fact.obligation !== opened.obligation)
+            const again = yield* world.facts.when(
+              "ObligationOpened",
+              (fact) => fact.subject._tag === "FileChooser" && fact.obligation !== opened.obligation
+            )
             const set = yield* Effect.exit(
               world.adapter.resolve(again.obligation, { _tag: "SetFiles", files: [import.meta.filename, missing] })
             )
@@ -2713,8 +2760,7 @@ export const conformance = (backend: Backend) =>
               const error = Cause.squash(set.cause) as { readonly reason?: unknown }
               assert.deepInclude(error.reason, { _tag: "FileUnreadable", path: missing })
               yield* world.adapter.resolve(again.obligation, { _tag: "Cancel" })
-              const ended = yield* world.facts.when("ObligationEnded", (fact) =>
-                fact.obligation === again.obligation)
+              const ended = yield* world.facts.when("ObligationEnded", (fact) => fact.obligation === again.obligation)
               assert.strictEqual(ended.reason, "resolved")
             } else {
               // Stock WebKit appends to a multiple input's files rather than replacing them
@@ -2731,10 +2777,10 @@ export const conformance = (backend: Backend) =>
             const { context, page } = yield* world.newPage
             const directory = (yield* Effect.promise(() => import("node:os"))).tmpdir() +
               `/strider-downloads-${process.pid}`
-            const declared = world.adapter.declare({ _tag: "UserContext", context }, {
-              _tag: "Downloads",
-              behavior: { _tag: "Allow", directory }
-            })
+            const declared = world.adapter.declare(
+              { _tag: "UserContext", context },
+              { _tag: "Downloads", behavior: { _tag: "Allow", directory } }
+            )
             if (!(yield* supports(world, "downloads"))) {
               const error = yield* Effect.flip(declared)
               assert.deepInclude(error.reason, { _tag: "Unsupported", capability: "downloads" })
@@ -2796,8 +2842,11 @@ export const conformance = (backend: Backend) =>
             assert.deepStrictEqual(frames.map((fact) => fact.frame.payload._tag), ["Text", "Text"])
           }), timeout)
 
-        it.effect("cancels a download in progress, where the protocol can", () =>
-          Effect.flatMap(own(backend), cancelsDownload), timeout)
+        it.effect(
+          "cancels a download in progress, where the protocol can",
+          () => Effect.flatMap(own(backend), cancelsDownload),
+          timeout
+        )
 
         it.effect("closes pages and removes contexts, with the reason", () =>
           Effect.gen(function*() {
@@ -2805,16 +2854,13 @@ export const conformance = (backend: Backend) =>
             const { context, page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/hello`)
             yield* world.adapter.closePage(page, { runBeforeUnload: false })
-            const removed = yield* world.facts.when("NavigableRemoved", (fact) =>
-              fact.navigable === page)
+            const removed = yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable === page)
             assert.deepStrictEqual(removed.reason, new Target.PageClosed({ by: "command" }))
             const second = yield* world.adapter.createPage(context)
             yield* world.adapter.removeUserContext(context)
-            const gone = yield* world.facts.when("NavigableRemoved", (fact) =>
-              fact.navigable === second)
+            const gone = yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable === second)
             assert.deepStrictEqual(gone.reason, new Target.PageClosed({ by: "userContextRemoved" }))
-            yield* world.facts.when("UserContextRemoved", (fact) =>
-              fact.context === context)
+            yield* world.facts.when("UserContextRemoved", (fact) => fact.context === context)
           }), timeout)
 
         it.effect("asks before closing a page with a beforeunload handler, when told to", () =>
@@ -2837,24 +2883,26 @@ export const conformance = (backend: Backend) =>
             assert.strictEqual(yield* evaluate(world, page, "() => document.title"), "beforeunload")
           }), timeout)
 
-        it.effect("reports a close whose beforeunload prompt was accepted as the command's", () =>
-          Effect.gen(function*() {
-            const world = yield* own(backend)
-            if (!(yield* supports(world, "close.runBeforeUnload"))) {
-              return
-            }
-            const { page } = yield* world.newPage
-            yield* gotoLoaded(world, page, `${world.site.origin}/beforeunload`)
-            yield* activate(world, page)
-            yield* world.adapter.closePage(page, { runBeforeUnload: true })
-            const opened = yield* world.facts.when("ObligationOpened", (fact) =>
-              fact.subject._tag === "Prompt")
-            assert.deepInclude(opened.subject, { kind: "beforeunload" })
-            yield* world.adapter.resolve(opened.obligation, { _tag: "Accept", promptText: Option.none() })
-            const removed = yield* world.facts.when("NavigableRemoved", (fact) =>
-              fact.navigable === page)
-            assert.deepStrictEqual(removed.reason, new Target.PageClosed({ by: "command" }))
-          }), timeout)
+        it.effect(
+          "reports a close whose beforeunload prompt was accepted as the command's",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* own(backend)
+              if (!(yield* supports(world, "close.runBeforeUnload"))) {
+                return
+              }
+              const { page } = yield* world.newPage
+              yield* gotoLoaded(world, page, `${world.site.origin}/beforeunload`)
+              yield* activate(world, page)
+              yield* world.adapter.closePage(page, { runBeforeUnload: true })
+              const opened = yield* world.facts.when("ObligationOpened", (fact) => fact.subject._tag === "Prompt")
+              assert.deepInclude(opened.subject, { kind: "beforeunload" })
+              yield* world.adapter.resolve(opened.obligation, { _tag: "Accept", promptText: Option.none() })
+              const removed = yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable === page)
+              assert.deepStrictEqual(removed.reason, new Target.PageClosed({ by: "command" }))
+            }),
+          timeout
+        )
 
         it.effect("reports context removal during a beforeunload close as the context's", () =>
           Effect.gen(function*() {
@@ -2866,77 +2914,78 @@ export const conformance = (backend: Backend) =>
             yield* gotoLoaded(world, page, `${world.site.origin}/beforeunload`)
             yield* activate(world, page)
             yield* world.adapter.closePage(page, { runBeforeUnload: true })
-            const opened = yield* world.facts.when("ObligationOpened", (fact) =>
-              fact.subject._tag === "Prompt")
+            const opened = yield* world.facts.when("ObligationOpened", (fact) => fact.subject._tag === "Prompt")
             assert.deepInclude(opened.subject, { kind: "beforeunload" })
             yield* world.adapter.removeUserContext(context)
-            const removed = yield* world.facts.when("NavigableRemoved", (fact) =>
-              fact.navigable === page)
+            const removed = yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable === page)
             assert.deepStrictEqual(removed.reason, new Target.PageClosed({ by: "userContextRemoved" }))
           }), timeout)
 
-        it.effect("reports a close that ran beforeunload on a page without a listener as the command's", () =>
-          Effect.gen(function*() {
-            const world = yield* own(backend)
-            if (!(yield* supports(world, "close.runBeforeUnload"))) {
-              return
-            }
-            const { page } = yield* world.newPage
-            yield* goto(world, page, `${world.site.origin}/hello`)
-            yield* world.adapter.closePage(page, { runBeforeUnload: true })
-            const removed = yield* world.facts.when("NavigableRemoved", (fact) =>
-              fact.navigable === page)
-            assert.deepStrictEqual(removed.reason, new Target.PageClosed({ by: "command" }))
-          }), timeout)
+        it.effect(
+          "reports a close that ran beforeunload on a page without a listener as the command's",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* own(backend)
+              if (!(yield* supports(world, "close.runBeforeUnload"))) {
+                return
+              }
+              const { page } = yield* world.newPage
+              yield* goto(world, page, `${world.site.origin}/hello`)
+              yield* world.adapter.closePage(page, { runBeforeUnload: true })
+              const removed = yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable === page)
+              assert.deepStrictEqual(removed.reason, new Target.PageClosed({ by: "command" }))
+            }),
+          timeout
+        )
 
-        it.effect("reports the page's own close, after a dismissed beforeunload prompt, as the script's", () =>
-          Effect.gen(function*() {
-            const world = yield* own(backend)
-            if (!(yield* supports(world, "close.runBeforeUnload"))) {
-              return
-            }
-            // A script may close only a page a script opened, so the page is a popup
-            const { page: opener } = yield* world.newPage
-            yield* goto(world, opener, `${world.site.origin}/hello`)
-            yield* evaluate(world, opener, `() => { window.open("/beforeunload") }`, true)
-            const { page } = yield* world.facts.when("PageAdded", (fact) =>
-              fact.origin._tag === "Opened")
-            const committed = yield* world.facts.when("DocumentCommitted", (fact) =>
-              fact.navigable === page && fact.url.endsWith("/beforeunload"))
-            yield* world.facts.when("PageReady", (fact) =>
-              fact.page === page)
-            yield* loaded(world, committed.document)
-            yield* activate(world, page)
-            yield* world.adapter.closePage(page, { runBeforeUnload: true })
-            const opened = yield* world.facts.when("ObligationOpened", (fact) =>
-              fact.subject._tag === "Prompt")
-            yield* world.adapter.resolve(opened.obligation, { _tag: "Dismiss" })
-            yield* world.facts.when("PromptClosed")
-            assert.strictEqual(yield* evaluate(world, page, "() => document.title"), "beforeunload")
-            // The page closes itself, with its listener gone so nothing asks again
-            yield* evaluate(
-              world,
-              page,
-              `() => { removeEventListener("beforeunload", window.stay); setTimeout(() => window.close(), 0) }`
-            )
-            const removed = yield* world.facts.when("NavigableRemoved", (fact) =>
-              fact.navigable === page)
-            assert.deepStrictEqual(removed.reason, new Target.PageClosed({ by: "script" }))
-          }), timeout)
+        it.effect(
+          "reports the page's own close, after a dismissed beforeunload prompt, as the script's",
+          () =>
+            Effect.gen(function*() {
+              const world = yield* own(backend)
+              if (!(yield* supports(world, "close.runBeforeUnload"))) {
+                return
+              }
+              // A script may close only a page a script opened, so the page is a popup
+              const { page: opener } = yield* world.newPage
+              yield* goto(world, opener, `${world.site.origin}/hello`)
+              yield* evaluate(world, opener, `() => { window.open("/beforeunload") }`, true)
+              const { page } = yield* world.facts.when("PageAdded", (fact) => fact.origin._tag === "Opened")
+              const committed = yield* world.facts.when(
+                "DocumentCommitted",
+                (fact) => fact.navigable === page && fact.url.endsWith("/beforeunload")
+              )
+              yield* world.facts.when("PageReady", (fact) => fact.page === page)
+              yield* loaded(world, committed.document)
+              yield* activate(world, page)
+              yield* world.adapter.closePage(page, { runBeforeUnload: true })
+              const opened = yield* world.facts.when("ObligationOpened", (fact) => fact.subject._tag === "Prompt")
+              yield* world.adapter.resolve(opened.obligation, { _tag: "Dismiss" })
+              yield* world.facts.when("PromptClosed")
+              assert.strictEqual(yield* evaluate(world, page, "() => document.title"), "beforeunload")
+              // The page closes itself, with its listener gone so nothing asks again
+              yield* evaluate(
+                world,
+                page,
+                `() => { removeEventListener("beforeunload", window.stay); setTimeout(() => window.close(), 0) }`
+              )
+              const removed = yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable === page)
+              assert.deepStrictEqual(removed.reason, new Target.PageClosed({ by: "script" }))
+            }),
+          timeout
+        )
 
         it.effect("ends held navigables when the browser dies", () =>
           Effect.gen(function*() {
             const world = yield* launched(backend)
             const { page } = yield* world.newPage
             yield* goto(world, page, `${world.site.origin}/frames`)
-            const frame = yield* world.facts.when("FrameAdded", (fact) =>
-              fact.parent === page)
+            const frame = yield* world.facts.when("FrameAdded", (fact) => fact.parent === page)
             yield* world.kill
             const lost = yield* world.adapter.closed
             assert.strictEqual(lost.initiator, "remote")
             for (const navigable of [page, frame.frame]) {
-              const removed = yield* world.facts.when("NavigableRemoved", (fact) =>
-                fact.navigable === navigable)
+              const removed = yield* world.facts.when("NavigableRemoved", (fact) => fact.navigable === navigable)
               assert.deepStrictEqual(
                 removed.reason,
                 backend.observesProcessExit ? new Target.BrowserCrashed({}) : new Target.ConnectionLost({})
@@ -2969,15 +3018,21 @@ export const viewportRestoration = (backend: Backend, options: { readonly nested
               yield* goto(world, page, `${world.site.origin}/hello`)
               const original = yield* evaluate(world, page, "() => [innerWidth, innerHeight]")
               yield* Effect.scoped(Effect.gen(function*() {
-                yield* world.adapter.declare({ _tag: "UserContext", context }, {
-                  _tag: "Override",
-                  override: { _tag: "Viewport", width: 1000, height: 700, deviceScaleFactor: 1, mobile: false }
-                })
-                yield* Effect.scoped(
-                  world.adapter.declare({ _tag: "Page", page }, {
+                yield* world.adapter.declare(
+                  { _tag: "UserContext", context },
+                  {
                     _tag: "Override",
-                    override: { _tag: "Viewport", width: 640, height: 480, deviceScaleFactor: 1, mobile: false }
-                  })
+                    override: { _tag: "Viewport", width: 1000, height: 700, deviceScaleFactor: 1, mobile: false }
+                  }
+                )
+                yield* Effect.scoped(
+                  world.adapter.declare(
+                    { _tag: "Page", page },
+                    {
+                      _tag: "Override",
+                      override: { _tag: "Viewport", width: 640, height: 480, deviceScaleFactor: 1, mobile: false }
+                    }
+                  )
                 )
                 assert.deepStrictEqual(yield* evaluate(world, page, "() => [innerWidth, innerHeight]"), [1000, 700])
               }))
@@ -2997,10 +3052,10 @@ export const viewportRestoration = (backend: Backend, options: { readonly nested
             yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
             yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
             const declare = (width: number, height: number) =>
-              world.adapter.declare({ _tag: "Page", page }, {
-                _tag: "Override",
-                override: { _tag: "Viewport", width, height, deviceScaleFactor: 1, mobile: false }
-              })
+              world.adapter.declare(
+                { _tag: "Page", page },
+                { _tag: "Override", override: { _tag: "Viewport", width, height, deviceScaleFactor: 1, mobile: false } }
+              )
             yield* declare(640, 480).pipe(Effect.provideService(Scope.Scope, first))
             yield* declare(1000, 700).pipe(Effect.provideService(Scope.Scope, second))
             yield* Scope.close(first, Exit.void)
@@ -3024,10 +3079,15 @@ export const viewportRestoration = (backend: Backend, options: { readonly nested
               const contextScale = viewport.status === "supported" ? 2 : 1
               const pageScale = viewport.status === "supported" ? 3 : 1
               if (viewport.status !== "supported") {
-                const refused = yield* Effect.scoped(world.adapter.declare({ _tag: "Page", page }, {
-                  _tag: "Override",
-                  override: { _tag: "Viewport", width: 640, height: 600, deviceScaleFactor: 2, mobile: false }
-                })).pipe(Effect.flip)
+                const refused = yield* Effect.scoped(
+                  world.adapter.declare(
+                    { _tag: "Page", page },
+                    {
+                      _tag: "Override",
+                      override: { _tag: "Viewport", width: 640, height: 600, deviceScaleFactor: 2, mobile: false }
+                    }
+                  )
+                ).pipe(Effect.flip)
                 assert.strictEqual(refused.reason._tag, "Unsupported")
               }
               const original = yield* measure(page)
@@ -3046,10 +3106,13 @@ export const viewportRestoration = (backend: Backend, options: { readonly nested
               yield* declare({ _tag: "UserContext", context }, 1000, contextScale, userContext)
               yield* declare({ _tag: "Page", page }, 640, pageScale, pageScope)
               yield* Effect.scoped(Effect.gen(function*() {
-                yield* world.adapter.declare({ _tag: "UserContext", context }, {
-                  _tag: "Override",
-                  override: { _tag: "Viewport", width: 900, height: 600, deviceScaleFactor: 1, mobile: false }
-                })
+                yield* world.adapter.declare(
+                  { _tag: "UserContext", context },
+                  {
+                    _tag: "Override",
+                    override: { _tag: "Viewport", width: 900, height: 600, deviceScaleFactor: 1, mobile: false }
+                  }
+                )
                 assert.deepStrictEqual(yield* measure(page), [640, 600, pageScale])
                 const sibling = yield* world.adapter.createPage(context)
                 yield* goto(world, sibling, `${world.site.origin}/hello`)
@@ -3086,28 +3149,35 @@ export const viewportMeasurement = (backend: Backend) =>
     layer(fixture, { excludeTestServices: true })(
       (it) => {
         for (const enabled of [true, false]) {
-          it.effect(`restores a page created under a context viewport with JavaScript ${enabled ? "on" : "off"}`, () =>
-            Effect.gen(function*() {
-              const world = yield* own(backend)
-              const { context, page: control } = yield* world.newPage
-              yield* goto(world, control, `${world.site.origin}/hello`)
-              const original = yield* evaluate(world, control, "() => [innerWidth, innerHeight]")
-              yield* world.adapter.declare({ _tag: "UserContext", context }, {
-                _tag: "Override",
-                override: { _tag: "JavaScriptEnabled", enabled }
-              })
-              const page = yield* Effect.scoped(Effect.gen(function*() {
-                yield* world.adapter.declare({ _tag: "UserContext", context }, {
-                  _tag: "Override",
-                  override: { _tag: "Viewport", width: 640, height: 480, deviceScaleFactor: 1, mobile: false }
-                })
-                const page = yield* world.adapter.createPage(context)
-                yield* goto(world, page, `${world.site.origin}/hello`)
-                assert.deepStrictEqual(yield* evaluate(world, page, "() => [innerWidth, innerHeight]"), [640, 480])
-                return page
-              }))
-              assert.deepStrictEqual(yield* evaluate(world, page, "() => [innerWidth, innerHeight]"), original)
-            }), timeout)
+          it.effect(
+            `restores a page created under a context viewport with JavaScript ${enabled ? "on" : "off"}`,
+            () =>
+              Effect.gen(function*() {
+                const world = yield* own(backend)
+                const { context, page: control } = yield* world.newPage
+                yield* goto(world, control, `${world.site.origin}/hello`)
+                const original = yield* evaluate(world, control, "() => [innerWidth, innerHeight]")
+                yield* world.adapter.declare(
+                  { _tag: "UserContext", context },
+                  { _tag: "Override", override: { _tag: "JavaScriptEnabled", enabled } }
+                )
+                const page = yield* Effect.scoped(Effect.gen(function*() {
+                  yield* world.adapter.declare(
+                    { _tag: "UserContext", context },
+                    {
+                      _tag: "Override",
+                      override: { _tag: "Viewport", width: 640, height: 480, deviceScaleFactor: 1, mobile: false }
+                    }
+                  )
+                  const page = yield* world.adapter.createPage(context)
+                  yield* goto(world, page, `${world.site.origin}/hello`)
+                  assert.deepStrictEqual(yield* evaluate(world, page, "() => [innerWidth, innerHeight]"), [640, 480])
+                  return page
+                }))
+                assert.deepStrictEqual(yield* evaluate(world, page, "() => [innerWidth, innerHeight]"), original)
+              }),
+            timeout
+          )
         }
         for (const shadow of ["\"wide\"", "123"]) {
           it.effect(`restores despite author dimension shadows ${shadow}`, () =>
@@ -3117,10 +3187,15 @@ export const viewportMeasurement = (backend: Backend) =>
               const html = `<script>let innerWidth = ${shadow}; let innerHeight = 456;</script>`
               yield* gotoLoaded(world, page, `${world.site.origin}/fixture?html=${encodeURIComponent(html)}`)
               const original = yield* evaluate(world, page, "() => [window.innerWidth, window.innerHeight]")
-              yield* Effect.scoped(world.adapter.declare({ _tag: "Page", page }, {
-                _tag: "Override",
-                override: { _tag: "Viewport", width: 640, height: 480, deviceScaleFactor: 1, mobile: false }
-              }))
+              yield* Effect.scoped(
+                world.adapter.declare(
+                  { _tag: "Page", page },
+                  {
+                    _tag: "Override",
+                    override: { _tag: "Viewport", width: 640, height: 480, deviceScaleFactor: 1, mobile: false }
+                  }
+                )
+              )
               assert.deepStrictEqual(
                 yield* evaluate(world, page, "() => [window.innerWidth, window.innerHeight]"),
                 original
@@ -3134,10 +3209,13 @@ export const viewportMeasurement = (backend: Backend) =>
             yield* goto(world, page, `${world.site.origin}/hello`)
             const original = yield* evaluate(world, page, "() => [innerWidth, innerHeight]")
             yield* Effect.scoped(Effect.gen(function*() {
-              yield* world.adapter.declare({ _tag: "Page", page }, {
-                _tag: "Override",
-                override: { _tag: "Viewport", width: 375, height: 667, deviceScaleFactor: 2, mobile: true }
-              })
+              yield* world.adapter.declare(
+                { _tag: "Page", page },
+                {
+                  _tag: "Override",
+                  override: { _tag: "Viewport", width: 375, height: 667, deviceScaleFactor: 2, mobile: true }
+                }
+              )
               assert.strictEqual(yield* evaluate(world, page, "() => devicePixelRatio"), 2)
             }))
             assert.deepStrictEqual(yield* evaluate(world, page, "() => [innerWidth, innerHeight]"), original)

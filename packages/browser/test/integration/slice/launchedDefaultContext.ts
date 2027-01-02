@@ -182,56 +182,58 @@ export const launchedDefaultContext = (
     }))
 
     layer(backend, { excludeTestServices: true, timeout })((it) => {
-      it.effect("applies them to the startup page and to pages opened in the default context later", () =>
-        Effect.gen(function*() {
-          const site = yield* Site
-          for (const option of sampledOptions) {
-            // A backend that has the option samples it, and one that lacks it leaves it out
-            assert.strictEqual(yield* supports(option), site.sampled.includes(option), option)
-          }
-          const context = yield* (yield* Browser.Browser).defaultContext.control
-          const [startup] = yield* context.pages.waitFor((pages) =>
-            pages.length > 0
-          )
-          const opened = yield* context.newPage
-          for (const each of [startup!, opened]) {
-            assert.strictEqual(yield* load(each, `${site.origin}/`), "hello")
-            assert.strictEqual(yield* load(each, "/"), "hello")
-            assert.strictEqual(yield* each.getByTestId("greeting").readText, "hi")
-            if (site.sampled.includes("bypassCSP")) {
-              assert.strictEqual(yield* load(each, `${site.origin}/csp`), "ran")
+      it.effect(
+        "applies them to the startup page and to pages opened in the default context later",
+        () =>
+          Effect.gen(function*() {
+            const site = yield* Site
+            for (const option of sampledOptions) {
+              // A backend that has the option samples it, and one that lacks it leaves it out
+              assert.strictEqual(yield* supports(option), site.sampled.includes(option), option)
             }
-            if (site.sampled.includes("interception.auth")) {
-              assert.strictEqual(yield* load(each, `${site.origin}/secret`), "authorized")
+            const context = yield* (yield* Browser.Browser).defaultContext.control
+            const [startup] = yield* context.pages.waitFor((pages) => pages.length > 0)
+            const opened = yield* context.newPage
+            for (const each of [startup!, opened]) {
+              assert.strictEqual(yield* load(each, `${site.origin}/`), "hello")
+              assert.strictEqual(yield* load(each, "/"), "hello")
+              assert.strictEqual(yield* each.getByTestId("greeting").readText, "hi")
+              if (site.sampled.includes("bypassCSP")) {
+                assert.strictEqual(yield* load(each, `${site.origin}/csp`), "ran")
+              }
+              if (site.sampled.includes("interception.auth")) {
+                assert.strictEqual(yield* load(each, `${site.origin}/secret`), "authorized")
+              }
+              if (site.sampled.includes("acceptInsecureCerts")) {
+                assert.strictEqual(yield* load(each, `${site.secure}/`), "secure")
+              }
+            }
+            if (yield* supports("popups.opener")) {
+              yield* opened.goto(`${site.origin}/`, { waitUntil: "load" })
+              const popup = yield* Popup.next(opened)
+              yield* opened.evaluateInMainWorld((url) => {
+                const link = document.createElement("a")
+                link.href = url
+                link.target = "_blank"
+                link.rel = "opener"
+                link.textContent = "Secure popup"
+                document.body.append(link)
+              }, `${site.secure}/`)
+              yield* opened.getByRole("link", { name: "Secure popup" }).click()
+              const child = yield* popup
+              yield* child.pipe(Expect.toHaveTitle("secure"))
+            }
+            // A context of its own keeps the browser's defaults
+            const other = yield* Browser.newPage()
+            if (site.sampled.includes("bypassCSP")) {
+              assert.strictEqual(yield* load(other, `${site.origin}/csp`), "blocked")
             }
             if (site.sampled.includes("acceptInsecureCerts")) {
-              assert.strictEqual(yield* load(each, `${site.secure}/`), "secure")
+              assert.isUndefined(yield* load(other, `${site.secure}/`))
             }
-          }
-          if (yield* supports("popups.opener")) {
-            yield* opened.goto(`${site.origin}/`, { waitUntil: "load" })
-            const popup = yield* Popup.next(opened)
-            yield* opened.evaluateInMainWorld((url) => {
-              const link = document.createElement("a")
-              link.href = url
-              link.target = "_blank"
-              link.rel = "opener"
-              link.textContent = "Secure popup"
-              document.body.append(link)
-            }, `${site.secure}/`)
-            yield* opened.getByRole("link", { name: "Secure popup" }).click()
-            const child = yield* popup
-            yield* child.pipe(Expect.toHaveTitle("secure"))
-          }
-          // A context of its own keeps the browser's defaults
-          const other = yield* Browser.newPage()
-          if (site.sampled.includes("bypassCSP")) {
-            assert.strictEqual(yield* load(other, `${site.origin}/csp`), "blocked")
-          }
-          if (site.sampled.includes("acceptInsecureCerts")) {
-            assert.isUndefined(yield* load(other, `${site.secure}/`))
-          }
-        }).pipe(Effect.scoped), timeout)
+          }).pipe(Effect.scoped),
+        timeout
+      )
 
       it.effect("writes the default context's downloads to the directory it names", () =>
         Effect.gen(function*() {
@@ -249,47 +251,47 @@ export const launchedDefaultContext = (
           const written = fs.readdirSync(site.downloads)
           assert.isAbove(written.length, 0)
           assert.include(
-            written.map((each) =>
-              fs.readFileSync(path.join(site.downloads, each), "utf8")
-            ),
+            written.map((each) => fs.readFileSync(path.join(site.downloads, each), "utf8")),
             "hello, download"
           )
         }).pipe(Effect.scoped), timeout)
 
-      it.effect("sends the default context's requests through the launch's proxy, and no other context's", () =>
-        Effect.gen(function*() {
-          const site = yield* Site
-          const context = yield* (yield* Browser.Browser).defaultContext.control
-          const [startup] = yield* context.pages.waitFor((pages) =>
-            pages.length > 0
-          )
-          const opened = yield* context.newPage
-          for (const each of [startup!, opened]) {
+      it.effect(
+        "sends the default context's requests through the launch's proxy, and no other context's",
+        () =>
+          Effect.gen(function*() {
+            const site = yield* Site
+            const context = yield* (yield* Browser.Browser).defaultContext.control
+            const [startup] = yield* context.pages.waitFor((pages) => pages.length > 0)
+            const opened = yield* context.newPage
+            for (const each of [startup!, opened]) {
+              const before = site.proxied.length
+              assert.strictEqual(yield* load(each, "http://proxied.test/"), "proxied")
+              assert.include(site.proxied.slice(before), "http://proxied.test/")
+              // A link-local address isn't loopback, so it goes through the proxy too
+              assert.strictEqual(
+                yield* load(each, "http://169.254.3.4/link-local").pipe(Deadline.within("5 seconds")),
+                "proxied"
+              )
+              assert.include(site.proxied.slice(before), "http://169.254.3.4/link-local")
+              // Loopback goes through the proxy unless the bypass list names it
+              assert.strictEqual(yield* load(each, "http://localhost/"), "proxied")
+              assert.include(site.proxied.slice(before), "http://localhost/")
+              // Bypassed hosts go direct: the first has no address, and the second is the site
+              assert.isUndefined(yield* load(each, "http://bypassed.test/"))
+              assert.strictEqual(yield* load(each, `${site.origin}/`), "hello")
+            }
+            // A context created without a proxy goes direct, as it would in a browser launched without one
+            const other = yield* Browser.newPage()
             const before = site.proxied.length
-            assert.strictEqual(yield* load(each, "http://proxied.test/"), "proxied")
-            assert.include(site.proxied.slice(before), "http://proxied.test/")
-            // A link-local address isn't loopback, so it goes through the proxy too
-            assert.strictEqual(
-              yield* load(each, "http://169.254.3.4/link-local").pipe(Deadline.within("5 seconds")),
-              "proxied"
-            )
-            assert.include(site.proxied.slice(before), "http://169.254.3.4/link-local")
-            // Loopback goes through the proxy unless the bypass list names it
-            assert.strictEqual(yield* load(each, "http://localhost/"), "proxied")
-            assert.include(site.proxied.slice(before), "http://localhost/")
-            // Bypassed hosts go direct: the first has no address, and the second is the site
-            assert.isUndefined(yield* load(each, "http://bypassed.test/"))
-            assert.strictEqual(yield* load(each, `${site.origin}/`), "hello")
-          }
-          // A context created without a proxy goes direct, as it would in a browser launched without one
-          const other = yield* Browser.newPage()
-          const before = site.proxied.length
-          assert.isUndefined(yield* load(other, "http://proxied.test/"))
-          assert.strictEqual(yield* load(other, `${site.origin}/`), "hello")
-          assert.deepStrictEqual(site.proxied.slice(before), [])
-          assert.notInclude(site.proxied.join(" "), "bypassed.test")
-          assert.notInclude(site.proxied.join(" "), "127.0.0.1")
-        }).pipe(Effect.scoped), timeout)
+            assert.isUndefined(yield* load(other, "http://proxied.test/"))
+            assert.strictEqual(yield* load(other, `${site.origin}/`), "hello")
+            assert.deepStrictEqual(site.proxied.slice(before), [])
+            assert.notInclude(site.proxied.join(" "), "bypassed.test")
+            assert.notInclude(site.proxied.join(" "), "127.0.0.1")
+          }).pipe(Effect.scoped),
+        timeout
+      )
 
       it.effect("retains the launch proxy's credential binding for later contexts", () =>
         Effect.gen(function*() {
@@ -319,77 +321,78 @@ export const launchedDefaultContext = (
           assert.strictEqual(yield* load(page, "http://proxied.test/"), "proxied")
         }).pipe(Effect.scoped), timeout)
 
-      it.effect("starts the browser with the environment given, and its temporary profile in the directory named", () =>
-        Effect.gen(function*() {
-          const site = yield* Site
-          const temporaryDirectory = yield* Effect.acquireRelease(
-            Effect.sync(() =>
-              fs.mkdtempSync(path.join(os.tmpdir(), "strider-launch-profiles-"))
-            ),
-            (directory) =>
-              Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true }))
-          )
-          // The whole environment, with a time zone the suite's own launches don't have
-          const env = { ...globalThis.process.env, TZ: "Asia/Tokyo" }
-          yield* Effect.scoped(Effect.gen(function*() {
-            const context = yield* Layer.build(launch({}, { env, temporaryDirectory }))
-            const page = yield* Effect.provide(Browser.newPage(), context)
-            yield* page.goto(`${site.origin}/`, { waitUntil: "load" })
-            assert.strictEqual(
-              yield* page.evaluateInMainWorld(() => Intl.DateTimeFormat().resolvedOptions().timeZone),
-              "Asia/Tokyo"
+      it.effect(
+        "starts the browser with the environment given, and its temporary profile in the directory named",
+        () =>
+          Effect.gen(function*() {
+            const site = yield* Site
+            const temporaryDirectory = yield* Effect.acquireRelease(
+              Effect.sync(() => fs.mkdtempSync(path.join(os.tmpdir(), "strider-launch-profiles-"))),
+              (directory) => Effect.sync(() => fs.rmSync(directory, { recursive: true, force: true }))
             )
-            const profiles = fs.readdirSync(temporaryDirectory)
-            assert.isAbove(profiles.length, 0)
-            for (const profile of profiles) assert.match(profile, /^strider-(chromium|firefox|webkit)-/)
-          }))
-          // Deleted once the browser exits
-          assert.deepStrictEqual(fs.readdirSync(temporaryDirectory), [])
-        }).pipe(Effect.scoped), timeout)
+            // The whole environment, with a time zone the suite's own launches don't have
+            const env = { ...globalThis.process.env, TZ: "Asia/Tokyo" }
+            yield* Effect.scoped(Effect.gen(function*() {
+              const context = yield* Layer.build(launch({}, { env, temporaryDirectory }))
+              const page = yield* Effect.provide(Browser.newPage(), context)
+              yield* page.goto(`${site.origin}/`, { waitUntil: "load" })
+              assert.strictEqual(
+                yield* page.evaluateInMainWorld(() => Intl.DateTimeFormat().resolvedOptions().timeZone),
+                "Asia/Tokyo"
+              )
+              const profiles = fs.readdirSync(temporaryDirectory)
+              assert.isAbove(profiles.length, 0)
+              for (const profile of profiles) assert.match(profile, /^strider-(chromium|firefox|webkit)-/)
+            }))
+            // Deleted once the browser exits
+            assert.deepStrictEqual(fs.readdirSync(temporaryDirectory), [])
+          }).pipe(Effect.scoped),
+        timeout
+      )
     })
 
-    it.effect("opens a URL among the launch's arguments as the browser's first tab, and no other", () =>
-      Effect.gen(function*() {
-        const origin = `http://127.0.0.1:${yield* plain}`
-        const context = yield* Layer.build(launch({}, { args: [`${origin}/`] }))
-        const browser = yield* Effect.provide(Browser.Browser, context)
-        const url = `${origin}/`
-        // Every tab the launch opens is listed by the time it's connected, and one of them loads the page
-        const listed = yield* browser.pages.waitFor((pages) =>
-          pages.length > 0
-        )
-        yield* Effect.raceAll(listed.map((page) =>
-          page.url.waitFor((loaded) =>
-            loaded === url
-          )
-        ))
-        assert.deepStrictEqual(yield* Effect.forEach(yield* browser.pages, (page) => page.url), [url])
-      }).pipe(Effect.scoped), timeout)
+    it.effect(
+      "opens a URL among the launch's arguments as the browser's first tab, and no other",
+      () =>
+        Effect.gen(function*() {
+          const origin = `http://127.0.0.1:${yield* plain}`
+          const context = yield* Layer.build(launch({}, { args: [`${origin}/`] }))
+          const browser = yield* Effect.provide(Browser.Browser, context)
+          const url = `${origin}/`
+          // Every tab the launch opens is listed by the time it's connected, and one of them loads the page
+          const listed = yield* browser.pages.waitFor((pages) => pages.length > 0)
+          yield* Effect.raceAll(listed.map((page) => page.url.waitFor((loaded) => loaded === url)))
+          assert.deepStrictEqual(yield* Effect.forEach(yield* browser.pages, (page) => page.url), [url])
+        }).pipe(Effect.scoped),
+      timeout
+    )
 
-    it.effect("closes every page of the launch, its startup page included, and opens and drives a new one", () =>
-      Effect.gen(function*() {
-        const origin = `http://127.0.0.1:${yield* plain}`
-        const context = yield* Layer.build(launch({}))
-        yield* Effect.gen(function*() {
-          const browser = yield* Browser.Browser
-          const defaultContext = yield* browser.defaultContext.control
-          yield* defaultContext.pages.waitFor((pages) =>
-            pages.length > 0
-          )
-          // Every page the browser has: the startup page is its only tab, so closing it closes the last one
-          for (const page of yield* defaultContext.pages) {
-            yield* page.close()
-            assert.strictEqual(
-              yield* page.closed.pipe(Effect.map((reason) => reason._tag)),
-              "PageClosed"
-            )
-          }
-          assert.deepStrictEqual(yield* browser.pages, [])
-          const page = yield* Browser.newPage()
-          assert.strictEqual(yield* load(page, `${origin}/`), "hello")
-          assert.strictEqual(yield* page.getByText("hi").readText, "hi")
-        }).pipe(Effect.provide(context))
-      }).pipe(Effect.scoped), timeout)
+    it.effect(
+      "closes every page of the launch, its startup page included, and opens and drives a new one",
+      () =>
+        Effect.gen(function*() {
+          const origin = `http://127.0.0.1:${yield* plain}`
+          const context = yield* Layer.build(launch({}))
+          yield* Effect.gen(function*() {
+            const browser = yield* Browser.Browser
+            const defaultContext = yield* browser.defaultContext.control
+            yield* defaultContext.pages.waitFor((pages) => pages.length > 0)
+            // Every page the browser has: the startup page is its only tab, so closing it closes the last one
+            for (const page of yield* defaultContext.pages) {
+              yield* page.close()
+              assert.strictEqual(
+                yield* page.closed.pipe(Effect.map((reason) => reason._tag)),
+                "PageClosed"
+              )
+            }
+            assert.deepStrictEqual(yield* browser.pages, [])
+            const page = yield* Browser.newPage()
+            assert.strictEqual(yield* load(page, `${origin}/`), "hello")
+            assert.strictEqual(yield* page.getByText("hi").readText, "hi")
+          }).pipe(Effect.provide(context))
+        }).pipe(Effect.scoped),
+      timeout
+    )
 
     it.effect("refuses a creation-only option the backend can't set at launch", () =>
       Effect.gen(function*() {

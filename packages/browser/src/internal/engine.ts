@@ -12152,10 +12152,10 @@ export const install = `function(webkit, renderedTableBox, optionLabelIsBefore) 
   const key = Symbol.for(${JSON.stringify(installKey)});
   if (globalThis[key] === undefined) {
     Object.defineProperty(globalThis, key, { value: (${compact(engine.toString())})(${
-  compact(renderText.toString())
-}, ${compact(upperGreek.toString())}, webkit, renderedTableBox, optionLabelIsBefore, ${
-  JSON.stringify([...AriaRole.all])
-}), enumerable: false });
+      compact(renderText.toString())
+    }, ${compact(upperGreek.toString())}, webkit, renderedTableBox, optionLabelIsBefore, ${
+      JSON.stringify([...AriaRole.all])
+    }), enumerable: false });
   }
   return "installed";
 }`

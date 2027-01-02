@@ -502,17 +502,18 @@ const openStorage = (context: UserContext.UserContext) => {
  * Notes a closing page's storage as unreadable, and why; where the page didn't answer in time, after the probes of
  * `probeStalledRead` have recorded what they found.
  */
-const noteUnreadable = (
-  note: (found: ReadonlyArray<string>) => Effect.Effect<void>,
-  context: UserContext.UserContext,
-  page: Page.Page,
-  record: TraceRecord,
-  owner?: Scope.Scope
-) =>
-(error: Error) =>
-  (isStalledRead(error) ? probeStalledRead(context, page, record, owner) : Effect.void).pipe(
-    Effect.andThen(note([`storage that couldn't be read: ${error.message}`]))
-  )
+const noteUnreadable =
+  (
+    note: (found: ReadonlyArray<string>) => Effect.Effect<void>,
+    context: UserContext.UserContext,
+    page: Page.Page,
+    record: TraceRecord,
+    owner?: Scope.Scope
+  ) =>
+  (error: Error) =>
+    (isStalledRead(error) ? probeStalledRead(context, page, record, owner) : Effect.void).pipe(
+      Effect.andThen(note([`storage that couldn't be read: ${error.message}`]))
+    )
 
 /**
  * Exports the context's cookies and the storage of its open documents from a closing page and notes what they hold,
@@ -609,10 +610,13 @@ export const guard = <R>(it: { readonly effect: Vitest.Tester<R | Shared | Scope
                   // Without the skip, which Vitest would report in place of the failures
                   if (skipped) return yield* Effect.failCause(Cause.fromReasons(failures))
                 })
-                : Effect.flatMap(shared.settle, (left) =>
-                  Effect.sync(() =>
-                    assert.deepStrictEqual(left, [], `"${name}" left in the shared context: ${left.join("; ")}`)
-                  ))
+                : Effect.flatMap(
+                  shared.settle,
+                  (left) =>
+                    Effect.sync(() =>
+                      assert.deepStrictEqual(left, [], `"${name}" left in the shared context: ${left.join("; ")}`)
+                    )
+                )
               // `skip` marked the result pending, which Vitest reports as skipped whatever is thrown after
               yield* skipped
                 // The check is uninterruptible, so an interrupt that arrived during it, as Vitest's timeout does, is let

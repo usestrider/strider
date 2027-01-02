@@ -1,5 +1,6 @@
 /** Host bindings through the public API, one case per rule, on every backend. */
 import { assert, describe, layer } from "@effect/vitest"
+import type { Page } from "@usestrider/browser"
 import {
   Binding,
   Browser,
@@ -11,7 +12,6 @@ import {
   Reason,
   Route
 } from "@usestrider/browser"
-import type { Page } from "@usestrider/browser"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -620,8 +620,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
               (route) => Route.fulfill(HttpServerResponse.text(`fulfilled ${route.request.headers["x-probe"]}`))
             )
             yield* page.emulate({ extraHTTPHeaders: { "x-probe": "header" } })
-            const shows = (frame: string) =>
-              `<script>
+            const shows = (frame: string) => `<script>
                 const tell = (text) => top.postMessage("${frame} " + text, "*")
                 addEventListener("pageshow", (event) => {
                   if (!event.persisted) return
@@ -699,8 +698,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
                   onmessage = (e) => document.body.append(Object.assign(document.createElement("li"), { textContent: e.data }))
                   let once = true
                   onpageshow = (e) => { if (e.persisted && once) { once = false; location.href = ${
-                  JSON.stringify(left)
-                } } }
+                    JSON.stringify(left)
+                  } } }
                 </script><iframe src="${child}"></iframe>`
               ),
               { waitUntil: "load" }
@@ -773,8 +772,11 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           yield* page.goto(fixtureUrl(origin, "one"), { waitUntil: "load" })
           const scope = yield* Scope.make()
           const started = yield* Deferred.make<void>()
-          yield* page.exposeBinding("late", numbers, () =>
-            Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))).pipe(Scope.provide(scope))
+          yield* page.exposeBinding(
+            "late",
+            numbers,
+            () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
+          ).pipe(Scope.provide(scope))
           yield* page.evaluateInMainWorld(() => {
             // Removal rejects the waiting call, so its catch opens the frame during cleanup.
             ;(window as any).late(1, 2).catch(() => {
@@ -784,9 +786,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
           yield* Deferred.await(started)
           yield* Scope.close(scope, Exit.void)
           assert.strictEqual(
-            yield* page.evaluateInMainWorld(() =>
-              typeof (window.frames[0] as any).late
-            ),
+            yield* page.evaluateInMainWorld(() => typeof (window.frames[0] as any).late),
             "undefined"
           )
         }).pipe(Effect.scoped))
@@ -941,9 +941,11 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
                       ? Deferred.succeed(answered, undefined)
                       : Effect.void
                   )),
-                  Effect.andThen(Effect.suspend(() =>
-                    key.startsWith("no") ? Effect.fail(`refused ${key}`) : Effect.succeed(`did ${key}`)
-                  ))
+                  Effect.andThen(
+                    Effect.suspend(() =>
+                      key.startsWith("no") ? Effect.fail(`refused ${key}`) : Effect.succeed(`did ${key}`)
+                    )
+                  )
                 )
             ).pipe(Effect.provideService(Logger.CurrentLoggers, loggers))
             const inEach = yield* framed(page, origin, crossSite)

@@ -152,10 +152,11 @@ const confirming = () => {
   const page = { id: "p1", bidi: "tab-1", context, removed: false, closing: undefined, parent: undefined }
   Object.assign(page, { page })
   const registry = Declarations.make()
-  registry.add({ _tag: "UserContext", context: context.id as never }, {
-    _tag: "Override",
-    override: { _tag: "JavaScriptEnabled", enabled: false }
-  }, "context-off" as never)
+  registry.add(
+    { _tag: "UserContext", context: context.id as never },
+    { _tag: "Override", override: { _tag: "JavaScriptEnabled", enabled: false } },
+    "context-off" as never
+  )
   const answer = (result: unknown) => ({ type: "success", realm: "r", result })
   const state = {
     registry,
@@ -187,10 +188,11 @@ const confirming = () => {
 
 /** Declares scripts on for the context, as `declare` does before it applies the declaration. */
 const turnOn = (state: State) =>
-  state.registry.add({ _tag: "UserContext", context: "c1" as never }, {
-    _tag: "Override",
-    override: { _tag: "JavaScriptEnabled", enabled: true }
-  }, "context-on" as never)
+  state.registry.add(
+    { _tag: "UserContext", context: "c1" as never },
+    { _tag: "Override", override: { _tag: "JavaScriptEnabled", enabled: true } },
+    "context-on" as never
+  )
 
 describe("Firefox scripts-off confirmation", () => {
   it.effect("does not accept a privileged script exception as a closed tab", () =>
@@ -448,10 +450,10 @@ it.effect("page creation dies when its scripts-off confirmation fails", () =>
             ? Deferred.succeed(failed, fact.description).pipe(Effect.asVoid)
             : Effect.void
       })
-      yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-        _tag: "Override",
-        override: { _tag: "JavaScriptEnabled", enabled: false }
-      })
+      yield* adapter.declare(
+        { _tag: "UserContext", context: adapter.defaultContext },
+        { _tag: "Override", override: { _tag: "JavaScriptEnabled", enabled: false } }
+      )
       const created = yield* adapter.createPage(adapter.defaultContext).pipe(Effect.exit)
       const description = yield* Deferred.await(failed)
       assert.include(description, "BrowsingContext.allowJavascript")
@@ -469,23 +471,26 @@ it.effect("does not discard a failed confirmation while a page override still re
     const context = { id: "c1", bidi: "uc-1", removing: false }
     const page = { id: "p1", bidi: "tab-1", context, removed: false }
     const registry = Declarations.make()
-    registry.add({ _tag: "UserContext", context: context.id as never }, {
-      _tag: "Override",
-      override: { _tag: "JavaScriptEnabled", enabled: false }
-    }, "context-off" as never)
-    registry.add({ _tag: "Page", page: page.id as never }, {
-      _tag: "Override",
-      override: { _tag: "JavaScriptEnabled", enabled: false }
-    }, "page-off" as never)
+    registry.add(
+      { _tag: "UserContext", context: context.id as never },
+      { _tag: "Override", override: { _tag: "JavaScriptEnabled", enabled: false } },
+      "context-off" as never
+    )
+    registry.add(
+      { _tag: "Page", page: page.id as never },
+      { _tag: "Override", override: { _tag: "JavaScriptEnabled", enabled: false } },
+      "page-off" as never
+    )
     const state = {
       registry,
       systemAccess: { _tag: "Present", chrome: "chrome-1" },
       send: () =>
         Effect.sync(() => {
-          registry.add({ _tag: "UserContext", context: context.id as never }, {
-            _tag: "Override",
-            override: { _tag: "JavaScriptEnabled", enabled: true }
-          }, "context-on" as never)
+          registry.add(
+            { _tag: "UserContext", context: context.id as never },
+            { _tag: "Override", override: { _tag: "JavaScriptEnabled", enabled: true } },
+            "context-on" as never
+          )
           // The page override still requires scripts off even though its context now allows them.
           return { type: "success", realm: "r", result: { type: "string", value: "it read back true" } }
         }),

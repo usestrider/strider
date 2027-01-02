@@ -39,16 +39,17 @@ const serve = (answer: (request: http.IncomingMessage, response: http.ServerResp
           seen.push({ method: "CONNECT", url: request.url!, host: request.headers.host })
           socket.end("HTTP/1.1 403 Forbidden\r\n\r\n")
         })
-        server.listen(0, "127.0.0.1", () =>
-          resume(Effect.succeed({ port: (server.address() as net.AddressInfo).port, seen, server })))
+        server.listen(
+          0,
+          "127.0.0.1",
+          () => resume(Effect.succeed({ port: (server.address() as net.AddressInfo).port, seen, server }))
+        )
       }
     ),
     ({ server }) =>
       Effect.callback<void>((resume) => {
         server.closeAllConnections()
-        server.close(() =>
-          resume(Effect.void)
-        )
+        server.close(() => resume(Effect.void))
       })
   )
 

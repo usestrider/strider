@@ -37,12 +37,15 @@ const setup = Effect.fnUntraced(function*(protocol: "cdp" | "bidi" | "webkit" = 
   yield* addPage(pageId, contextId)
   yield* addPage("other-page" as Target.NavigableId, "other-context" as UserContext.Id)
   const entry = Option.getOrThrow(fold.page(pageId))
-  const adapter = new Proxy({ info: { protocol } }, {
-    get(target, key) {
-      if (key === "info") return target.info
-      throw new Error(`Unexpected adapter work: ${String(key)}`)
+  const adapter = new Proxy(
+    { info: { protocol } },
+    {
+      get(target, key) {
+        if (key === "info") return target.info
+        throw new Error(`Unexpected adapter work: ${String(key)}`)
+      }
     }
-  })
+  )
   const runtime = { model: { ...fold, adapter } } as unknown as Runtime.Runtime
   const page = {} as Page.ObservedPage
   const context = {} as UserContext.ObservedUserContext

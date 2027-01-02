@@ -328,29 +328,33 @@ describe("WebKit polled video", () => {
           const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
             group = yield* WebKitAutomation.start({ executablePath: webkitgtk.executable })
             const real = yield* VideoWriter.VideoWriter
-            return yield* WebKitAdapter.connect({
-              ...group.transport,
-              send: Effect.fnUntraced(function*(message: string) {
-                const addressed = Envelope.unwrap(message)
-                if (hold && addressed !== undefined) {
-                  const outer = JSON.parse(addressed.message)
-                  if (outer.method === "Target.sendMessageToTarget") {
-                    const inner = JSON.parse(outer.params.message)
-                    if (
-                      capture === "snapshot"
-                        ? inner.method === "Page.snapshotRect"
-                        : inner.method === "Runtime.evaluate" && inner.params.expression === "[innerWidth, innerHeight]"
-                    ) {
-                      // Leave a real protocol command pending until page teardown rejects it.
-                      // This selects the close-before-reply ordering without timing or load.
-                      yield* Deferred.succeed(pending, undefined)
-                      return
+            return yield* WebKitAdapter.connect(
+              {
+                ...group.transport,
+                send: Effect.fnUntraced(function*(message: string) {
+                  const addressed = Envelope.unwrap(message)
+                  if (hold && addressed !== undefined) {
+                    const outer = JSON.parse(addressed.message)
+                    if (outer.method === "Target.sendMessageToTarget") {
+                      const inner = JSON.parse(outer.params.message)
+                      if (
+                        capture === "snapshot"
+                          ? inner.method === "Page.snapshotRect"
+                          : inner.method === "Runtime.evaluate" &&
+                            inner.params.expression === "[innerWidth, innerHeight]"
+                      ) {
+                        // Leave a real protocol command pending until page teardown rejects it.
+                        // This selects the close-before-reply ordering without timing or load.
+                        yield* Deferred.succeed(pending, undefined)
+                        return
+                      }
                     }
                   }
-                }
-                yield* group.transport.send(message)
-              })
-            }, { sink, ownership: "launched", automation: group, video: { polled: 100, directory } }).pipe(
+                  yield* group.transport.send(message)
+                })
+              },
+              { sink, ownership: "launched", automation: group, video: { polled: 100, directory } }
+            ).pipe(
               Effect.provideService(VideoWriter.VideoWriter, {
                 write: (frames, destination) =>
                   real.write(frames.pipe(Stream.tap(() => Deferred.succeed(first, undefined))), destination)
@@ -458,45 +462,48 @@ describe("WebKit polled video", () => {
         let writes = 0
         const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
           const group = yield* WebKitAutomation.start({ executablePath: webkitgtk.executable })
-          return yield* WebKitAdapter.connect({
-            ...group.transport,
-            send: Effect.fnUntraced(function*(message: string) {
-              const addressed = Envelope.unwrap(message)
-              if (addressed !== undefined) {
-                const outer = JSON.parse(addressed.message)
-                if (outer.method === "Target.sendMessageToTarget") {
-                  const inner = JSON.parse(outer.params.message)
-                  if (inner.method === "Page.snapshotRect") {
-                    shots.add(`${addressed.pageProxyId}:${inner.id}`)
-                    yield* Deferred.succeed(dispatched, undefined)
+          return yield* WebKitAdapter.connect(
+            {
+              ...group.transport,
+              send: Effect.fnUntraced(function*(message: string) {
+                const addressed = Envelope.unwrap(message)
+                if (addressed !== undefined) {
+                  const outer = JSON.parse(addressed.message)
+                  if (outer.method === "Target.sendMessageToTarget") {
+                    const inner = JSON.parse(outer.params.message)
+                    if (inner.method === "Page.snapshotRect") {
+                      shots.add(`${addressed.pageProxyId}:${inner.id}`)
+                      yield* Deferred.succeed(dispatched, undefined)
+                    }
                   }
                 }
-              }
-              yield* group.transport.send(message)
-            }),
-            messages: group.transport.messages.pipe(Stream.filterMap((message) => {
-              const outer = JSON.parse(message)
-              if (outer.method === "Target.dispatchMessageFromTarget") {
-                const inner = JSON.parse(outer.params.message)
-                if (shots.has(`${outer.pageProxyId}:${inner.id}`)) {
-                  if (mode === "earlyClose") return Result.fail(undefined)
-                  return Result.succeed(
-                    JSON.stringify({
-                      ...outer,
-                      params: {
-                        ...outer.params,
-                        message: JSON.stringify({
-                          id: inner.id,
-                          error: { code: -32000, message: "injected PNG capture failure" }
-                        })
-                      }
-                    })
-                  )
+                yield* group.transport.send(message)
+              }),
+              messages: group.transport.messages.pipe(Stream.filterMap((message) => {
+                const outer = JSON.parse(message)
+                if (outer.method === "Target.dispatchMessageFromTarget") {
+                  const inner = JSON.parse(outer.params.message)
+                  if (shots.has(`${outer.pageProxyId}:${inner.id}`)) {
+                    if (mode === "earlyClose") return Result.fail(undefined)
+                    return Result.succeed(
+                      JSON.stringify({
+                        ...outer,
+                        params: {
+                          ...outer.params,
+                          message: JSON.stringify({
+                            id: inner.id,
+                            error: { code: -32000, message: "injected PNG capture failure" }
+                          })
+                        }
+                      })
+                    )
+                  }
                 }
-              }
-              return Result.succeed(message)
-            }))
-          }, { sink, ownership: "launched", automation: group, video: { polled: 100, directory } }).pipe(
+                return Result.succeed(message)
+              }))
+            },
+            { sink, ownership: "launched", automation: group, video: { polled: 100, directory } }
+          ).pipe(
             Effect.provideService(VideoWriter.VideoWriter, {
               write: (_, destination) =>
                 Effect.sync(() => {

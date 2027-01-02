@@ -219,7 +219,8 @@ const pw = await chromium.launch({ executablePath, headless: true })
 try {
   assert.equal(pw.version(), pins.chromium.version)
   if (probes) report.probesResult = await schedulingProbes(pw)
-  else {await Effect.runPromise(
+  else {
+    await Effect.runPromise(
       Effect.gen(function*() {
         assert.equal((yield* Browser.Browser).info.version, pins.chromium.version)
         for (let index = -1; index < repeats; index++) {
@@ -403,7 +404,8 @@ try {
           }
         }
       }).pipe(Effect.provide(layer))
-    )}
+    )
+  }
   report.status = "passed"
 } catch (error) {
   report.status = "error"

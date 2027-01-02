@@ -463,8 +463,10 @@ export const make = Effect.fnUntraced(function*() {
       })
       if (leaving) return started
       // A release that has to be confirmed is waited for as it is, whatever else its page has left unanswered
-      return Effect.flatMap(Cleanup.Confirm, (confirm) =>
-        Effect.flatMap(Cleanup.Handoff, (handoff) => confirm || handoff ? Effect.asSome(cleanup) : started))
+      return Effect.flatMap(
+        Cleanup.Confirm,
+        (confirm) => Effect.flatMap(Cleanup.Handoff, (handoff) => confirm || handoff ? Effect.asSome(cleanup) : started)
+      )
     })
   const whileAnswering: Ownership["whileAnswering"] = (pages, cleanup, held) => answering(pages, cleanup, held, true)
   const ownership: Ownership = {

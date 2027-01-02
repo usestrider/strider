@@ -513,8 +513,8 @@ const endInterrupted = (state: State, navigation: NavigationEntry, evidence: str
   if (
     restoring?.navigation === navigation.id && mainLeft(navigable) &&
     restoring.afterAnswer?.(() => {
-        if (!navigable.removed && !navigation.ended) endInterrupted(state, navigation, evidence)
-      }) === true
+      if (!navigable.removed && !navigation.ended) endInterrupted(state, navigation, evidence)
+    }) === true
   ) return
   endNavigation(
     state,

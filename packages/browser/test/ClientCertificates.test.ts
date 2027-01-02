@@ -40,11 +40,12 @@ const fetchThrough = (proxy: number, authority: string) =>
     new Promise<string | undefined>((resolve) => {
       const socket = net.connect(proxy, "127.0.0.1", () => socket.write(`CONNECT ${authority} HTTP/1.1\r\n\r\n`))
       socket.once("data", () => {
-        const secure = tls.connect({ socket, rejectUnauthorized: false, servername: "localhost" }, () =>
-          secure.write(`GET / HTTP/1.1\r\nHost: ${authority}\r\nConnection: close\r\n\r\n`))
+        const secure = tls.connect(
+          { socket, rejectUnauthorized: false, servername: "localhost" },
+          () => secure.write(`GET / HTTP/1.1\r\nHost: ${authority}\r\nConnection: close\r\n\r\n`)
+        )
         let body = ""
-        secure.on("data", (chunk) =>
-          body += chunk)
+        secure.on("data", (chunk) => body += chunk)
         secure.on("error", () => resolve(undefined))
         secure.on("close", () => resolve(body === "" ? undefined : body.split("\r\n\r\n")[1]))
       })

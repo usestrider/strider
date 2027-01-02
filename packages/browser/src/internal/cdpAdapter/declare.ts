@@ -2192,8 +2192,13 @@ const workerIntercepts = (state: State, target: TargetEntry) =>
     const context = state.workerContexts.get(target)
     return where === undefined || context === undefined
       ? Effect.void
-      : writeIntercepts(state, target, where, context, (command) =>
-        command.pipe(Protocol.on(target.session), Effect.asVoid))
+      : writeIntercepts(
+        state,
+        target,
+        where,
+        context,
+        (command) => command.pipe(Protocol.on(target.session), Effect.asVoid)
+      )
   })
 
 const applyToWorker = (state: State, declaration: Adapter.Declaration, target: TargetEntry) => {

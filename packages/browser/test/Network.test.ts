@@ -411,10 +411,12 @@ describe("Route.fromHar", () => {
           entry("GET", "https://shop.example.com/api/cart", {
             status: 200,
             text: "new",
-            headers: [["content-type", "application/json"], ["content-length", "99"], [
-              "set-cookie",
-              "session=REDACTED; Path=/"
-            ], ["x-kept", "1"]]
+            headers: [
+              ["content-type", "application/json"],
+              ["content-length", "99"],
+              ["set-cookie", "session=REDACTED; Path=/"],
+              ["x-kept", "1"]
+            ]
           }),
           entry("POST", "https://shop.example.com/api/search", { status: 200, text: "shoes" }, "{\"q\":\"shoes\"}"),
           entry("POST", "https://shop.example.com/api/search", { status: 200, text: "hats" }, "{\"q\":\"hats\"}")
@@ -921,24 +923,30 @@ describe("A HAR an export writes", () => {
       const search = "https://shop.example.com/api/search"
       const { log } = Har.logOf(
         [
-          answered(sent("POST", search, "application/json", "Q1.0"), {
-            status: 200,
-            headers: {
-              "content-type": "application/json",
-              "set-cookie": [
-                "seen=1; Path=/; Domain=.example.com; Expires=Fri, 30 Oct 2026 12:00:00 GMT; HttpOnly",
-                "flavor=oat; Path=/a=b; SameSite=Lax; Expires=someday"
-              ].join("\n")
-            }
-          }, { request: json(`{"q":"shoes"}`), response: json(`["boots"]`) }),
-          answered(sent("POST", search, "application/json", "Q2.0"), {
-            status: 200,
-            headers: { "content-type": "application/json" }
-          }, { request: json(`{"q":"hats"}`), response: json(`["caps"]`) }),
-          answered(sent("PUT", "https://shop.example.com/logo", "image/png", "Q3.0"), {
-            status: 201,
-            headers: { "content-type": "image/png" }
-          }, { request: png, response: png })
+          answered(
+            sent("POST", search, "application/json", "Q1.0"),
+            {
+              status: 200,
+              headers: {
+                "content-type": "application/json",
+                "set-cookie": [
+                  "seen=1; Path=/; Domain=.example.com; Expires=Fri, 30 Oct 2026 12:00:00 GMT; HttpOnly",
+                  "flavor=oat; Path=/a=b; SameSite=Lax; Expires=someday"
+                ].join("\n")
+              }
+            },
+            { request: json(`{"q":"shoes"}`), response: json(`["boots"]`) }
+          ),
+          answered(
+            sent("POST", search, "application/json", "Q2.0"),
+            { status: 200, headers: { "content-type": "application/json" } },
+            { request: json(`{"q":"hats"}`), response: json(`["caps"]`) }
+          ),
+          answered(
+            sent("PUT", "https://shop.example.com/logo", "image/png", "Q3.0"),
+            { status: 201, headers: { "content-type": "image/png" } },
+            { request: png, response: png }
+          )
         ],
         [],
         clock,
@@ -955,14 +963,17 @@ describe("A HAR an export writes", () => {
       const [shoesEntry, , logoEntry] = log.log.entries
       // A cookie as the response set it, its domain's dot kept, but its expiry in ISO 8601 as HAR has it, and
       // left out where it isn't a date
-      assert.deepStrictEqual(shoesEntry!.response.cookies, [{
-        name: "seen",
-        value: "1",
-        path: "/",
-        domain: ".example.com",
-        expires: "2026-10-30T12:00:00.000Z",
-        httpOnly: true
-      }, { name: "flavor", value: "oat", path: "/a=b", sameSite: "Lax" }])
+      assert.deepStrictEqual(shoesEntry!.response.cookies, [
+        {
+          name: "seen",
+          value: "1",
+          path: "/",
+          domain: ".example.com",
+          expires: "2026-10-30T12:00:00.000Z",
+          httpOnly: true
+        },
+        { name: "flavor", value: "oat", path: "/a=b", sameSite: "Lax" }
+      ])
       // A body that isn't text is base64: a response's says so in HAR's `encoding`, a request's in `_encoding`
       assert.strictEqual(logoEntry!.response.content.encoding, "base64")
       assert.strictEqual(logoEntry!.request.postData?._encoding, "base64")
@@ -1438,10 +1449,11 @@ describe("A HAR an export writes", () => {
 
   it("writes a response's body and transfer sizes as the hop's end counted them, and what decoding saved", () => {
     const get = sent("GET", "https://shop.example.com/", "text/plain", "Q1.0")
-    const hop = answered(get, { status: 200, headers: { "content-type": "text/plain" } }, {
-      request: bytes(""),
-      response: bytes("x".repeat(100))
-    })
+    const hop = answered(
+      get,
+      { status: 200, headers: { "content-type": "text/plain" } },
+      { request: bytes(""), response: bytes("x".repeat(100)) }
+    )
     const counted = (transferBytes: Option.Option<number>, bodyBytes: Option.Option<number>) =>
       entryOf({
         ...hop,
@@ -1468,10 +1480,11 @@ describe("A HAR an export writes", () => {
 
   it("writes the header blocks a failed hop counted before it failed, and no body or transfer total", () => {
     const get = sent("GET", "https://shop.example.com/", "text/plain", "Q1.0")
-    const hop = answered(get, { status: 200, headers: { "content-type": "text/plain" } }, {
-      request: bytes(""),
-      response: bytes("")
-    })
+    const hop = answered(
+      get,
+      { status: 200, headers: { "content-type": "text/plain" } },
+      { request: bytes(""), response: bytes("") }
+    )
     const written = entryOf({
       ...hop,
       end: Option.some({
@@ -1490,10 +1503,11 @@ describe("A HAR an export writes", () => {
   it("keeps a MIME type's parameters, in a response's content and a request's postData", () => {
     const upload = sent("POST", "https://shop.example.com/upload", "multipart/form-data; boundary=x", "Q1.0")
     const written = entryOf(
-      answered(upload, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } }, {
-        request: bytes("--x--"),
-        response: bytes("<p>é</p>")
-      }),
+      answered(
+        upload,
+        { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
+        { request: bytes("--x--"), response: bytes("<p>é</p>") }
+      ),
       ["requestBodies"]
     )
     assert.strictEqual(written.response.content.mimeType, "text/html; charset=utf-8")
@@ -1505,10 +1519,11 @@ describe("A HAR an export writes", () => {
     const invalid = new Uint8Array([0x61, 0xff, 0xfe])
     const post = sent("POST", "https://shop.example.com/notes", "text/plain", "Q1.0")
     const written = entryOf(
-      answered(post, { status: 200, headers: { "content-type": "text/plain" } }, {
-        request: invalid,
-        response: invalid
-      }),
+      answered(
+        post,
+        { status: 200, headers: { "content-type": "text/plain" } },
+        { request: invalid, response: invalid }
+      ),
       ["requestBodies"]
     )
     assert.strictEqual(written.response.content.text, "Yf/+")
@@ -1520,10 +1535,11 @@ describe("A HAR an export writes", () => {
     const text = "\uFEFFhello"
     const post = sent("POST", "https://shop.example.com/notes", "text/plain", "Q1.0")
     const written = entryOf(
-      answered(post, { status: 200, headers: { "content-type": "text/plain" } }, {
-        request: bytes(text),
-        response: bytes(text)
-      }),
+      answered(
+        post,
+        { status: 200, headers: { "content-type": "text/plain" } },
+        { request: bytes(text), response: bytes(text) }
+      ),
       ["requestBodies"]
     )
     assert.strictEqual(written.response.content.text, text)
@@ -1540,13 +1556,16 @@ describe("A HAR an export writes", () => {
 
   it("reads a Set-Cookie's Max-Age as its expiry from the response's time, before its Expires", () => {
     const written = entryOf(
-      withCookies({}, {
-        "set-cookie": [
-          "a=1; Expires=Fri, 30 Oct 2026 12:00:00 GMT; Max-Age=60",
-          "b=2; Max-Age=0",
-          "c=3; Max-Age=soon; Expires=Fri, 30 Oct 2026 12:00:00 GMT"
-        ].join("\n")
-      }),
+      withCookies(
+        {},
+        {
+          "set-cookie": [
+            "a=1; Expires=Fri, 30 Oct 2026 12:00:00 GMT; Max-Age=60",
+            "b=2; Max-Age=0",
+            "c=3; Max-Age=soon; Expires=Fri, 30 Oct 2026 12:00:00 GMT"
+          ].join("\n")
+        }
+      ),
       ["cookies"]
     )
     assert.deepStrictEqual(written.response.cookies, [
@@ -1573,10 +1592,7 @@ describe("A HAR an export writes", () => {
 
   it("redacts the value of a cookie with no name, in its headers and its cookies", () => {
     const written = entryOf(withCookies({ cookie: "a=1; token" }, { "set-cookie": "secret; Path=/" }))
-    assert.deepStrictEqual(written.request.cookies, [{ name: "a", value: "REDACTED" }, {
-      name: "",
-      value: "REDACTED"
-    }])
+    assert.deepStrictEqual(written.request.cookies, [{ name: "a", value: "REDACTED" }, { name: "", value: "REDACTED" }])
     assert.deepStrictEqual(written.request.headers, [{ name: "cookie", value: "a=REDACTED; REDACTED" }])
     assert.deepStrictEqual(written.response.cookies, [{ name: "", value: "REDACTED", path: "/" }])
     assert.deepStrictEqual(

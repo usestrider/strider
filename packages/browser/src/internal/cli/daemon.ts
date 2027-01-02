@@ -491,8 +491,12 @@ export const commands = (getDaemon: () => Daemon) => {
       Effect.flatMap(
         onPage((page) => ({ page, url, ...(Option.isSome(waitUntil) ? { waitUntil: waitUntil.value } : {}) })),
         (params) =>
-          tool("goto", params, (outcome) =>
-            Effect.succeed({ text: `at ${outcome.url}${outcome.status === undefined ? "" : ` (${outcome.status})`}` }))
+          tool(
+            "goto",
+            params,
+            (outcome) =>
+              Effect.succeed({ text: `at ${outcome.url}${outcome.status === undefined ? "" : ` (${outcome.status})`}` })
+          )
       )
   )
   const back = Command.make(
@@ -595,8 +599,11 @@ export const commands = (getDaemon: () => Daemon) => {
           ...(failed ? { failed } : {})
         })),
         (params) =>
-          tool("history", params, (entries) =>
-            Effect.succeed({ text: entries.length === 0 ? `no ${kind} recorded` : entries.join("\n") }))
+          tool(
+            "history",
+            params,
+            (entries) => Effect.succeed({ text: entries.length === 0 ? `no ${kind} recorded` : entries.join("\n") })
+          )
       )
   )
   const route = Command.make(

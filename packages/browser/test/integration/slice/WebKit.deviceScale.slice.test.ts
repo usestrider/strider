@@ -78,10 +78,10 @@ layer(NodeServices.layer, { excludeTestServices: true, timeout })((it) => {
         yield* Effect.gen(function*() {
           const context = yield* Browser.newContext({ emulation: { viewport } })
           const page = yield* context.newPage
-          yield* adapter.declare({ _tag: "Browser" }, {
-            _tag: "Override",
-            override: { _tag: "Viewport", ...viewport, deviceScaleFactor: 1, mobile: false }
-          })
+          yield* adapter.declare(
+            { _tag: "Browser" },
+            { _tag: "Override", override: { _tag: "Viewport", ...viewport, deviceScaleFactor: 1, mobile: false } }
+          )
           assert.deepStrictEqual(
             yield* page.evaluateInMainWorld(() => [innerWidth, devicePixelRatio]),
             [375, 2]
@@ -115,10 +115,10 @@ layer(NodeServices.layer, { excludeTestServices: true, timeout })((it) => {
                   })
               }
             })
-            yield* adapter.declare({ _tag: "Browser" }, {
-              _tag: "Override",
-              override: { _tag: "Viewport", ...viewport, mobile: false }
-            })
+            yield* adapter.declare(
+              { _tag: "Browser" },
+              { _tag: "Override", override: { _tag: "Viewport", ...viewport, mobile: false } }
+            )
             return adapter
           })
         ).pipe(Layer.provide(socketConnector))
@@ -163,14 +163,16 @@ layer(NodeServices.layer, { excludeTestServices: true, timeout })((it) => {
               }
             })
             // The default context keeps its own viewport; only future contexts inherit the broader one.
-            yield* adapter.declare({ _tag: "UserContext", context: adapter.defaultContext }, {
-              _tag: "Override",
-              override: { _tag: "Viewport", ...viewport, deviceScaleFactor: 1, mobile: false }
-            })
-            const declaration = yield* Effect.exit(adapter.declare({ _tag: "Browser" }, {
-              _tag: "Override",
-              override: { _tag: "Viewport", ...viewport, deviceScaleFactor: 1.5, mobile: false }
-            }))
+            yield* adapter.declare(
+              { _tag: "UserContext", context: adapter.defaultContext },
+              { _tag: "Override", override: { _tag: "Viewport", ...viewport, deviceScaleFactor: 1, mobile: false } }
+            )
+            const declaration = yield* Effect.exit(
+              adapter.declare(
+                { _tag: "Browser" },
+                { _tag: "Override", override: { _tag: "Viewport", ...viewport, deviceScaleFactor: 1.5, mobile: false } }
+              )
+            )
             if (Exit.isFailure(declaration)) {
               const error = Option.getOrUndefined(Exit.findErrorOption(declaration))
               assert.strictEqual(error?.reason._tag, "Unsupported")
@@ -229,10 +231,13 @@ layer(NodeServices.layer, { excludeTestServices: true, timeout })((it) => {
                     })
                 }
               })
-              yield* adapter.declare({ _tag: "Browser" }, {
-                _tag: "Override",
-                override: { _tag: "Viewport", ...viewport, deviceScaleFactor: browserScale, mobile: false }
-              })
+              yield* adapter.declare(
+                { _tag: "Browser" },
+                {
+                  _tag: "Override",
+                  override: { _tag: "Viewport", ...viewport, deviceScaleFactor: browserScale, mobile: false }
+                }
+              )
               return adapter
             })
           ).pipe(Layer.provide(socketConnector))
@@ -257,8 +262,10 @@ layer(NodeServices.layer, { excludeTestServices: true, timeout })((it) => {
             }
             yield* Effect.addFinalizer(() => adapter.removeUserContext(created.value).pipe(Effect.orDie))
             const page = yield* adapter.createPage(created.value)
-            const realm = yield* facts.when("RealmAdded", (fact) =>
-              fact.kind._tag === "Window" && fact.kind.navigable === page && fact.kind.world._tag === "Main")
+            const realm = yield* facts.when(
+              "RealmAdded",
+              (fact) => fact.kind._tag === "Window" && fact.kind.navigable === page && fact.kind.world._tag === "Main"
+            )
             const result = yield* adapter.evaluate(realm.realm, {
               functionDeclaration: "() => [innerWidth, devicePixelRatio]",
               arguments: [],

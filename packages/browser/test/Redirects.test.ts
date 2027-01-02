@@ -278,10 +278,12 @@ describe("Scoped redirect evidence", () => {
           evidence: "test"
         })
         if (mismatch === "none") assert.isTrue(Option.isNone(yield* links.to(first)))
-        else {assert.strictEqual(
+        else {
+          assert.strictEqual(
             (yield* Effect.flip(links.to(first))).reason._tag,
             mismatch === "notRetained" ? "RedirectUnavailable" : "RedirectUnknown"
-          )}
+          )
+        }
         // An observed link remains authoritative even when terminal navigation evidence is retained.
         const second = yield* send("navigation.1", Option.some(navigation))
         assert.strictEqual(Option.getOrThrow(yield* links.to(first)), second)

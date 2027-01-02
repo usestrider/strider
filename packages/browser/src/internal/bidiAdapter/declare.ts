@@ -362,8 +362,12 @@ const applyScriptsSwitch = Effect.fnUntraced(function*(
 /** Reconciles surviving resources after a close/removal failed, independently for each native target. */
 export const recoverViewport = (state: State, scope: Adapter.DeclarationScope) =>
   DeclarationCleanup.owned(
-    applyViewport(state, scope, (command, target) =>
-      Cleanup.report(Cleanup.bounded(command), `BiDi viewport recovery could not restore ${JSON.stringify(target)}`))
+    applyViewport(
+      state,
+      scope,
+      (command, target) =>
+        Cleanup.report(Cleanup.bounded(command), `BiDi viewport recovery could not restore ${JSON.stringify(target)}`)
+    )
       .pipe(Operation.detached, Effect.provideService(ProtocolClient.CommandDeadline, Option.none())),
     state.cleanupScope
   )
