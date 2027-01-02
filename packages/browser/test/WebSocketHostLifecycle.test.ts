@@ -1913,7 +1913,7 @@ for (const kind of ["observation", "route"] as const) {
     }))
 }
 
-it.effect("ends a routed socket whose ack finds its realm gone, closing its handler's scope", () => {
+it.effect("ends a routed socket whose send finds its realm gone, closing its handler's scope", () => {
   const closed = Deferred.makeUnsafe<void>()
   const opened = Deferred.makeUnsafe<void>()
   const sending = Deferred.makeUnsafe<void>()

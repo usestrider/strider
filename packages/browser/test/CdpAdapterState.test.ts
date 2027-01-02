@@ -11474,8 +11474,6 @@ describe("CDP click cleanup", () => {
     ).pipe(Effect.scoped))
 })
 
-// ── A redirect's headers ──
-
 describe("CDP script calls into a page being left", () => {
   /** A page with a cross-site iframe and that iframe's worker, each with a realm on a session of its own. */
   const leaving = Effect.fnUntraced(function*(traversal: boolean, responded = false) {
@@ -11576,7 +11574,7 @@ describe("CDP script calls into a page being left", () => {
     ] as const
   ) {
     for (const [what, pick] of [["iframe", "iframe"], ["iframe's worker", "worker"]] as const) {
-      it.effect(`holds a call into an ${what} once ${when}, until the commit ends it`, () =>
+      it.effect(`holds a call into an ${what} once ${when}, until ${pick === "worker" ? "the worker ends" : "the commit ends it"}`, () =>
         withProtocolScheduler((drain) =>
           Effect.gen(function*() {
             const harness = yield* leaving(!responded, responded)
@@ -11626,6 +11624,8 @@ describe("CDP script calls into a page being left", () => {
       assert.deepStrictEqual(sent, ["added"])
     }).pipe(Effect.scoped))
 })
+
+// ── A redirect's headers ──
 
 const origin = "http://127.0.0.1:8000"
 
