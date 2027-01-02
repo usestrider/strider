@@ -1943,7 +1943,9 @@ export interface Page extends ReadonlyPage {
    *
    * A page restored from the back/forward cache catches up: a route added while it was cached takes its requests, and
    * one removed no longer does. Restored by a history traversal of Strider's, it catches up before that returns, though
-   * the traversal can return first while a dialog is open or as the page is left again.
+   * the traversal can return first while a dialog is open or as the page is left again. After a restore the page starts
+   * itself, such as by `history.back()`, Chromium catches up soon after, and on Firefox and stock WebKit the routes
+   * apply from the start, except in Firefox's iframes (below).
    *
    * **Gotchas**
    *
@@ -1975,8 +1977,12 @@ export interface Page extends ReadonlyPage {
    * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
    * request, response, or failure is reported for it.
    *
-   * A restored page's own `pageshow` runs before it catches up, so a route added meanwhile can miss a request made
-   * there: on Chromium in the page and its same-site iframes, and on Firefox in its iframes.
+   * On Chromium, a restored page's own `pageshow` runs before it catches up: where no route applied to the page as it
+   * was left, a request made there by the page or a same-site iframe can miss one added meanwhile.
+   *
+   * On Firefox, a restored page's iframes can miss the page's routes, kept or added: what they request in `pageshow`
+   * goes to the network, and after a restore the page starts itself, so does what they request later. A route on the
+   * context takes these requests.
    *
    * A request sent from a `pagehide` handler, such as an analytics beacon, can go past the routes. In every browser
    * they miss the ones sent as the page closes. On Chromium, such requests from a cross-site iframe can bypass routes
