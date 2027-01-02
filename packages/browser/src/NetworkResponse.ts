@@ -528,8 +528,9 @@ export const withBodyLimit: {
  * separately from its last bytes, or one with an empty body the page never reads. Reading its body fails with
  * `BodyUnavailable`, `why: "failed"`; with `body: "stream"`, that can come after every byte. Chromium 157 fixes it.
  *
- * On Chromium, leaving a page ends the stream of a body still arriving for a cross-site iframe or a dedicated worker:
- * it fails with `BodyUnavailable`, `why: "evicted"`, even if the page is restored and the request finishes.
+ * On Chromium, leaving a page can end the stream of a body still arriving for a cross-site iframe or a dedicated
+ * worker, as the browser may stop sending its bytes: it then fails with `BodyUnavailable`, `why: "evicted"`, even if
+ * the page is restored and the request finishes.
  *
  * On stock WebKit, a 401 response waits for its body before it is delivered. On Firefox, a challenged 401 or 407
  * that Firefox declines without prompting (such as `fetch` with `credentials: "omit"`) is likewise delivered once
@@ -643,8 +644,9 @@ export const next: {
  * separately from its last bytes, or one with an empty body the page never reads. Reading its body fails with
  * `BodyUnavailable`, `why: "failed"`; with `body: "stream"`, that can come after every byte. Chromium 157 fixes it.
  *
- * On Chromium, leaving a page ends the stream of a body still arriving for a cross-site iframe or a dedicated worker:
- * it fails with `BodyUnavailable`, `why: "evicted"`, even if the page is restored and the request finishes.
+ * On Chromium, leaving a page can end the stream of a body still arriving for a cross-site iframe or a dedicated
+ * worker, as the browser may stop sending its bytes: it then fails with `BodyUnavailable`, `why: "evicted"`, even if
+ * the page is restored and the request finishes.
  *
  * On stock WebKit, a 401 response waits for its body before it is delivered. On Firefox, a challenged 401 or 407
  * that Firefox declines without prompting (such as `fetch` with `credentials: "omit"`) is likewise delivered once
