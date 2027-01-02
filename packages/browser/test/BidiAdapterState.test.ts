@@ -21463,19 +21463,27 @@ const navigatedByPage = Effect.fnUntraced(function*(
   /** Whether the tab has left a document, rather than still being in its first about:blank. */
   left = true,
   /** Whether the restored window holds its answer to whether anything replaced a navigation, until `answerPage`. */
-  holdsAnswer = false
+  holdsAnswer = false,
+  /** Whether listing the window's realms waits for `answerList`. */
+  holdsList = false
 ) {
   const answered = yield* Deferred.make<void>()
   const pageAnswered = yield* Deferred.make<void>()
   if (!holdsAnswer) yield* Deferred.succeed(pageAnswered, undefined)
   /** The realms Firefox lists for the window. */
   const listed = new Set(["S2"])
+  /** The realm of Strider's world that answers. */
+  const world2 = { realm: "S2" }
+  const listAnswered = yield* Deferred.make<void>()
+  if (!holdsList) yield* Deferred.succeed(listAnswered, undefined)
   const asked: Array<string> = []
   const root = {
     key: undefined,
     send: (command: { method: string; params: { expression?: string; target?: { sandbox?: string } } }) => {
       if (command.method === "script.getRealms") {
-        return Effect.succeed({ realms: Array.from(listed, (realm) => ({ realm })) })
+        // Listed as it is asked, however long the answer takes
+        const realms = Array.from(listed, (realm) => ({ realm }))
+        return Effect.as(Deferred.await(listAnswered), { realms })
       }
       if (command.method !== "script.evaluate") return Effect.never
       asked.push(command.method)
@@ -21488,9 +21496,9 @@ const navigatedByPage = Effect.fnUntraced(function*(
       if (command.params.expression === "performance.timeOrigin") {
         return Effect.succeed({ type: "success", realm, result: number })
       }
-      return Effect.as(Deferred.await(answered), {
+      return Effect.map(Deferred.await(answered), () => ({
         type: "success",
-        realm,
+        realm: command.params.target?.sandbox === undefined ? realm : world2.realm,
         result: {
           type: "array",
           value: [
@@ -21499,7 +21507,7 @@ const navigatedByPage = Effect.fnUntraced(function*(
             number
           ]
         }
-      })
+      }))
     },
     sendSequenced: (command: { method: string }) =>
       Effect.succeed({
@@ -21543,6 +21551,8 @@ const navigatedByPage = Effect.fnUntraced(function*(
     drop: (id: string, url: string) =>
       event("network.fetchError", { ...documentRequest(id, url), errorText: "NS_BINDING_ABORTED" }),
     listed,
+    world2,
+    answerList: Effect.andThen(Deferred.succeed(listAnswered, undefined), settle),
     realmCreated: (realm: string) =>
       Effect.andThen(
         Effect.suspend(() => {
@@ -21630,6 +21640,81 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
       world.listed.delete("R2")
       yield* world.release
       assert.deepStrictEqual(world.outcomes(), [])
+    }))
+
+  // Firefox 158, restoring a page that shows an alert: the window gets new realm ids, and the old ones aren't ended
+  it.effect("leaves out of a restored document the realms the window had before under other ids", () =>
+    Effect.gen(function*() {
+      const world = yield* navigatedByPage(["http://past.example/", "complete"])
+      const { event, page, state } = world
+      const realm = (id: string, sandbox?: string) =>
+        event("script.realmCreated", {
+          realm: id,
+          context: page.bidi,
+          type: "window",
+          origin: "null",
+          ...(sandbox === undefined ? {} : { sandbox })
+        })
+      const log = (id: string) => event("log.entryAdded", logEntry(id, page.bidi, ["console", "shown", 5]))
+      yield* world.start("N1", "http://past.example/")
+      yield* world.realmDestroyed("R1")
+      yield* world.realmCreated("R2")
+      yield* log("R2")
+      yield* event("script.realmCreated", {
+        realm: "W1",
+        type: "dedicated-worker",
+        owners: ["R2"],
+        origin: "http://past.example/worker.js"
+      })
+      yield* realm("R3")
+      yield* realm("S3", WorldNames.wire(state.worlds, "__strider_utility__"))
+      // Firefox sends the window's new realm what the window logged
+      yield* log("R3")
+      world.listed.clear()
+      world.listed.add("R3").add("S3")
+      world.world2.realm = "S3"
+      const before = world.facts.length
+      yield* world.release
+      yield* log("R2")
+      assert.deepStrictEqual(world.outcomes(), ["Restored"])
+      const live = ["R3", "S3"].map((id) => state.realms.get(id as Script.Realm)!)
+      assert.deepStrictEqual(Array.from(page.document!.realms), live)
+      const facts = world.facts.slice(before)
+      assert.deepStrictEqual(
+        facts.flatMap((fact) => fact._tag === "RealmAdded" && fact.kind._tag === "Window" ? [fact.realm] : []),
+        live.map((each) => each.id)
+      )
+      assert.deepStrictEqual(
+        facts.flatMap((fact) => fact._tag === "ConsoleMessage" ? [[fact.message.text, fact.realm]] : []),
+        [["shown", Option.some(live[0]!.id)]]
+      )
+      assert.strictEqual(state.realms.get("W1" as Script.Realm)!.owner, live[0])
+      assert.isFalse(state.realms.has("R2" as Script.Realm))
+      assert.isFalse(state.realms.has("S2" as Script.Realm))
+    }))
+
+  it.effect("leaves a restore to a main realm announced after the window's realms were asked for", () =>
+    Effect.gen(function*() {
+      const world = yield* navigatedByPage(["http://past.example/", "complete"], 10, true, false, true)
+      yield* world.start("N1", "http://past.example/")
+      yield* world.realmDestroyed("R1")
+      yield* world.realmCreated("R2")
+      yield* world.release
+      // Announced while the list that holds R2 is on its way
+      world.listed.delete("R2")
+      world.listed.add("R3")
+      yield* world.event("script.realmCreated", {
+        realm: "R3",
+        context: world.page.bidi,
+        type: "window",
+        origin: "null"
+      })
+      yield* world.answerList
+      assert.deepStrictEqual(world.outcomes(), ["Restored"])
+      assert.deepStrictEqual(
+        Array.from(world.page.document!.realms, (each) => each.bidi),
+        ["S2", "R3"]
+      )
     }))
 
   it.effect("takes a document committed before its realm answers for a new one", () =>
