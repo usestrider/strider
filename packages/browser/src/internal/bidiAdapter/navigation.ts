@@ -234,6 +234,7 @@ const replacedAt = (load: NavigationEntry | undefined, url: string) => {
 /** Bounds an earlier load's document, committed under `bidi`, by that load's own start, where it had one. */
 const boundByStart = (document: DocumentEntry, bidi: string, startedAt: number | undefined) => {
   if (startedAt !== undefined) document.navigationStarts = new Map([[bidi, startedAt]])
+  document.loadStart = startedAt
 }
 
 /**
@@ -358,6 +359,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
       "bidi:browsingContext.navigationCommitted"
     )
     document.committedAt = params.timestamp
+    document.loadStart = replacedLoad?.id === earlier ? replacedLoad.startedAt : rejected?.startedAt
     if (rejected?.id === earlier) navigable.failedNavigation = undefined
     if (waitingIds(navigable).size > 0) {
       navigable.stale = { bidi, by: earlier, document: document.id, dropped: false }
@@ -424,6 +426,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     }
   }
   document.navigationStarts = new Map(navigation.starts)
+  document.loadStart = navigation.starts.get(bidi)
   endNavigation(
     state,
     navigation,
@@ -1346,7 +1349,9 @@ const commitRestored = (
   /** What was held, where the caller had to take it before this. */
   taken?: Array<HeldEvent>,
   /** Waiting realms the window no longer lists (`commit`). */
-  stale?: ReadonlySet<RealmEntry>
+  stale?: ReadonlySet<RealmEntry>,
+  /** When the load that brought the restored document back started: a load it overtook's, where it did. */
+  loadStart = entry.startedAt
 ) => {
   // A restored page that has changed its URL already, as the held history updates show, is looked for at the one the
   // traversal was announced at first: the new one may be another document's
@@ -1374,6 +1379,7 @@ const commitRestored = (
   // by a readiness event on a document already complete.
   document.interactive = true
   document.complete = true
+  document.loadStart = loadStart
   addFrames(held, restoration.destroyed)
   endNavigation(state, entry, { _tag: "Restored", document: document.id }, evidence)
 }
@@ -1389,8 +1395,9 @@ const stringOf = (value: Script.RemoteValue | undefined) => value?.type === "str
  * world: Firefox records promise stacks from a realm's first evaluation, so one in the page's own world would change
  * what a loading page sees. The `about:blank` Firefox shows
  * for a moment before many new pages answers so too, as does a new `about:blank` before its commit: one counts as
- * restored only where the navigation was announced at it, after the page left an earlier document, and it is older than
- * the navigation.
+ * restored only where the navigation was announced at it, and it was made before the load of the document being left
+ * started (`DocumentEntry.loadStart`). A new one is made after that document has committed, so the order tells the two
+ * apart however little time passes.
  */
 const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNavigation.Id) => {
   const released = Deferred.makeUnsafe<void>()
@@ -1421,7 +1428,6 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
     const [href, readyState, timeOrigin] = result.result.value ?? []
     const url = stringOf(href)
     if (url === undefined || stringOf(readyState) !== "complete") return
-    // A new `about:blank`'s time can read a few milliseconds before the start, and a restored one's much more
     const origin = timeOrigin?.type === "number" ? Number(timeOrigin.value) : undefined
     // Strider's world doesn't name the main realm beside it, and Firefox can replace one it announced without
     // reporting its end, as while a restored page's dialog is open: the window's realms, listed after the answer,
@@ -1445,7 +1451,9 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
       if (!valid(realm) || entry === undefined || !mainLeft(navigable)) return undefined
       if (navigable.pendingRealms.some(newer)) return undefined
       if (url !== "about:blank") return entry
-      const older = navigable.past.size > 0 && origin !== undefined && origin < Math.min(...entry.starts.values()) - 50
+      // Not against the navigation's own start, which a new one's time can read a few milliseconds before
+      const since = navigable.document?.loadStart
+      const older = origin !== undefined && since !== undefined && origin < since
       return older && Kit.normalize(entry.url) === url ? entry : undefined
     }
     // The reply bypasses the fold worker: a commit received before it is folded first
@@ -1462,6 +1470,7 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
       if (entry === undefined) return
       // Taken before the navigation it overtook ends
       const held = restoration.held.splice(0)
+      const { startedAt } = entry
       // One going somewhere else: the page's traversal overtook it, and Firefox announces no start of its own
       if (entry.fromCommand || entry.documentHop !== undefined) {
         const traversal = state.ids.navigation()
@@ -1471,7 +1480,7 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
           initiatedAs: "traversal"
         }, true)
       }
-      commitRestored(state, navigable, restoration, entry, realm, url, evidence, addFrames, held, stale)
+      commitRestored(state, navigable, restoration, entry, realm, url, evidence, addFrames, held, stale, startedAt)
     })
   })
   let asking = 0

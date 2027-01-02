@@ -1108,7 +1108,7 @@ export const addNavigable = (state: State, info: {
   const readinessUntil = adopted
     ? Option.orElse(state.setupWait.running(), () => state.setupWait.asked(document.navigable.context.id))
     : setupUntil(state, document.navigable)
-  state.buffer.later(askReadiness(state, document).pipe(SetupWait.waitingUntil(readinessUntil)))
+  state.buffer.later(askReadiness(state, document, adopted).pipe(SetupWait.waitingUntil(readinessUntil)))
   // BiDi scopes declarations natively, so a new page is ready as it appears, but for Firefox's scripts-off
   // switch, which an observer sets outside BiDi: it is held, published and returned once the switch is confirmed off
   if (parent === undefined) {
@@ -1137,13 +1137,17 @@ const setupUntil = (state: State, navigable: NavigableEntry) =>
  * Strider's sandbox, which runs with the page's scripts off; a failure, such as a context that closed, reports
  * nothing. A page that is blocked may never reply, and a BiDi session's commands don't end with their context, so
  * the wait ends when the document is replaced or its context removed.
+ *
+ * An adopted document's load wasn't seen to start, so it is also asked the time, which stands in for that start
+ * (`DocumentEntry.loadStart`). It is read as `performance.timeOrigin` plus `performance.now()`, on the clock documents'
+ * time origins are on, which the system clock can move away from.
  */
-const askReadiness = (state: State, document: DocumentEntry) => {
+const askReadiness = (state: State, document: DocumentEntry, adopted: boolean) => {
   const navigable = document.navigable
   const starts = navigable.crossDocumentStarts
   const generation = document.generation
   return state.send(Script.evaluate({
-    expression: "document.readyState",
+    expression: adopted ? "[document.readyState, performance.timeOrigin + performance.now()]" : "document.readyState",
     target: { context: navigable.bidi, sandbox: WorldNames.wire(state.worlds, "__strider_utility__") },
     awaitPromise: false,
     resultOwnership: "none"
@@ -1154,7 +1158,10 @@ const askReadiness = (state: State, document: DocumentEntry) => {
           navigable.removed || navigable.document !== document || document.generation !== generation ||
           navigable.crossDocumentStarts !== starts
         ) return
-        const readyState = reply.type === "success" && reply.result.type === "string" ? reply.result.value : undefined
+        const result = reply.type === "success" ? reply.result : undefined
+        const [answer, now] = result?.type === "array" ? result.value ?? [] : [result]
+        if (now?.type === "number") document.loadStart = Number(now.value)
+        const readyState = answer?.type === "string" ? answer.value : undefined
         if (readyState !== "interactive" && readyState !== "complete") return
         if (!document.interactive && !document.complete) {
           document.interactive = true

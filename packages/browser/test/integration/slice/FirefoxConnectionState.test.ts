@@ -70,8 +70,13 @@ const nested = `const inner = ${worker(`postMessage("up"); ${idle}`)}; inner.onm
 /**
  * Opens each tab's document over a BiDi session of its own, and waits for the ready message of each worker it expects.
  * The first tab is the one the browser started with. The session ends before this returns, leaving what `after` ran.
+ * The page itself then goes to each of `next`, as Firefox before 161 can drop a page a command leaves from its
+ * back/forward cache (`leaveFromPage.ts`).
  */
-const openTabs = (endpoint: string, tabs: ReadonlyArray<{ readonly url: string; readonly then?: ReadonlyArray<string>; readonly after?: string }>) =>
+const openTabs = (
+  endpoint: string,
+  tabs: ReadonlyArray<{ readonly url: string; readonly next?: ReadonlyArray<string>; readonly after?: string }>
+) =>
   Effect.promise(async () => {
     const ws = new WebSocket(`${endpoint}/session`)
     await new Promise((resolve) => (ws.onopen = resolve))
@@ -95,15 +100,28 @@ const openTabs = (endpoint: string, tabs: ReadonlyArray<{ readonly url: string; 
       const context = index === 0
         ? contexts[0].context
         : (await call("browsingContext.create", { type: "tab" })).context
-      for (const url of [tab.url, ...tab.then ?? []]) {
-        await call("browsingContext.navigate", { context, url, wait: "complete" })
-      }
+      await call("browsingContext.navigate", { context, url: tab.url, wait: "complete" })
       // Waits for the document's workers to be running
       await call("script.evaluate", {
         expression: "window.ready",
         target: { context },
         awaitPromise: true
       })
+      for (const url of tab.next ?? []) {
+        await call("session.subscribe", { events: ["browsingContext.load"], contexts: [context] })
+        const loaded = new Promise<void>((resolve) => {
+          const listener = (message: MessageEvent) => {
+            const data = JSON.parse(String(message.data))
+            if (data.method !== "browsingContext.load" || data.params.url !== url) return
+            ws.removeEventListener("message", listener)
+            resolve()
+          }
+          ws.addEventListener("message", listener)
+        })
+        const expression = `setTimeout(() => { location.href = ${JSON.stringify(url)} })`
+        await call("script.evaluate", { expression, target: { context }, awaitPromise: false })
+        await loaded
+      }
       if (tab.after !== undefined) {
         await call("script.evaluate", { expression: tab.after, target: { context }, awaitPromise: false })
       }
@@ -124,7 +142,7 @@ it.live(
       const { endpoint } = yield* startable.start
       const page = (html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
       // A new tab's first about:blank is replaced, not kept in history
-      yield* openTabs(endpoint, [{ url: page("<p>first</p>"), then: ["about:blank", page("<p>second</p>")] }])
+      yield* openTabs(endpoint, [{ url: page("<p>first</p>"), next: ["about:blank", page("<p>second</p>")] }])
       const context = yield* Layer.build(
         startable.attach(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
       )

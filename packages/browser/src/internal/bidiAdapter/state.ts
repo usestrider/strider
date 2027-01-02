@@ -308,6 +308,13 @@ export interface DocumentEntry {
    * bound alone. An earlier load's document committed under a started navigation's identity has its own load's start.
    */
   navigationStarts?: ReadonlyMap<string, number> | undefined
+  /**
+   * A time by which any `about:blank` the page can be restored to from this document had been made, and before any it
+   * makes on leaving it (`watchForRestore`): when the load that brought the document in started, or, for one already
+   * there when Strider connected, when it was first asked about. Absent where neither is known: a first
+   * `about:blank`, and a commit or restore with no start received.
+   */
+  loadStart?: number | undefined
   readonly realms: Set<RealmEntry>
   /** Realms retired by `NoSuchFrame` while a same-origin replacement main realm was pending. */
   readonly displaced: Set<DisplacedRealm>

@@ -21931,7 +21931,7 @@ const navigatedByPage = Effect.fnUntraced(function*(
   /** The realms Firefox lists for the window. */
   const listed = new Set(["S2"])
   /** The realm of Strider's world that answers, and what it says of its document. */
-  const world2 = { realm: "S2", answer, origin }
+  const world2 = { realm: "S2", answer, origin, answered }
   const listAnswered = yield* Deferred.make<void>()
   if (!holdsList) yield* Deferred.succeed(listAnswered, undefined)
   const asked: Array<string> = []
@@ -21954,7 +21954,7 @@ const navigatedByPage = Effect.fnUntraced(function*(
       if (command.params.expression === "performance.timeOrigin") {
         return Effect.succeed({ type: "success", realm, result: number })
       }
-      return Effect.map(Deferred.await(answered), () => ({
+      return Effect.map(Deferred.await(world2.answered), () => ({
         type: "success",
         realm: command.params.target?.sandbox === undefined ? realm : world2.realm,
         result: {
@@ -22029,16 +22029,16 @@ const navigatedByPage = Effect.fnUntraced(function*(
         Effect.suspend(() =>
           event("script.realmCreated", {
             realm: world2.realm,
-          context: page.bidi,
-          type: "window",
-          origin: "null",
+            context: page.bidi,
+            type: "window",
+            origin: "null",
             sandbox: WorldNames.wire(state.worlds, "__strider_utility__")
           })
         )
       ),
     answerPage: Effect.andThen(Deferred.succeed(pageAnswered, undefined), settle),
     realmDestroyed: (realm: string) => event("script.realmDestroyed", { realm }),
-    release: Effect.andThen(Deferred.succeed(answered, undefined), settle),
+    release: Effect.andThen(Effect.suspend(() => Deferred.succeed(world2.answered, undefined)), settle),
     outcomes: () => facts.flatMap((fact) => fact._tag === "NavigationEnded" ? [fact.outcome._tag] : [])
   }
 })
@@ -22113,6 +22113,7 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
     world.world2.answer = [url, "complete"]
     world.world2.origin = origin
     world.world2.realm = `S${generation}`
+    world.world2.answered = yield* Deferred.make<void>()
     world.listed.add(world.world2.realm)
     yield* world.start(id, url, at)
     yield* world.realmCreated(`R${generation}`)
@@ -22125,7 +22126,7 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
       ["restores one made before the load of the document being left", 565, ["Restored"]],
       ["waits for the commit of a new one, made just before its own start", 603, []],
       ["waits for the commit of one made in the millisecond that load started", 589, []]
-    ] as const
+    ] satisfies ReadonlyArray<readonly [string, number, Array<"Restored">]>
   ) {
     it.effect(`an about:blank by the start of the current load: ${name}`, () =>
       Effect.gen(function*() {
