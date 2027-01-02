@@ -437,9 +437,11 @@ const attached = (
           state.buffer.later(Target.detachFromTarget({ sessionId: params.sessionId }).pipe(Protocol.on(parent.session)))
           return
         }
+        // A worker detached as it attached, as its page was left, still runs, so a restore attaches it again. Only the
+        // target's end, which drops this entry, says otherwise, and an attach handled after that end records nothing
         if (
           owner === undefined && (unplaced || loaderId !== undefined) &&
-          (parent.kind === "page" || parent.kind === "iframe") && state.control.received(key) === session
+          (parent.kind === "page" || parent.kind === "iframe") && state.discovered.has(info.targetId)
         ) {
           state.workerOwners.set(info.targetId, {
             page: parentPage.id,
@@ -458,12 +460,11 @@ const attached = (
       }
       target.event.target = target
       if (kind === "worker") {
-        // An attach held back can be handled after the target's end, which would never drop a new entry. A session that
-        // had ended by then reported nothing, as its `Runtime.enable` and `Log.enable` are sent only after this, so its
-        // tally isn't kept. The session holds its own, as it may still be replaying when the target's end is handled
+        // An attach held back can be handled after the target's end, which would never drop a new entry. The session
+        // holds its own, as it may still be replaying when the target's end is handled
         const known = state.workerReports.get(info.targetId)
         target.reported = known ?? {}
-        if (known === undefined && state.control.received(key) === session) {
+        if (known === undefined && state.discovered.has(info.targetId)) {
           state.workerReports.set(info.targetId, target.reported)
         }
       }
