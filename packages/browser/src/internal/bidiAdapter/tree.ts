@@ -944,6 +944,8 @@ export const startNavigation = (
       if (held !== undefined) {
         pending.overlaps = navigation
         navigation.overlaps = pending
+        // It hasn't been answered, so its document can still commit
+        navigation.tookOver = pending
         // Firefox may still restart an interrupted one whose document request it sent, unless a command replaced it
         if (
           held.by === undefined && (expected === null || expected === undefined) &&
@@ -965,6 +967,8 @@ export const startNavigation = (
     // The two overlapped, though the other may have ended: Firefox can label its requests as this one's too
     navigation.overlaps = held.from
     held.from.overlaps = navigation
+    // The load whose identity the request carried can have ended with its document still to come
+    if (held.from.ended) navigation.tookOver ??= held.from
   }
   if (!sameDocument && taken !== null && navigable.replaced !== undefined) {
     navigation.tookOver = navigable.replaced

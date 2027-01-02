@@ -483,14 +483,16 @@ Adapter responsibilities:
     committed no document, the URL is one of its own, and either the command never went there or the current hop of
     its request has no response yet, or, for an `http(s)` URL, which takes a request, there is no request yet. A hop
     sent again with credentials has had no response until its own starts, nor has one whose challenge is waiting for
-    an answer or for the credentials' retry; declining a challenge makes its 401 or 407 the response. The command
-    stays open for its own commit, which can be under the same identity, with no start, or under another that starts
-    again. If Firefox then drops the command's request, the replaced load supersedes it, as where Firefox drops the
-    request before that commit. The earlier document's readiness is bounded by its own load's start, not the
-    command's.
-    A command can replace a load that had itself replaced one, so the commit is the nearest such load's that ended
-    with no document and was going to the URL, looking no further than one that committed its own. A commit with no
-    start finds its load the same way.
+    an answer or for the credentials' retry; declining a challenge makes its 401 or 407 the response. Nor has a hop
+    whose response a route holds, until the route continues it. The command stays open for its own commit, which can
+    be under the same identity, with no start, or under another that starts again. If Firefox then drops the
+    command's request, the replaced load supersedes it, as where Firefox drops the request before that commit. The
+    earlier document's readiness is bounded by its own load's start, not the command's.
+    A command's start takes over from a load whose document can still commit: one it replaced, one still waiting for
+    the page to say whether anything replaced it, or the ended one whose identity its request carried. That load can
+    have taken over from another, so the commit is the nearest such load's that ended with no document and was going
+    to the URL, looking no further than one that committed its own. A commit with no start finds a replaced load the
+    same way.
     Firefox keeps one navigation per tab: until a command's registered identity `M` finishes or a later command replaces
     it, every start is labeled `M`. So a start under another identity `X` shows that `M` never starts, where `M` was
     registered first: the command's reply, or an event under `M`, was received before the start. If `X` is another

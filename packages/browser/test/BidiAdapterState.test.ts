@@ -9976,7 +9976,8 @@ describe("BidiAdapter state", () => {
       assert.strictEqual(createdBy(old), interrupted)
       assert.deepStrictEqual(
         outcomes(interrupted).map((outcome) => outcome._tag),
-        [options.fetchError === undefined ? "Superseded" : "Failed"]
+        // A request already out replaces nothing, so a page that answers has failed the load before the command starts
+        [options.fetchError === undefined && options.sentFirst !== "answered" ? "Superseded" : "Failed"]
       )
       if (options.mislabels === "restarted") {
         assert.isTrue(

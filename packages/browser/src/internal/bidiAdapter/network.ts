@@ -244,7 +244,6 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         if (held !== undefined) held.status = params.response.status
       }
       request.fromCache = params.response.fromCache
-      request.respondedHop = request.hop
       const response = new NetworkResponse.NetworkResponse({
         hop: request.hop,
         url: Urls.reportedSent(reportedUrl(params.request, params.response.url)),
@@ -261,19 +260,24 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       })
       request.challenge = undefined
       const context = networkContextOf(state, params, request)
+      // No document commits until a response is let go: one a route holds has answered only once it is (`resolve`)
+      const answered = () => request.respondedHop = request.hop
       if (!isChallengeResponse(context, params.request.request, response)) {
         for (const fact of preFacts) state.buffer.emit(fact)
         // A response a route holds is reported once the browser accepts the route's decision, as the page gets it
         const held = params.isBlocked &&
           pause(state, params, "response", requestSnapshot(params, request), Option.some(response))
-        if (!held) state.buffer.emit({ _tag: "ResponseReceived", response })
+        if (!held) {
+          answered()
+          state.buffer.emit({ _tag: "ResponseReceived", response })
+        }
         return
       }
       // A challenged 401 or 407 is the hop's response unless credentials answer it, which makes Firefox send the hop
       // again (beforeRequestSent above). Hold it and its pre-facts until Firefox answers without credentials, retries,
       // completes or fails the hop, or closes the page.
       if (params.isBlocked) {
-        pause(
+        const held = pause(
           state,
           params,
           "response",
@@ -283,8 +287,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           undefined,
           preFacts
         )
+        if (!held) answered()
         return
       }
+      answered()
       request.challenge = { preFacts, response, pendingContinue: false }
     })
     .on(Network.responseCompleted, (params, { state }) => {

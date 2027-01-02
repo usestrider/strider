@@ -417,7 +417,8 @@ export interface NavigationEntry extends Kit.NavigationNode {
   /** When it first started, kept after `starts` is cleared. */
   startedAt?: number | undefined
   /**
-   * The replaced load it took over from as it started, which can have taken over from another. Dropped once it
+   * The load it took over from as it started whose document can still commit: one replaced, one not yet answered
+   * for, or the one whose identity its request carried. That one can have taken over from another. Dropped once it
    * commits its own document.
    */
   tookOver?: NavigationEntry | undefined
@@ -517,7 +518,10 @@ export interface RequestEntry {
   readonly bidi: Network.Request
   redirects: number
   hop: NetworkRequest.HopId
-  /** The last hop whose response has started: a redirect's next hop has had none until its own starts. */
+  /**
+   * The last hop whose response went on to Firefox: as it started, or, held by a route, as the route let it go. A
+   * redirect's next hop, or one sent again with credentials, has had none until its own does.
+   */
   respondedHop?: NetworkRequest.HopId | undefined
   /** When the browser started the current hop, by its wall clock, in milliseconds since the epoch. */
   wallTime: number
