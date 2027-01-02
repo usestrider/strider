@@ -60,7 +60,8 @@ const harness = Effect.fnUntraced(
     })
     const state = { ids, pages, buffer, root: () => client.browser } as unknown as State
     // Whether the page's own tab names no page, so a claim waits
-    const probing = { silent: false }
+    // `child` is the page that tab names, and `listed` whether Chromium still lists it
+    const probing = { silent: false, child: "subject-page", listed: true }
     // What a claim sends the context's pages again, and how many probe sessions had closed by then
     let detached = 0
     const media = yield* Deferred.make<number>()
@@ -94,8 +95,8 @@ const harness = Effect.fnUntraced(
             targetInfos: [
               ...(sibling === undefined ? [] : [info("sibling", "tab")]),
               ...Array.from({ length: emptyTabs }, (_, at) => info(`empty-${at}`, "tab")),
-              info("subject", "tab"),
-              info("subject-page", "page")
+              ...(probing.listed ? [info("subject", "tab")] : []),
+              info(probing.child, "page")
             ]
           })
           break
@@ -128,7 +129,7 @@ const harness = Effect.fnUntraced(
             yield* wire.receive({
               sessionId: command.sessionId,
               method: "Target.attachedToTarget",
-              params: { sessionId: "active-page", targetInfo: info("subject-page", "page"), waitingForDebugger: false }
+              params: { sessionId: "active-page", targetInfo: info(probing.child, "page"), waitingForDebugger: false }
             })
           }
           yield* reply({})
@@ -164,32 +165,100 @@ const harness = Effect.fnUntraced(
   }
 )
 
+/** Resolves as a lookup starts waiting for delivery, behind facts held until `release`. */
+const holding = Effect.fnUntraced(function*(h: Effect.Success<ReturnType<typeof harness>>) {
+  const fill = h.buffer.hold()
+  const waiting = yield* Deferred.make<void>()
+  Object.assign(h.buffer, {
+    delivered: Deferred.succeed(waiting, undefined).pipe(Effect.andThen(h.buffer.delivered))
+  })
+  return { waiting: Deferred.await(waiting), release: h.buffer.run(() => fill(() => {})) }
+})
+
+/** A context of Chromium's, its addition held, and `findContext` waiting for it to reach the model. */
+const findingContext = Effect.gen(function*() {
+  const h = yield* harness()
+  const id = h.state.ids.userContext()
+  const context = new ContextEntry(id, "context", false)
+  h.pages.clear()
+  Object.assign(h.state, {
+    defaultContext: h.state.ids.userContext(),
+    contexts: new Map([[id, context]]),
+    contextsByCdp: new Map([["context", context]]),
+    registry: { downloads: () => Option.none() },
+    downloads: new Map(),
+    crashedTargets: new Map()
+  })
+  const held = yield* holding(h)
+  yield* h.buffer.run(() => h.buffer.emit({ _tag: "UserContextAdded", context: id, isDefault: false }))
+  const result = yield* h.claims.findContext("context").pipe(Effect.forkChild)
+  yield* held.waiting
+  return { h, id, context, result, release: held.release }
+})
+
+/** `findPage` waiting for the subject page to reach the model, which ends meanwhile. */
+const findingEndedPage = Effect.gen(function*() {
+  const h = yield* harness()
+  const held = yield* holding(h)
+  const added = (page: typeof h.id) =>
+    h.buffer.emit({
+      _tag: "PageAdded",
+      page,
+      context: h.state.ids.userContext(),
+      kind: "tab",
+      origin: { _tag: "Created" },
+      url: Url.Url.make("https://same.example/")
+    })
+  yield* h.buffer.run(() => added(h.id))
+  const result = yield* h.claims.findPage({ browser: "browser", context: "context", tab: "subject" }).pipe(
+    Effect.forkChild
+  )
+  yield* held.waiting
+  h.page.ended = true
+  return { h, added, result, release: held.release }
+})
+
 describe("CDP claim discovery", () => {
   it.live("does not return a context disposed while its addition is held", () =>
     Effect.scoped(Effect.gen(function*() {
-      const h = yield* harness()
-      const id = h.state.ids.userContext()
-      const context = new ContextEntry(id, "context", false)
-      h.pages.clear()
-      Object.assign(h.state, {
-        defaultContext: h.state.ids.userContext(),
-        contexts: new Map([[id, context]]),
-        contextsByCdp: new Map([["context", context]]),
-        registry: { downloads: () => Option.none() },
-        downloads: new Map(),
-        crashedTargets: new Map()
-      })
-      const fill = h.buffer.hold()
-      yield* h.buffer.run(() => h.buffer.emit({ _tag: "UserContextAdded", context: id, isDefault: false }))
-      const waiting = yield* Deferred.make<void>()
-      Object.assign(h.buffer, {
-        delivered: Deferred.succeed(waiting, undefined).pipe(Effect.andThen(h.buffer.delivered))
-      })
-      const result = yield* h.claims.findContext("context").pipe(Effect.forkChild)
-      yield* Deferred.await(waiting)
+      const { h, id, release, result } = yield* findingContext
       yield* removeUserContext(h.state, id)
       yield* h.buffer.waitFor(() => h.state.contexts.has(id) ? undefined : true)
-      yield* h.buffer.run(() => fill(() => {}))
+      yield* release
+      assert.isUndefined(yield* Fiber.join(result))
+    })))
+
+  it.live("does not return a context disposed while its pages' sessions are still ending", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { context, h, id, release, result } = yield* findingContext
+      // Its removal waits for this session to end, so the disposed context stays mapped
+      Object.assign(h.page, { context, target: { session: { ended: Effect.never } } })
+      h.pages.set(h.id, h.page)
+      yield* removeUserContext(h.state, id)
+      yield* release
+      assert.isUndefined(yield* Fiber.join(result))
+      assert.isTrue(h.state.contexts.has(id))
+    })))
+
+  it.live("looks a tab up again where its page ends as the model catches up", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { added, h, release, result } = yield* findingEndedPage
+      const next = h.state.ids.navigable()
+      yield* h.buffer.run(() => {
+        h.pages.set(next, { ...h.page, id: next, targetId: "next-page", ended: false })
+        added(next)
+      })
+      h.probing.child = "next-page"
+      yield* release
+      assert.strictEqual(yield* Fiber.join(result), next)
+      assert.isTrue(h.published.has(next))
+    })))
+
+  it.live("finds no page where its tab closes as the model catches up", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const { h, release, result } = yield* findingEndedPage
+      h.probing.listed = false
+      yield* release
       assert.isUndefined(yield* Fiber.join(result))
     })))
 
