@@ -35,6 +35,7 @@ import * as ProtocolClient from "../protocolClient.ts"
 import * as Video from "../video.ts"
 import * as VideoOptions from "../videoOptions.ts"
 import * as Evaluation from "./evaluation.ts"
+import * as LeftOfPage from "./leftOfPage.ts"
 import {
   type CaptureGuard,
   downloadDirectory,
@@ -253,6 +254,9 @@ export const screenshot = Effect.fnUntraced(
     const gone = reportingGone(state, page, true)
     let clip = Option.getOrUndefined(options.clip)
     let scale = options.clipScale
+    // The isolated world and image pixels per CSS pixel, read where a clip or CSS pixels need them
+    let measured: { readonly realm: L1Target.RealmId; readonly pixelsPerCssPixel: number } | undefined
+    let split: LeftOfPage.Split | undefined
     const guard = yield* CurrentGuard
     // Chromium applies a capture's clip to the whole page while it captures, so captures of one page that overlap
     // all return the last clip's image. So a page has one capture at a time: a capture takes the page's permit before
@@ -342,6 +346,7 @@ export const screenshot = Effect.fnUntraced(
                 )
               }
               if (css) scale /= ratio
+              measured = { realm, pixelsPerCssPixel: options.clipScale * (css ? 1 : ratio) }
               if (!options.fullPage || clip !== undefined) {
                 // CDP's visual viewport excludes classic scrollbars. Add their layout-space gutters in visual
                 // viewport coordinates, keeping the visual viewport's origin and bounds under page scaling.
@@ -361,8 +366,7 @@ export const screenshot = Effect.fnUntraced(
                     : contains(viewportBounds, clip)
                     ? viewportBounds
                     : content
-                  const pixelsPerCssPixel = options.clipScale * (css ? 1 : ratio)
-                  clip = captureClip(clip, area, pixelsPerCssPixel)
+                  clip = captureClip(clip, area, measured.pixelsPerCssPixel)
                   if (clip === undefined) {
                     return yield* Effect.fail(
                       new Adapter.AdapterError({
@@ -391,6 +395,11 @@ export const screenshot = Effect.fnUntraced(
             yield* page.target.session.drainObserved
             if (guard !== undefined) yield* guard.check
             if (clip !== undefined) clip = { ...clip, x: clip.x + origin.x, y: clip.y + origin.y }
+            if (clip !== undefined && clip.x < 0 && measured !== undefined) {
+              split = yield* LeftOfPage.split(clip, measured.pixelsPerCssPixel)
+              // Less than an image pixel left of the page: Chromium would drop a negative `x` altogether
+              if (split === undefined) clip = { ...clip, x: 0 }
+            }
             return fitsViewport
           }))
           // Registered before the command is written, so a replacement between the two isn't missed
@@ -407,12 +416,35 @@ export const screenshot = Effect.fnUntraced(
             }
             state.captures.add(registration)
           }))
-          const capture = Page.captureScreenshot({
+          const send = (params: Page.CaptureScreenshotParams) =>
+            Page.captureScreenshot({ ...params, fromSurface: true }).pipe(on)
+          const asked = {
             format: options.format,
-            ...(Option.isSome(options.quality) ? { quality: options.quality.value } : {}),
-            ...(clip === undefined ? {} : { clip: { ...clip, scale }, captureBeyondViewport: !fitsViewport }),
-            fromSurface: true
-          }).pipe(on, Effect.provideService(ProtocolClient.ReplyReceived, guard?.reply))
+            ...(Option.isSome(options.quality) ? { quality: options.quality.value } : {})
+          }
+          const at = (area: DOM.Rect) => ({ clip: { ...area, scale }, captureBeyondViewport: true })
+          const whole = split
+          const capture = whole === undefined
+            ? send({
+              ...asked,
+              ...(clip === undefined ? {} : { clip: { ...clip, scale }, captureBeyondViewport: !fitsViewport })
+            }).pipe(
+              Effect.provideService(ProtocolClient.ReplyReceived, guard?.reply),
+              Effect.map(({ data }) => ({ data, part: undefined }))
+            )
+            : whole.part === undefined
+            ? send({ ...asked, ...at(whole.background) }).pipe(
+              Effect.provideService(ProtocolClient.ReplyReceived, guard?.reply),
+              Effect.map(({ data }) => ({ data, part: undefined }))
+            )
+            // No reply is marked here: a replacement until the image is drawn invalidates the capture
+            : Effect.gen(function*() {
+              const { data } = yield* send({ format: "png", ...at(whole.background) })
+              // A replaced document has freed the permit, so nothing more of this capture may be sent
+              if (yield* Deferred.isDone(replaced)) return { data, part: undefined }
+              const part = yield* send({ format: "png", ...at(whole.part!.clip) })
+              return { data, part: { data: part.data, column: whole.part!.column } }
+            })
           const settled = yield* sendHolding(
             state,
             capture,
@@ -431,7 +463,7 @@ export const screenshot = Effect.fnUntraced(
       Effect.tap(() => Deferred.await(native.freed)),
       Effect.flatten
     )
-    const { data } = yield* Kit.protocol(settled).pipe(
+    const captured = yield* Kit.protocol(settled).pipe(
       gone,
       Effect.catch((error) => {
         const reason = error.reason
@@ -468,6 +500,25 @@ export const screenshot = Effect.fnUntraced(
     )
     yield* page.target.session.drainObserved
     if (guard !== undefined) yield* guard.check
+    let data = captured.data
+    if (split?.part !== undefined && measured !== undefined) {
+      // A replaced document leaves no part, and its isolated world can't draw: the guard says why
+      data = yield* LeftOfPage.compose(
+        state,
+        measured.realm,
+        { background: data, part: captured.part?.data ?? "", column: split.part.column },
+        options.format,
+        // Chromium's own default for a screenshot
+        Option.getOrElse(options.quality, () => 80) / 100
+      ).pipe(
+        Effect.catch((error) =>
+          guard === undefined ? Effect.fail(error) : page.target.session.drainObserved.pipe(
+            Effect.andThen(guard.check),
+            Effect.andThen(Effect.fail(error))
+          )
+        )
+      )
+    }
     return yield* Kit.decodeBase64(data, "Page.captureScreenshot")
   }
 )
