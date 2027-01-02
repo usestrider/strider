@@ -11567,7 +11567,12 @@ describe("CDP script calls into a page being left", () => {
     assert.strictEqual(error.reason._tag, "Gone")
   }
 
-  for (const [when, responded] of [["the page's contexts are cleared", false], ["the next document has responded", true]] as const) {
+  for (
+    const [when, responded] of [
+      ["the page's contexts are cleared", false],
+      ["the next document has responded", true]
+    ] as const
+  ) {
     for (const [what, pick] of [["iframe", "iframe"], ["iframe's worker", "worker"]] as const) {
       it.effect(`holds a call into an ${what} once ${when}, until the commit ends it`, () =>
         withProtocolScheduler((drain) =>

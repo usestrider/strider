@@ -111,7 +111,7 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
           yield* page.goto(fixtureUrl(origin, `<iframe src="${cross}"></iframe>`), { waitUntil: "load" })
           const child = yield* page.frame(page.locator("iframe")).resolve
           for (const path of ["/204", "/download"]) {
-            yield* page.goto(origin + path, { accept: ["download", "noContent"] })
+            yield* page.goto(origin + path, { accept: ["download", "noContent"], waitUntil: "load" })
             assert.strictEqual(yield* child.evaluateInMainWorld(() => document.body.textContent), "cross", path)
           }
         }).pipe(Effect.scoped))
