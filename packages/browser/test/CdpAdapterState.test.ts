@@ -1238,21 +1238,27 @@ describe("CDP input into an iframe that goes away", () => {
       }).pipe(Effect.scoped))
 
     for (const input of ["names its frames", "names no frame"] as const) {
-      it.effect(`sends a release on the iframe's session while a dialog is open, under input that ${input}`, () =>
-        Effect.gen(function*() {
-          const harness: Effect.Success<ReturnType<typeof held>> = yield* held("nothing", input, {
-            mouseMoved: () => harness.openDialog()
-          })
-          const { state, page, sent, releasedAt, lookups, dispatch } = harness
-          assert.isUndefined(yield* dispatch)
-          assert.deepStrictEqual(sent, ["page mouseMoved", "child mouseReleased"])
-          // In the iframe's own coordinates, its content box starting at (10, 20)
-          assert.deepStrictEqual(releasedAt, [{ x: 40, y: 30 }])
-          // The held move's alone
-          assert.lengthOf(lookups, 1)
-          assert.strictEqual(state.heldButtons.get(page.id), 0)
-          assert.isFalse(state.pressedOn.has(page.id))
-        }).pipe(Effect.scoped))
+      const onFrame = input === "names no frame"
+      it.effect(
+        `sends a release on the ${
+          onFrame ? "iframe" : "page"
+        }'s session while a dialog is open, under input that ${input}`,
+        () =>
+          Effect.gen(function*() {
+            const harness: Effect.Success<ReturnType<typeof held>> = yield* held("nothing", input, {
+              mouseMoved: () => harness.openDialog()
+            })
+            const { state, page, sent, releasedAt, lookups, dispatch } = harness
+            assert.isUndefined(yield* dispatch)
+            assert.deepStrictEqual(sent, ["page mouseMoved", onFrame ? "child mouseReleased" : "page mouseReleased"])
+            // The iframe's content box starts at (10, 20)
+            assert.deepStrictEqual(releasedAt, [onFrame ? { x: 40, y: 30 } : { x: 50, y: 50 }])
+            // The held move's alone, where it names no frame
+            assert.lengthOf(lookups, onFrame ? 1 : 0)
+            assert.strictEqual(state.heldButtons.get(page.id), 0)
+            assert.isFalse(state.pressedOn.has(page.id))
+          }).pipe(Effect.scoped)
+      )
 
       it.effect(`sends a release on the page's session with no dialog, under input that ${input}`, () =>
         Effect.gen(function*() {
@@ -1261,17 +1267,17 @@ describe("CDP input into an iframe that goes away", () => {
           assert.deepStrictEqual(sent, ["page mouseMoved", "page mouseReleased"])
           assert.deepStrictEqual(releasedAt, [{ x: 50, y: 50 }])
         }).pipe(Effect.scoped))
-
-      it.effect(`counts a release on the iframe's session as sent when that session ends, under input that ${input}`, () =>
-        Effect.gen(function*() {
-          const harness: Effect.Success<ReturnType<typeof held>> = yield* held("release fails", input, {
-            mouseMoved: () => harness.openDialog()
-          })
-          assert.isUndefined(yield* harness.dispatch)
-          assert.deepStrictEqual(harness.sent, ["page mouseMoved", "child mouseReleased"])
-          assert.strictEqual(harness.state.heldButtons.get(harness.page.id), 0)
-        }).pipe(Effect.scoped))
     }
+
+    it.effect("counts a release on the iframe's session as sent when that session ends", () =>
+      Effect.gen(function*() {
+        const harness: Effect.Success<ReturnType<typeof held>> = yield* held("release fails", "names no frame", {
+          mouseMoved: () => harness.openDialog()
+        })
+        assert.isUndefined(yield* harness.dispatch)
+        assert.deepStrictEqual(harness.sent, ["page mouseMoved", "child mouseReleased"])
+        assert.strictEqual(harness.state.heldButtons.get(harness.page.id), 0)
+      }).pipe(Effect.scoped))
 
     it.effect("sends a release on the page's session under a dialog with no held move at its point", () =>
       Effect.gen(function*() {
@@ -1295,8 +1301,8 @@ describe("CDP input into an iframe that goes away", () => {
               assert.isUndefined(yield* dispatch)
               assert.deepStrictEqual(sent, ["page mouseMoved", "page mouseReleased"])
               assert.strictEqual(state.heldButtons.get(page.id), 0)
-              // Input that names its frames asks the held move's hit test alone while they are there
-              if (input === "names its frames") assert.lengthOf(lookups, 1)
+              // Input that names its frames asks nothing more of the page while they are there
+              if (input === "names its frames") assert.deepStrictEqual(lookups, [])
             }).pipe(Effect.scoped))
         }
 

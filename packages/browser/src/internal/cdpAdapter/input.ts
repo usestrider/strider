@@ -1157,7 +1157,7 @@ export const dispatchInput = Effect.fnUntraced(
     // Input that names its frames checked what its points hit at the last one alone: a drag's steps cross others
     const checked = events.findLast((event) => event._tag === "Mouse")
     // The session below `on`, the command's own, whose frame a held move's point lands in, if any, and where input on
-    // that session's own goes there
+    // that session's own goes there, as a lookup finds it. A named frame's isn't known without one
     const landingBelow = Effect.fnUntraced(
       function*(event: { readonly x: number; readonly y: number }, on: TargetEntry) {
         if (![...state.frames.values()].some((each) => each.page === page && below(each.owner, on))) return undefined
@@ -1166,18 +1166,15 @@ export const dispatchInput = Effect.fnUntraced(
         const named = !frameless && event.x === checked?.x && event.y === checked.y
         const others = named ? landed.filter((each) => each.owner.targetId !== on.targetId) : []
         const trusted = named && !others.some((each) => each.removed || gone(each.owner))
-        const checkedOwner = trusted ? others.find((each) => below(each.owner, on))?.owner : undefined
-        if (trusted && checkedOwner === undefined) return undefined
-        // A lookup that fails leaves the command to wait for its answer. A named frame is looked up too, for where
-        // input on its session goes
-        const found = yield* framelessSession(state, page, event.x, event.y).pipe(
-          Effect.catch(() => Effect.succeed(undefined))
-        )
-        const owner = checkedOwner ?? found?.target
+        const found = trusted
+          ? undefined
+          // A lookup that fails leaves the command to wait for its answer
+          : yield* framelessSession(state, page, event.x, event.y).pipe(
+            Effect.catch(() => Effect.succeed(undefined))
+          )
+        const owner = trusted ? others.find((each) => below(each.owner, on))?.owner : found?.target
         // One already gone isn't where the event goes
-        return owner !== undefined && below(owner, on) && !gone(owner)
-          ? { target: owner, sent: found?.target.targetId === owner.targetId ? found : undefined }
-          : undefined
+        return owner !== undefined && below(owner, on) && !gone(owner) ? { target: owner, sent: found } : undefined
       }
     )
     // A release asks the page nothing, so nothing that keeps the page from answering holds it: at the point of the
@@ -1418,7 +1415,9 @@ export const dispatchInput = Effect.fnUntraced(
               // Chromium asks the page which frame is under a point it can't tell from what it has drawn, and an open
               // dialog keeps the page from answering for 5 s, after which Chromium gives the release to no document.
               // So under a dialog, the release goes on the session of the frame the last held move landed in, which
-              // needs no such answer. This works around Chromium. What holds the button is still `to`
+              // needs no such answer. This works around Chromium. What holds the button is still `to`. Where the held
+              // move's frame was named, it stays on `to`: finding where input on that frame's session goes would cost
+              // every such drag a lookup, for a dialog that would have to open within the one call
               const direct = landing !== undefined && !gone(landing.target) && dialogOpen(state, page.target)
                 ? landing.sent
                 : undefined
