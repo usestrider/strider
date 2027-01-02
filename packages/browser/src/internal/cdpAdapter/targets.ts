@@ -585,9 +585,10 @@ const cachedWorkerGate = (target: TargetEntry, waiting: boolean) => {
   )
 }
 
-// Posts a task with the worker global's own scheduler, which its script can't shadow or replace by name: the native
-// getter stays on the global's prototype chain, past the global's own properties. No free identifiers, so the
-// script's declarations don't reach it.
+// Posts a task with the worker global's own scheduler, whose name its script can't shadow or replace it by: the
+// native getter stays on the global's prototype chain, past the global's own properties. No free identifiers, so the
+// script's declarations don't reach it. A script that replaces `Scheduler.prototype.postTask` itself with one that
+// doesn't post a task is taken for current, so its worker is listed even while cached.
 const postedTask = "((g) => { const Obj = ({}).__proto__.constructor; " +
   "const call = (() => {}).call.bind((() => {}).call); " +
   "for (let o = Obj.getPrototypeOf(g); o !== null; o = Obj.getPrototypeOf(o)) { " +
