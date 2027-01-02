@@ -22484,6 +22484,25 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
     const response = { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
     let realm = 1
     const load = {
+      event,
+      info,
+      requestInfo: request,
+      response,
+      refusedRedirect: (destination: string) => {
+        const redirect = { ...response, status: 302, statusText: "Found" }
+        event("network.responseStarted", { ...request("A", 12), response: redirect })
+        event("network.responseCompleted", { ...request("A", 12), response: redirect })
+        const hop = request("A", 13)
+        const next = { ...hop, redirectCount: 1, request: { ...hop.request, url: destination } }
+        event("network.beforeRequestSent", next)
+        event("network.fetchError", { ...next, errorText: "NS_ERROR_CONNECTION_REFUSED" })
+      },
+      duplicateRequest: () => {
+        const hop = request("B", 31)
+        const duplicate = { ...hop, request: { ...hop.request, request: "duplicate" } }
+        event("network.beforeRequestSent", duplicate)
+        event("network.fetchError", { ...duplicate, errorText: "NS_BINDING_ABORTED" })
+      },
       noContent: () => {
         event("network.responseStarted", {
           ...request("A", 12),
@@ -22557,16 +22576,16 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       yield* settle
     })
     /** Fails the command's reply, as read here: what is applied before the command resumes was received after it. */
-    const fail = Effect.suspend(() => {
+    const reject = (description: string) => Effect.suspend(() => {
       failedAt = ++order
       return Deferred.fail(
         answer,
         new Protocol.ProtocolError({
           reason: new Protocol.Rejected({
-            method: "browsingContext.navigate",
+            method: `browsingContext.${method}`,
             reason: "Unrecognized",
             code: "unknown error",
-            description: "Error: A new navigation interrupted an unfinished navigation"
+            description
           })
         })
       )
@@ -22603,7 +22622,8 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       send,
       interrupted,
       reply,
-      fail,
+      fail: reject("Error: A new navigation interrupted an unfinished navigation"),
+      aborted: reject("Error: NS_BINDING_ABORTED"),
       settle,
       ownDocument,
       earlier,
@@ -22713,6 +22733,67 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
         yield* ownLoad(t, reply)
       }))
   }
+
+  it.effect("keeps a goto when the page's earlier load redirects and commits a connection error page", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("navigate")
+      yield* t.send
+      t.start("A", 10)
+      t.request("A", 11)
+      t.refusedRedirect(other)
+      const errorUrl = "about:neterror?e=connectionFailure&u=" + encodeURIComponent(other)
+      t.commit("A", 20, errorUrl)
+      const errorDocument = t.page.document!.id
+      t.stampAfterSend()
+      t.start("B", 30)
+      t.request("B", 31)
+      t.event("network.responseStarted", { ...t.requestInfo("B", 32), response: t.response })
+      t.event("browsingContext.domContentLoaded", t.info("B", 31, errorUrl))
+      t.event("network.responseCompleted", { ...t.requestInfo("B", 33), response: t.response })
+      t.commit("B", 36)
+      yield* t.reply("B")
+      t.ownDocument("B")
+      assert.deepStrictEqual(t.earlier(), [{
+        _tag: "Failed",
+        error: "NS_ERROR_CONNECTION_REFUSED",
+        errorDocument: Option.some(errorDocument)
+      }])
+    }))
+
+  // Both reloads were sent after A committed in Firefox. Firefox rejected both commands after B started, and
+  // reported two requests under B, the second aborted. Neither reload loaded A.
+  it.effect("does not return the page's earlier document to either of two overlapping reloads", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("reload")
+      yield* t.send
+      const first = t.id()
+      const pending = t.fiber()
+      t.start("A", 10)
+      yield* t.send
+      const second = t.id()
+      t.request("A", 12)
+      t.respond("A", 13)
+      t.commit("A", 17)
+      const earlier = t.page.document!.id
+      t.ready("domContentLoaded", "A", 14)
+      t.ready("load", "A", 15)
+      t.stampAfterSend()
+      t.start("B", 30)
+      yield* t.aborted
+      yield* Fiber.join(pending)
+      yield* Fiber.join(t.fiber())
+      t.request("B", 31)
+      t.duplicateRequest()
+      t.respond("B", 33)
+      t.commit("B", 36)
+      yield* t.settle
+      for (const id of [first, second]) {
+        const outcomes = t.ends(id)
+        assert.strictEqual(outcomes.length, 1)
+        const outcome = outcomes[0]!
+        if (outcome._tag === "Committed") assert.notStrictEqual(outcome.document, earlier)
+      }
+    }))
 
   it.effect("identifies the earlier document request by the navigation that committed its response", () =>
     Effect.gen(function*() {
