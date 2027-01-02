@@ -632,6 +632,13 @@ export const addFrame = (state: State, frameId: string, parent: FrameEntry, owne
   return frame
 }
 
+/** Adds a frame, marking one the incoming document of a traversal added under the page, which its commit keeps. */
+export const attachFrame = (state: State, frameId: string, parent: FrameEntry, target: TargetEntry): FrameEntry => {
+  const frame = addFrame(state, frameId, parent, target)
+  if (parent.parent === undefined && parent.page.incoming !== undefined) frame.incoming = true
+  return frame
+}
+
 /** The context a target's `browserContextId` names: the default one, or one someone else created. */
 export const contextFor = (state: State, browserContextId: string | undefined): ContextEntry => {
   const fallback = state.contexts.get(state.defaultContext)!
