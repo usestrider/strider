@@ -26756,7 +26756,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     ))
 
   /** An iframe's realm on its own session, and a navigation of the page to another document. */
-  const navigatingFrom = Effect.fnUntraced(function*(h: Effect.Success<ReturnType<typeof harness>>) {
+  const navigatingFrom = Effect.fnUntraced(function*(h: Effect.Success<ReturnType<typeof harness>>, status = 204) {
     yield* h.attachIframe("child", "T1")
     yield* h.settle
     yield* h.emit("Runtime.executionContextCreated", context(7, "child"), "child")
@@ -26811,14 +26811,14 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       type: "Document",
       timestamp: 2,
       hasExtraInfo: false,
-      response: response(204)
+      response: response(status)
     })
     const fail = h.emit("Network.loadingFailed", {
       requestId: "next",
       type: "Document",
       timestamp: 3,
       errorText: "net::ERR_ABORTED",
-      canceled: false
+      canceled: status === 200
     })
     return { call, sent, request, respond, fail }
   })
@@ -26834,6 +26834,42 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         assert.isFalse(sent())
         yield* fail
         yield* h.emit("Page.frameStoppedLoading", { frameId: "T1" })
+        yield* h.settle
+        assert.isTrue(sent())
+      })
+    ))
+
+  it.live("releases an iframe call after resync loses the end of a 204 navigation", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const { call, sent, respond } = yield* navigatingFrom(h)
+        yield* respond
+        yield* h.settle
+        yield* call
+        yield* h.settle
+        assert.isFalse(sent())
+        // Lose the 204's loadingFailed. The page still shows its original document when the tree is read.
+        h.trees.held = true
+        yield* h.emit("Network.loadingFailed", {})
+        yield* h.answerTree
+        yield* h.emit("Page.frameStoppedLoading", { frameId: "T1" })
+        yield* h.settle
+        assert.isTrue(sent())
+      })
+    ))
+
+  it.live("sends an iframe call after a download when its announcement was lost", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const { call, sent, respond, fail } = yield* navigatingFrom(h, 200)
+        yield* respond
+        yield* fail
+        yield* h.emit("Page.frameStoppedLoading", { frameId: "T1" })
+        // Chromium reports the download on the browser session after the page has stopped loading.
+        yield* h.settle
+        yield* h.browser.receive({ method: "Browser.downloadWillBegin", params: {} })
+        yield* h.settle
+        yield* call
         yield* h.settle
         assert.isTrue(sent())
       })
