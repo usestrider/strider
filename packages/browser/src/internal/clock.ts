@@ -81,7 +81,7 @@ import * as DurationInput from "./durationInput.ts"
 import * as InitScripts from "./initScripts.ts"
 import type * as Model from "./model.ts"
 import * as Operation from "./operation.ts"
-import type * as Restoration from "./restoration.ts"
+import * as Restoration from "./restoration.ts"
 import * as Runtime from "./runtime.ts"
 import * as SetupWait from "./setupWait.ts"
 import * as Spans from "./spans.ts"
@@ -960,6 +960,8 @@ interface Installed {
 export interface Owner {
   readonly runtime: Runtime.Runtime
   readonly scope: Adapter.DeclarationScope
+  /** The context whose restored pages are brought to the timeline: the one it covers, or its page's. */
+  readonly context: Model.ContextEntry
   /** The pages the timeline covers, now. */
   readonly pages: () => ReadonlyArray<Model.PageEntry>
   /** `Page.clock` or `UserContext.clock`. */
@@ -983,6 +985,8 @@ const marksAt = (installed: Installed, now: number): Marks => {
 
 /** Every timeline of a connection, by what owns it: a page's entry or a context's. The runtime holds them. */
 export type Timelines = WeakMap<object, {
+  /** The clock every handle of the owner shares. */
+  readonly clock: PageClock.PageClock
   installed: Option.Option<Installed>
   /** Brings the documents of a page restored from the back/forward cache to the timeline. */
   readonly restore: (page: Model.PageEntry) => Effect.Effect<void>
@@ -1034,13 +1038,14 @@ const stateOf = (mode: PageClock.Mode): State | string => {
   }
 }
 
-/** A page clock over a timeline. */
+/** The page clock of a page's or a context's timeline: the same one for each handle of it. */
 export const make = (owner: Owner, key: object): PageClock.PageClock => {
+  const held = owner.runtime.timelines.get(key)
+  if (held !== undefined) return held.clock
   const timeline = {
     installed: Option.none<Installed>(),
     restore: (page: Model.PageEntry) => restore(page)
   }
-  owner.runtime.timelines.set(key, timeline)
   const token = `@usestrider/browser/clock/${crypto.randomUUID()}`
   /**
    * The newest version any install of this clock declared: a document keeps the shim of an earlier install, under
@@ -1347,7 +1352,7 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       }
     })).pipe(Operation.named(operation, { attributes: Spans.scopeAttributes(owner.scope) }))
 
-  return {
+  const clock: PageClock.PageClock = {
     install: (mode, options) =>
       exclusive(Effect.gen(function*() {
         const operation = `${owner.name}.install`
@@ -1371,6 +1376,10 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
             fail(new Reason.InvalidInput({ input: "mode", expected: "a time or a duration", hint: state }))
           )
         }
+        // A page restored from the back/forward cache is brought to its clock's time, last: the timers that fire then
+        // run the page's code, which may use what the other steps restore. Added before anything is declared or sent,
+        // so a page restored during the install waits for it
+        Restoration.addStep(owner.context, restoreStep(owner.runtime.timelines), { last: true })
         const workers = options?.workers === true
         if (workers) yield* InitScripts.inWorkers(owner.runtime).pipe(Effect.mapError(fail))
         // Pages attached while already running may still have workers to list, which run already too. Waited for
@@ -1535,4 +1544,6 @@ export const make = (owner: Owner, key: object): PageClock.PageClock => {
       }
     })
   }
+  owner.runtime.timelines.set(key, Object.assign(timeline, { clock }))
+  return clock
 }

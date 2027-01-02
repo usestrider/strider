@@ -45,7 +45,14 @@ describe("PageClock broadcast", () => {
         state: { get: Effect.succeed({ status: { _tag: "Open", document: { id }, url: id }, frames: [], workers: [] }) }
       })) as unknown as Array<Model.PageEntry>
       const clock = Clock.make(
-        { runtime, scope: { _tag: "Browser" }, pages: () => pages, name: "clock", conflicting: Option.none },
+        {
+          runtime,
+          scope: { _tag: "Browser" },
+          context: {} as Model.ContextEntry,
+          pages: () => pages,
+          name: "clock",
+          conflicting: Option.none
+        },
         {}
       )
       yield* clock.install({ mode: "controlled", at: 1000 })
@@ -85,7 +92,14 @@ describe("PageClock broadcast", () => {
         }
       }] as unknown as Array<Model.PageEntry>
       const clock = Clock.make(
-        { runtime, scope: { _tag: "Browser" }, pages: () => pages, name: "clock", conflicting: Option.none },
+        {
+          runtime,
+          scope: { _tag: "Browser" },
+          context: {} as Model.ContextEntry,
+          pages: () => pages,
+          name: "clock",
+          conflicting: Option.none
+        },
         {}
       )
       yield* clock.install({ mode: "controlled", at: 1000 })
@@ -118,7 +132,14 @@ describe("PageClock duration input", () => {
             timelines: Clock.makeTimelines()
           } as unknown as Runtime.Runtime
           const clock = Clock.make(
-            { runtime, scope: { _tag: "Browser" }, pages: () => [], name: "clock", conflicting: Option.none },
+            {
+              runtime,
+              scope: { _tag: "Browser" },
+              context: {} as Model.ContextEntry,
+              pages: () => [],
+              name: "clock",
+              conflicting: Option.none
+            },
             {}
           )
           if (operation === "adjust") yield* clock.install({ mode: "controlled", at: 1000 })
