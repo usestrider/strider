@@ -425,7 +425,11 @@ const attached = (
       const unplaced = kind === "worker" && !params.waitingForDebugger && !cached && parent?.kind === "page" &&
         parentPage !== undefined && state.workerOwners.get(info.targetId)?.loaderId === undefined
       if (kind === "worker" && parent !== undefined && parentPage !== undefined) {
-        const loaderId = cached ? parent.under : state.navigables.get(parentPage.id)?.document?.loaderId
+        const shown = state.navigables.get(parentPage.id)?.document
+        const loaderId = cached ? parent.under : shown?.loaderId
+        // A resync shows the page's document ahead of the attaches held meanwhile, so one received before it may be of
+        // an earlier document
+        const earlier = !cached && shown?.shownAt !== undefined && received < shown.shownAt
         const owner = state.workerOwners.get(info.targetId)
         // A target may also auto-attach while a restore is recovering it. Keep one session, belonging to the
         // document that started the worker, even if another traversal superseded the attachment command.
@@ -445,7 +449,7 @@ const attached = (
         ) {
           state.workerOwners.set(info.targetId, {
             page: parentPage.id,
-            loaderId: unplaced ? undefined : loaderId,
+            loaderId: unplaced || earlier ? undefined : loaderId,
             parentId: parent.targetId
           })
         }
@@ -1791,6 +1795,7 @@ const installTree = (
         navigation,
         "cdp:Page.getFrameTree"
       )
+      document.shownAt = received
       if (navigation !== undefined) {
         endNavigation(
           state,
