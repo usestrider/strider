@@ -95,6 +95,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         // Firefox retries a request whose challenge got credentials under the same id and redirect count: the same
         // hop, sent again with the credentials, so the 401 or 407 wasn't its response, as Chromium reports it
         request.challenge = undefined
+        request.respondedHop = undefined
         request.headerBytes = Sizes.noHeaders
         retry = true
       } else if (request === undefined) {
@@ -141,6 +142,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             false
           )
           navigation.starts.set(params.navigation!, timestamp)
+          navigation.startedAt = timestamp
         }
         const id = state.ids.request()
         request = {
@@ -258,19 +260,24 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       })
       request.challenge = undefined
       const context = networkContextOf(state, params, request)
+      // No document commits until a response is let go: one a route holds has answered only once it is (`resolve`)
+      const answered = () => request.respondedHop = request.hop
       if (!isChallengeResponse(context, params.request.request, response)) {
         for (const fact of preFacts) state.buffer.emit(fact)
         // A response a route holds is reported once the browser accepts the route's decision, as the page gets it
         const held = params.isBlocked &&
           pause(state, params, "response", requestSnapshot(params, request), Option.some(response))
-        if (!held) state.buffer.emit({ _tag: "ResponseReceived", response })
+        if (!held) {
+          answered()
+          state.buffer.emit({ _tag: "ResponseReceived", response })
+        }
         return
       }
       // A challenged 401 or 407 is the hop's response unless credentials answer it, which makes Firefox send the hop
       // again (beforeRequestSent above). Hold it and its pre-facts until Firefox answers without credentials, retries,
       // completes or fails the hop, or closes the page.
       if (params.isBlocked) {
-        pause(
+        const held = pause(
           state,
           params,
           "response",
@@ -280,8 +287,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           undefined,
           preFacts
         )
+        if (!held) answered()
         return
       }
+      answered()
       request.challenge = { preFacts, response, pendingContinue: false }
     })
     .on(Network.responseCompleted, (params, { state }) => {
@@ -383,10 +392,14 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         }, "bidi:network.fetchError")
       } else if (isDropped(params.errorText)) {
         navigation.documentDropped = params.errorText
-        // Its request dropped, the navigation that interrupted it is the one that goes on
-        const by = navigation.interrupted?.by
-        if (by !== undefined && !navigation.interrupted!.lost) {
-          endNavigation(state, navigation, { _tag: "Superseded", by: by.id }, "bidi:network.fetchError")
+        // Its request dropped, the navigation that interrupted it is the one that goes on, or the replaced load whose
+        // document the page already has
+        const by = navigation.interrupted !== undefined && !navigation.interrupted.lost
+          ? navigation.interrupted.by?.id
+          : undefined
+        const winner = by ?? navigation.displacedBy
+        if (winner !== undefined) {
+          endNavigation(state, navigation, { _tag: "Superseded", by: winner }, "bidi:network.fetchError")
         } else settleDropped(state, navigation)
       } else if (
         navigation.interrupted === undefined && navigation.navigable.navigationCommands.has(navigation.id)

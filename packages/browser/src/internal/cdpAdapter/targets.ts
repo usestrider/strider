@@ -70,6 +70,7 @@ import { documentOpened, furtherThan, mayMissExtraInfo, releaseHeld, reportReadi
 import {
   type AttachedReadiness,
   autoAttachLock,
+  awaitingTree,
   closingOf,
   closingReason,
   ContextEntry,
@@ -1596,9 +1597,10 @@ const keepOutlived = (state: State, target: TargetEntry, heard: ReadonlyArray<De
     .sort((a, b) => a.received - b.received)
   const contextsAt = (received: number) =>
     new Map(created.flatMap((each) => each.received < received ? [[each.context.id, each.context] as const] : []))
-  const waits = () => page.restoring?.listed !== true && restorePending(state, page)
+  const waits = () => awaitingTree(state, page)
   const messages = heard.flatMap(({ outlived, received }): Array<Orphan> =>
     outlived === undefined ? [] : [{
+      of: target,
       received,
       contextId: undefined,
       uniqueId: undefined,
@@ -1983,7 +1985,9 @@ const behindFrames = (events: ReadonlyArray<Deferrable | Orphan>): ReadonlyArray
  * its execution contexts alone, and the frame tree, which leaves out out-of-process frames, is what names it. Those
  * attach before the commit, and are attached once the tree's frames are in. Events about frames not yet listed,
  * `unlisted` since the incoming document took over among them, contexts, and what the sessions kept for its cached
- * iframes heard are kept meanwhile, and folded in the order received once the tree's frames are listed. Of what an
+ * iframes heard are kept meanwhile, and folded in the order received once the tree's frames are listed. So are the
+ * contexts and messages of frames that move to a process of their own meanwhile, on sessions of their own, with which
+ * the page's list orders them (`keeper`). Of what an
  * ended session of an iframe heard, only the last start of the iframe's own load of another document is folded, as that
  * of the move that ended the session, any earlier load being over. It folds only where that document hasn't committed
  * on that session, nor the iframe any document on another since. The rest was about documents that went with the
