@@ -413,8 +413,9 @@ export interface UserContext extends ObservedUserContext {
    * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
    * request, response, or failure is reported for it.
    *
-   * On Chromium, a restored page's own `pageshow` runs before it catches up: where no route applied to the page as it
-   * was left, a request made there by the page or a same-site iframe can miss one added meanwhile.
+   * On Chromium, a restored page's own `pageshow` runs before it catches up: a request made there by the page or a
+   * same-site iframe can miss a route added meanwhile, unless the page has had some route in force ever since it was
+   * left.
    *
    * A request sent from a `pagehide` handler, such as an analytics beacon, can go past the routes. In every browser
    * they miss the ones sent as the page closes. On Chromium, such requests from a cross-site iframe can bypass routes

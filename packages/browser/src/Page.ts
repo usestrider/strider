@@ -1979,8 +1979,9 @@ export interface Page extends ReadonlyPage {
    * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
    * request, response, or failure is reported for it.
    *
-   * On Chromium, a restored page's own `pageshow` runs before it catches up: where no route applied to the page as it
-   * was left, a request made there by the page or a same-site iframe can miss one added meanwhile.
+   * On Chromium, a restored page's own `pageshow` runs before it catches up: a request made there by the page or a
+   * same-site iframe can miss a route added meanwhile, unless the page has had some route in force ever since it was
+   * left.
    *
    * On Firefox, a restored page's iframes can miss the page's routes, kept or added: what they request in `pageshow`
    * goes to the network, and after a restore the page starts itself, so does what they request later. A route on the

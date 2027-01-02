@@ -62,8 +62,9 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
   page or the iframe navigates. Removing an iframe can also let its requests through, even on the same site.
 - A page restored from the back/forward cache, as by `page.back()` or the page's own `history.back()`, has the routes
   registered then: one added while it was cached takes its requests, and one removed no longer does.
-- On Chromium, the restored page's own `pageshow` runs before it catches up: where no route applied to the page as it
-  was left, a request made there by the page or a same-site iframe can miss one added meanwhile.
+- On Chromium, the restored page's own `pageshow` runs before it catches up: a request made there by the page or a
+  same-site iframe can miss a route added meanwhile, unless the page has had some route in force ever since it was
+  left.
 - On Firefox, a restored page's iframes can miss the page's routes, kept or added: what they request in `pageshow`
   goes to the network, and after a restore the page starts itself, so does what they request later. A route on the
   context (`page.context.route`) takes these requests.
