@@ -85,6 +85,10 @@ import type * as UserContext from "./UserContext.ts"
  *     - when the page reloads, all of them on Chromium, and all but a same-site iframe's on Firefox
  *     - when an iframe navigates, all of them on Firefox, and those of a cross-site iframe on Chromium
  *     - when an iframe is removed, all of them on Firefox.
+ * - On Chromium, where a page goes back or forward by itself, as with `history.back()`, what a cross-site iframe
+ *   throws as the page is restored can be missed if the iframe then leaves that document, unless the page had a
+ *   route, a binding, an init script, or an override in force (a viewport aside), or one of its cached iframes had a
+ *   request in flight. `page.back()` and `page.forward()` report it.
  *
  * **Example** (Where a page's script failed to parse)
  *
