@@ -294,7 +294,7 @@ export const contextCreated = (params: Runtime.ExecutionContextCreatedParams, ev
     if (restorePending(state, target.page)) {
       ;(keeper(target).orphans ??= []).push({
         of: target,
-        ...deferred(params, target.event, heldContextCreated),
+        ...deferred(params, event, heldContextCreated),
         context: { id: context.id as number, frame: auxData.frameId, leftOut: false },
         contextId: context.id as number,
         uniqueId: context.uniqueId
@@ -359,8 +359,10 @@ const unlistedFrame = (target: TargetEntry, contextId: number): string | undefin
 /**
  * Reports a console call, exception, or `Log` entry, or keeps it. One of a context whose frame isn't listed is kept on
  * any session. A page's session also keeps one that `waits`, and one behind a kept message, so that they are reported
- * in the order received; while a restore is yet to read the page's frame tree, so does an out-of-process frame's, with
- * one whose own frame isn't listed. Otherwise a session's realm not yet reported holds its own.
+ * in the order received. While a restore is yet to read the page's frame tree, an out-of-process frame's also keeps one
+ * behind a kept message, or whose own frame isn't listed; after that, only one behind a kept message of its own. What
+ * is kept goes in the page's list, so the page's messages behind one wait with it. Otherwise a session's realm not yet
+ * reported holds its own.
  */
 const say = (
   state: State,
@@ -372,14 +374,17 @@ const say = (
   takeRealm?: () => void
 ) => {
   const queue = keeper(target)
-  const behind = () => queue.orphans?.some((orphan) => orphan.waits !== undefined) === true
+  // Whether a message is kept, of the session given or of any
+  const behind = (of?: TargetEntry) =>
+    queue.orphans?.some((orphan) => orphan.waits !== undefined && (of === undefined || orphan.of === of)) === true
   // The page an out-of-process frame's message is ordered with, while its frame tree is awaited
   const restored = target.kind === "iframe" && target.page !== undefined && awaitingTree(state, target.page)
     ? target.page
     : undefined
   const keeps = (contextId !== undefined && unlistedFrame(target, contextId) !== undefined) ||
     (target.kind === "page" && (waits() || behind())) ||
-    (restored !== undefined && (target.frame === undefined || behind()))
+    (restored !== undefined && (target.frame === undefined || behind())) ||
+    (target.kind === "iframe" && behind(target))
   if (!keeps) return report()
   ;(queue.orphans ??= []).push({
     of: target,
@@ -395,7 +400,8 @@ const say = (
 
 /**
  * Emits a message's fact. A page's session has kept one whose realm isn't reported yet, so one reported even so, as its
- * contexts are cleared, names no realm: the model never hears of that one.
+ * contexts are cleared, names no realm: the model never hears of that one. Nor does one whose realm, of another
+ * session, ended before it was reported.
  */
 const deliver = (
   state: State,
@@ -404,7 +410,7 @@ const deliver = (
   fact: Extract<Adapter.Fact, { readonly _tag: "ConsoleMessage" | "UncaughtException" }>
 ) => {
   if (realm === undefined) state.buffer.emit(fact)
-  else if (target.kind !== "page") state.buffer.emitFrom(realm, fact)
+  else if (target.kind !== "page" && !(realm.pending && realm.ended)) state.buffer.emitFrom(realm, fact)
   else state.buffer.emit(realm.pending ? { ...fact, realm: Option.none() } : fact)
 }
 
@@ -776,7 +782,8 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         // Only where a subscriber asked for them does a message keep its arguments, each object as a handle: a
         // service or shared worker's messages where its context's subscriber did
         const where = realm.frame !== undefined ? placement(realm.frame.page) : placementOf(state, realm.target)
-        const args = !(target.kind === "page" && realm.pending) && where !== undefined &&
+        // None for a realm the model never hears of: a page's kept one, or one that ended still pending
+        const args = !(realm.pending && (target.kind === "page" || realm.ended)) && where !== undefined &&
             state.registry.consoleArguments(where)
           ? {
             values: params.args.map((object): Adapter.RemoteValue => {

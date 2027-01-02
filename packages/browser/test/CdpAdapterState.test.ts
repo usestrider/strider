@@ -28642,8 +28642,45 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         yield* ownMoved(h)
         yield* h.emit("Target.detachedFromTarget", { sessionId: "P", targetId: "T1" })
         yield* h.settle
-        assert.include(texts(h), "new call")
-        assert.include(texts(h), "thrown")
+        assert.deepStrictEqual(texts(h), ["old", "new call", "thrown"])
+        assert.strictEqual(realmsLeft(h), 0)
+      })
+    ))
+
+  it.live("keeps a same-site iframe's context in order through a resync before the restore's tree arrives", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.held = true
+        h.trees.current = tree()
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(1, "child"))
+        yield* h.emit("Runtime.consoleAPICalled", consoleCall("called", 1, 1))
+        yield* h.restore
+        yield* h.settle
+        // The resync's tree doesn't name the iframe yet, so its context is kept again
+        h.trees.held = false
+        yield* resync(h)
+        h.trees.current = tree(node("child"))
+        yield* h.answerTree
+        assert.deepStrictEqual(saidSoFar(h).map(([text, , realm]) => [text, realm]), [["called", true]])
+        assert.strictEqual(realmsLeft(h), 1)
+      })
+    ))
+
+  it.live("keeps no arguments of a kept call whose iframe's pending context ends after the tree is read", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.adapter.declare({ _tag: "Browser" } as any, { _tag: "ConsoleArguments" })
+        yield* waitingOnChild(h)
+        yield* h.emit("Runtime.exceptionThrown", throwing(3, 7), "child")
+        yield* h.emit("Runtime.executionContextsCleared", {}, "child")
+        yield* h.settle
+        const reported = h.facts.filter((fact) => fact._tag === "ConsoleMessage" || fact._tag === "UncaughtException")
+        const pending = reported.find((fact) => fact._tag === "ConsoleMessage" && fact.message.text === "pending")!
+        assert.isTrue(Option.isNone(pending.realm))
+        assert.isUndefined((pending as Extract<Adapter.Fact, { readonly _tag: "ConsoleMessage" }>).args)
+        const thrown = reported.findLast((fact) => fact._tag === "UncaughtException")!
+        assert.isTrue(Option.isNone(thrown.realm))
       })
     ))
 

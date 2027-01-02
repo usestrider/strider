@@ -343,7 +343,8 @@ export interface TargetEntry {
    *
    * An out-of-process frame's session keeps nothing here of its own: what it keeps goes in its page's (`keeper`),
    * marked with the session (`Orphan.of`). It keeps what is of a context whose frame isn't listed, and, while the
-   * frame tree is awaited, each message whose own frame isn't listed or that comes behind a waiting one.
+   * frame tree is awaited, each message whose own frame isn't listed or that comes behind a waiting one. After that it
+   * keeps each that comes behind a waiting one of its own.
    */
   orphans?: Array<Orphan> | undefined
   event: DispatchContext
