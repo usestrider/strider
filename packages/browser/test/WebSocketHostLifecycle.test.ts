@@ -1924,12 +1924,15 @@ it.effect("ends a routed socket whose ack finds its realm gone, closing its hand
     (getBridge) =>
       Effect.gen(function*() {
         const context = yield* Browser.newContext()
-        yield* context.routeWebSocket("**", (socket) =>
-          Effect.gen(function*() {
-            yield* Effect.addFinalizer(() => Deferred.succeed(closed, undefined))
-            yield* socket.open({ fromPage: (_message, page) => page.send({ _tag: "Text", data: "pong" }) })
-            yield* Deferred.succeed(opened, undefined)
-          }), { implementation: "script" })
+        yield* context.routeWebSocket(
+          "**",
+          (socket) =>
+            Effect.addFinalizer(() => Deferred.succeed(closed, undefined)).pipe(
+              Effect.andThen(socket.open({ fromPage: (_message, page) => page.send({ _tag: "Text", data: "pong" }) })),
+              Effect.tap(() => Deferred.succeed(opened, undefined))
+            ),
+          { implementation: "script" }
+        )
         const bridge = getBridge()
         const receive = (payload: object) =>
           bridge.receive(
