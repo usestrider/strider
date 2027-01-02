@@ -8692,7 +8692,8 @@ document.getElementById("form").addEventListener("submit", (event) => {
           timeout
         )
 
-        for (const nested of [true, false]) {
+        // On Chromium the move is to a renderer, and a session, of its own
+        for (const nested of name === "Chromium" ? [true, false] : []) {
           const which = nested ? "a nested iframe" : "the page's iframe"
           it.effect(
             `reports in order what ${which} logs as it moves to another site while its page is restored`,
