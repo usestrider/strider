@@ -28442,6 +28442,311 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       ))
   }
 
+  // An iframe that moves to another site as the page is restored speaks on a session of its own, before the tree's reply
+  const movingTo = (h: Harness, sessionId: string, parentFrameId: string) =>
+    h.emit("Target.attachedToTarget", {
+      sessionId,
+      waitingForDebugger: true,
+      targetInfo: {
+        targetId: sessionId,
+        type: "iframe",
+        title: "",
+        url: child,
+        attached: true,
+        parentFrameId
+      }
+    })
+  const realmsLeft = (h: Harness) => {
+    const live = new Set<unknown>()
+    for (const fact of h.facts) {
+      if (fact._tag === "RealmAdded") live.add(fact.realm)
+      else if (fact._tag === "RealmRemoved") live.delete(fact.realm)
+    }
+    return live.size
+  }
+  const newContext = (contextId: number, frameId: string) => ({
+    context: { ...context(contextId, frameId).context, uniqueId: `moved-${contextId}` }
+  })
+  const movedSays = Effect.fnUntraced(function*(h: Harness, sessionId: string, contextId: number) {
+    yield* h.emit("Runtime.consoleAPICalled", consoleCall("new call", contextId, 2), sessionId)
+    const thrown = throwing(contextId, 3)
+    yield* h.emit("Runtime.exceptionThrown", thrown, sessionId)
+  })
+  /** The page left and restored, its nested iframe's old document having logged, and the iframe moved since. */
+  const nestedMoved = Effect.fnUntraced(function*(h: Harness) {
+    h.trees.held = true
+    h.trees.current = tree(node("same"))
+    yield* h.leaveAndReturn
+    yield* h.emit("Runtime.executionContextCreated", context(1, "nested"))
+    yield* h.emit("Runtime.consoleAPICalled", consoleCall("old", 1, 1))
+    yield* h.restore
+    yield* h.settle
+    yield* movingTo(h, "nested", "same")
+    yield* h.settle
+    // The parent isn't listed, so neither is the frame until the tree is read
+    yield* h.emit("Page.frameNavigated", {
+      frame: { ...frameInfo("nested", "L3", child), parentId: "same" },
+      type: "Navigation"
+    }, "nested")
+    // The id the old document's context has on the page's session
+    yield* h.emit("Runtime.executionContextCreated", newContext(1, "nested"), "nested")
+    yield* movedSays(h, "nested", 1)
+  })
+
+  it.live("reports once what a nested iframe's new session says before the frame tree is read", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* nestedMoved(h)
+        yield* h.emit("Log.entryAdded", logEntry, "nested")
+        yield* h.settle
+        assert.deepStrictEqual(saidSoFar(h), [])
+        yield* h.answerTree
+        const said = saidSoFar(h)
+        assert.deepStrictEqual(said.map(([text, , realm]) => [text, realm]), [
+          ["old", false],
+          ["new call", true],
+          ["thrown", true],
+          ["entry", false]
+        ])
+        // The entry is the iframe's, as the new document's call is, and not the page's
+        const frameOf = (text: string) => said.find((each) => each[0] === text)![1]
+        assert.isDefined(frameOf("new call"))
+        assert.strictEqual(frameOf("entry"), frameOf("new call"))
+        assert.strictEqual(realmsLeft(h), 1)
+      })
+    ))
+
+  it.live("keeps a nested iframe's contexts in order through a resync before the restore's tree arrives", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* nestedMoved(h)
+        yield* h.settle
+        // Answer the resync's read while the restore's earlier read is still outstanding
+        h.trees.held = false
+        yield* resync(h)
+        yield* h.answerTree
+        assert.deepStrictEqual(saidSoFar(h).map(([text, , realm]) => [text, realm]), [
+          ["old", false],
+          ["new call", true],
+          ["thrown", true]
+        ])
+        assert.strictEqual(realmsLeft(h), 1)
+      })
+    ))
+
+  for (const ends of ["contexts are cleared", "context is destroyed", "session ends"] as const) {
+    it.live(`reports what a nested iframe's new session said where its ${ends} before the frame tree is read`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          yield* nestedMoved(h)
+          yield* h.emit("Log.entryAdded", logEntry, "nested")
+          if (ends === "contexts are cleared") {
+            yield* h.emit("Runtime.executionContextsCleared", {}, "nested")
+          } else if (ends === "context is destroyed") {
+            yield* h.emit("Runtime.executionContextDestroyed", {
+              executionContextId: 1,
+              executionContextUniqueId: "moved-1"
+            }, "nested")
+          } else {
+            yield* h.emit("Target.detachedFromTarget", { sessionId: "nested", targetId: "nested" })
+          }
+          yield* h.settle
+          yield* h.answerTree
+          assert.deepStrictEqual(saidSoFar(h).map(([text]) => text), ["old", "new call", "thrown", "entry"])
+          const frames = saidSoFar(h).map(([, frame]) => frame)
+          assert.strictEqual(frames[3], frames[1])
+          assert.strictEqual(realmsLeft(h), 0)
+        })
+      ))
+  }
+
+  /** The page left and restored, its iframe's old document having logged, and the iframe moved since. */
+  const ownMoved = Effect.fnUntraced(function*(h: Harness) {
+    h.trees.held = true
+    h.trees.current = tree()
+    yield* h.leaveAndReturn
+    yield* h.emit("Runtime.executionContextCreated", context(1, "child"))
+    yield* h.emit("Runtime.consoleAPICalled", consoleCall("old", 1, 1))
+    yield* h.restore
+    yield* h.settle
+    yield* movedTo(h)
+    yield* h.settle
+    yield* h.emit("Runtime.executionContextCreated", newContext(1, "child"), "child")
+    yield* movedSays(h, "child", 1)
+    yield* h.settle
+  })
+  const texts = (h: Harness) => saidSoFar(h).map(([text]) => text)
+
+  it.live("reports what an iframe's new session says after the old document's, which waits for the frame tree", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* ownMoved(h)
+        assert.deepStrictEqual(texts(h), [])
+        yield* h.answerTree
+        assert.deepStrictEqual(texts(h), ["old", "new call", "thrown"])
+      })
+    ))
+
+  const waitingOnChild = Effect.fnUntraced(function*(h: Harness) {
+    yield* ownMoved(h)
+    yield* h.emit("Page.frameStartedNavigating", {
+      frameId: "child",
+      loaderId: "next",
+      url: child,
+      navigationType: "historyDifferentDocument"
+    }, "child")
+    yield* h.emit("Runtime.executionContextsCleared", {}, "child")
+    yield* h.emit("Runtime.executionContextCreated", newContext(3, "child"), "child")
+    yield* h.emit("Runtime.consoleAPICalled", consoleCall("pending", 3, 4), "child")
+    yield* h.emit("Log.entryAdded", { entry: { ...logEntry.entry, text: "page", timestamp: 5 } })
+    yield* h.answerTree
+  })
+
+  it.live("reports a kept call without a realm when the iframe's pending context ends after the tree is read", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* waitingOnChild(h)
+        yield* h.emit("Runtime.executionContextsCleared", {}, "child")
+        yield* h.settle
+        assert.deepStrictEqual(texts(h), ["old", "new call", "thrown", "pending", "page"])
+        assert.isFalse(saidSoFar(h)[3]![2])
+      })
+    ))
+
+  it.live("keeps a pending iframe call when the page clears its contexts before the iframe detaches", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* waitingOnChild(h)
+        yield* h.emit("Log.entryAdded", { entry: { ...logEntry.entry, text: "later", timestamp: 6 } }, "child")
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "away",
+          url: `${url}away`,
+          navigationType: "differentDocument"
+        })
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "child", targetId: "child" })
+        yield* h.settle
+        assert.deepStrictEqual(texts(h), ["old", "new call", "thrown", "pending", "page", "later"])
+        assert.isFalse(saidSoFar(h)[3]![2])
+      })
+    ))
+
+  it.live("reports a kept call of a gone context once when the page clears its contexts", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* waitingOnChild(h)
+        // Kept behind the iframe's call, which waits for its pending realm
+        yield* h.emit("Runtime.consoleAPICalled", consoleCall("gone", 0, 8), "child")
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "away",
+          url: `${url}away`,
+          navigationType: "differentDocument"
+        })
+        yield* h.emit("Runtime.executionContextsCleared", {})
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "child", targetId: "child" })
+        yield* h.settle
+        assert.deepStrictEqual(texts(h).filter((text) => text === "gone"), ["gone"])
+      })
+    ))
+
+  it.live("orders a later iframe log behind messages still waiting on a realm after the tree is read", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* waitingOnChild(h)
+        yield* h.emit("Log.entryAdded", { entry: { ...logEntry.entry, text: "later", timestamp: 6 } }, "child")
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "next", child), parentId: "T1" },
+          type: "Navigation"
+        }, "child")
+        yield* h.settle
+        assert.deepStrictEqual(texts(h), ["old", "new call", "thrown", "pending", "page", "later"])
+      })
+    ))
+
+  it.live("keeps an iframe's messages while a dialog holds back the frame tree", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* ownMoved(h)
+        yield* h.emit("Page.javascriptDialogOpening", {
+          url,
+          frameId: "T1",
+          message: "hi",
+          type: "alert",
+          hasBrowserHandler: false,
+          defaultPrompt: ""
+        })
+        yield* h.settle
+        assert.deepStrictEqual(texts(h), [])
+        yield* h.emit("Page.javascriptDialogClosed", { frameId: "T1", result: true, userInput: "" })
+        yield* h.answerTree
+        assert.deepStrictEqual(texts(h), ["old", "new call", "thrown"])
+      })
+    ))
+
+  it.live("releases an iframe's messages where the read of the frame tree fails", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* ownMoved(h)
+        yield* h.browser.receive({
+          id: yield* h.pendingRead,
+          sessionId: "P",
+          error: { code: -32000, message: "failed" }
+        })
+        yield* h.settle
+        assert.deepStrictEqual(texts(h), ["old", "new call", "thrown"])
+      })
+    ))
+
+  it.live("releases an iframe's messages where the page's session ends before the frame tree is read", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* ownMoved(h)
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "P", targetId: "T1" })
+        yield* h.settle
+        assert.deepStrictEqual(texts(h), ["old", "new call", "thrown"])
+        assert.strictEqual(realmsLeft(h), 0)
+      })
+    ))
+
+  it.live("keeps a same-site iframe's context in order through a resync before the restore's tree arrives", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        h.trees.held = true
+        h.trees.current = tree()
+        yield* h.leaveAndReturn
+        yield* h.emit("Runtime.executionContextCreated", context(1, "child"))
+        yield* h.emit("Runtime.consoleAPICalled", consoleCall("called", 1, 1))
+        yield* h.restore
+        yield* h.settle
+        // The resync's tree doesn't name the iframe yet, so its context is kept again
+        h.trees.held = false
+        yield* resync(h)
+        h.trees.current = tree(node("child"))
+        yield* h.answerTree
+        assert.deepStrictEqual(saidSoFar(h).map(([text, , realm]) => [text, realm]), [["called", true]])
+        assert.strictEqual(realmsLeft(h), 1)
+      })
+    ))
+
+  it.live("keeps no arguments of a kept call whose iframe's pending context ends after the tree is read", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.adapter.declare({ _tag: "Browser" } as any, { _tag: "ConsoleArguments" })
+        yield* waitingOnChild(h)
+        yield* h.emit("Runtime.exceptionThrown", throwing(3, 7), "child")
+        yield* h.emit("Runtime.executionContextsCleared", {}, "child")
+        yield* h.settle
+        const reported = h.facts.filter((fact) => fact._tag === "ConsoleMessage" || fact._tag === "UncaughtException")
+        const pending = reported.find((fact) => fact._tag === "ConsoleMessage" && fact.message.text === "pending")!
+        assert.isTrue(Option.isNone(pending.realm))
+        assert.isUndefined((pending as Extract<Adapter.Fact, { readonly _tag: "ConsoleMessage" }>).args)
+        const thrown = reported.findLast((fact) => fact._tag === "UncaughtException")!
+        assert.isTrue(Option.isNone(thrown.realm))
+      })
+    ))
+
   it.live("gives a realm to a context heard before the session of an iframe that moved in has ended", () =>
     run((h) =>
       Effect.gen(function*() {
