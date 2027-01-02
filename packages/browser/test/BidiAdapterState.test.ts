@@ -9636,8 +9636,12 @@ describe("BidiAdapter state", () => {
     readonly fetchError?: string
     /** Who started the interrupted load: a command, or the page */
     readonly loadOf?: "command" | "page"
-    /** Another command is interrupted before its navigation starts, and the last one is sent after it */
-    readonly again?: boolean
+    /** Another command is interrupted before or after its navigation starts, and the last one is sent after it */
+    readonly again?: "unstarted" | "started"
+    /** Firefox sends the same hop again after an authentication challenge */
+    readonly retryAuth?: boolean
+    /** The page before either load reports its load late, under the last command's identity */
+    readonly delayedLoad?: boolean
     /** The last command's start is stamped before the commit preceding it, so it is dropped as too old */
     readonly lateStamp?: boolean
     /**
@@ -9669,7 +9673,7 @@ describe("BidiAdapter state", () => {
   }) {
     const url = "http://example.test/arrived"
     const loadOf = options.loadOf ?? "command"
-    const last = options.again === true ? 2 : 1
+    const last = options.again !== undefined ? 2 : 1
     const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
     const release = yield* Deferred.make<void>()
     // The page's own load takes no command
@@ -9744,10 +9748,18 @@ describe("BidiAdapter state", () => {
       event("network.fetchError", { ...request("N", "first", 521, options.interrupted), errorText: options.fetchError })
     }
     event("browsingContext.navigationFailed", info("N", 525, options.interrupted))
-    if (options.again === true) {
+    if (options.again === "started") {
+      event("browsingContext.navigationStarted", info("B", 525, url))
+      event("network.beforeRequestSent", request("B", "middle", 525, url))
+    }
+    if (options.again !== undefined) {
       yield* Fiber.interrupt(command)
       command = yield* run()
       yield* Deferred.await(entered[2])
+      if (options.again === "started") {
+        event("browsingContext.navigationFailed", info("B", 526, url))
+        event("network.fetchError", { ...request("B", "middle", 526, url), errorText: "NS_BINDING_ABORTED" })
+      }
     }
     const reserved = page.expected.list.at(-1)!.id
     const reply = Effect.gen(function*() {
@@ -9794,6 +9806,20 @@ describe("BidiAdapter state", () => {
       event("browsingContext.navigationStarted", info("M", 527, url))
       const requested = () => event("network.beforeRequestSent", request("M", "second", 528, url))
       if (options.requestAfter !== true) requested()
+      if (options.retryAuth === true) {
+        event("network.responseStarted", {
+          ...request("M", "second", 529, url),
+          response: {
+            ...response,
+            status: 401,
+            statusText: "Unauthorized",
+            headers: [{ name: "WWW-Authenticate", value: sent("Basic realm=\"r\"") }]
+          }
+        })
+        assert.isDefined(state.requests.get("second")!.challenge)
+        event("network.beforeRequestSent", request("M", "second", 529, url))
+        assert.isUndefined(state.requests.get("second")!.challenge)
+      }
       if (options.redirects === true) {
         const moved = { ...response, status: 302, headers: [{ name: "location", value: sent(options.stale) }] }
         event("network.responseStarted", { ...request("M", "second", 529, url), response: moved })
@@ -9806,6 +9832,10 @@ describe("BidiAdapter state", () => {
       }
       event("browsingContext.navigationCommitted", info("M", 530, options.stale))
       const old = page.document!.id
+      if (options.delayedLoad === true) {
+        event("browsingContext.load", info("M", 471, options.from!))
+        assert.isFalse(page.document!.complete)
+      }
       if (options.requestAfter === true) requested()
       event("browsingContext.domContentLoaded", info("M", 527, options.stale))
       if (options.mislabels === "restarted") event("browsingContext.load", info("M", 527, options.stale))
@@ -10212,6 +10242,28 @@ describe("BidiAdapter state", () => {
       interrupting({ ...gotos, mislabels: "twice", redirects: true, reply }))
   }
 
+  it.effect("ignores a load stamped before either navigation after the replaced document commits", () =>
+    interrupting({
+      ...gotos,
+      from: "http://previous.example/",
+      delayedLoad: true,
+      mislabels: "twice",
+      reply: "between"
+    }))
+
+  it.effect("waits for the authenticated response when the replaced page commits during a same-hop retry", () =>
+    interrupting({
+      ...gotos,
+      interrupted: arrived,
+      stale: arrived,
+      retryAuth: true,
+      mislabels: "twice",
+      reply: "between"
+    }))
+
+  it.effect("waits for the third goto when the first page commits after two replacements", () =>
+    interrupting({ ...gotos, again: "started", mislabels: "twice", reply: "between" }))
+
   // The page's load A is replaced by goto B, and A's page commits under B. Then C replaces B as B's response arrives,
   // and B's page commits under C before C's response
   for (const method of ["goto", "reload"] as const) {
@@ -10331,7 +10383,7 @@ describe("BidiAdapter state", () => {
     interrupting({ ...reloads, loadOf: "page", reply: "last" }))
 
   it.effect("commits a reload's own document when the load an interrupted reload replaced commits under its identity", () =>
-    interrupting({ ...reloads, again: true, reply: "last" }))
+    interrupting({ ...reloads, again: "unstarted", reply: "last" }))
 
   it.effect("ends a reload at its commit when its start is stamped before the old load's commit", () =>
     interrupting({ ...reloads, lateStamp: true, reply: "first" }))
