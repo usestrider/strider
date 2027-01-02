@@ -728,6 +728,27 @@ const precededBy = (state: State, target: TargetEntry, networkId: string) => {
   }
 }
 
+/**
+ * Chromium can commit a page's next document before it names a worker the one before started as it was left, which
+ * then passes for the next one's. A dedicated worker's script has the origin of the frame that started it, so where
+ * that is the page's main frame, a script of another origin than the document the worker was taken to be of says it is
+ * the earlier one's. An opaque origin says nothing, and on one origin nothing tells the two apart. An iframe's origin
+ * can differ from the page's, so its worker's script says nothing either.
+ */
+const disownLateWorker = (state: State, { requestId, request }: Network.RequestWillBeSentParams): void => {
+  // A worker's script has the worker's target id as its request id
+  const worker = state.discovered.get(requestId)
+  if (worker?.startedIn === undefined) return
+  const frame = state.frames.get(worker.startedIn.frameId)
+  if (frame === undefined || frame.parent !== undefined) return
+  const document = state.documentsByLoader.get(worker.startedIn.loaderId)?.origin
+  const script = URL.canParse(request.url) ? new URL(request.url).origin : "null"
+  // Chromium writes an opaque document's origin as `://`
+  if (script !== "null" && document !== undefined && document !== "://" && document !== "null" && script !== document) {
+    worker.startedIn = undefined
+  }
+}
+
 export const register = (handlers: Kit.Handlers<Event>) => {
   /**
    * Keeps an event of a CORS preflight still waiting for the request it precedes, to apply once that request comes
@@ -744,6 +765,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     .on(Network.requestWillBeSent, (params, event) => {
       const { state, target } = event
       if (target === undefined) return
+      disownLateWorker(state, params)
       Moving.reported(state, params)
       if (awaited(Network.requestWillBeSent.method, params.requestId, params, event)) return
       const key = requestKey(target, params.requestId)
