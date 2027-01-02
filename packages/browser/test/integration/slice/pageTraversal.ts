@@ -108,6 +108,26 @@ export const pageTraversal = <R>(
   }
 
   it.effect(
+    "commits a new about:blank a page's inline script sets location.href to",
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* newPage
+        yield* page.goto(fixtureUrl(origin, "<p>first</p>"), { waitUntil: "load" })
+        const ended = yield* PageNavigation.next(page, { url: "about:blank" })
+        // Not waiting for that page's load, which it may leave first
+        yield* page.evaluateInMainWorld((to) => {
+          setTimeout(() => {
+            location.href = to
+          })
+        }, fixtureUrl(origin, "<script>location.href = 'about:blank'</script>"))
+        assert.strictEqual((yield* ended)._tag, "Committed")
+        assert.strictEqual(yield* page.url, "about:blank")
+      })),
+    timeout
+  )
+
+  it.effect(
     "follows history.back() when the page sets location.href in the same turn",
     () =>
       Effect.scoped(Effect.gen(function*() {

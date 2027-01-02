@@ -2,7 +2,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
 import { assert, describe, it } from "@effect/vitest"
-import { Browser, Deadline } from "@usestrider/browser"
+import { Browser, Deadline, PageNavigation } from "@usestrider/browser"
 import { Firefox } from "@usestrider/browser/firefox"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
@@ -71,7 +71,7 @@ const nested = `const inner = ${worker(`postMessage("up"); ${idle}`)}; inner.onm
  * Opens each tab's document over a BiDi session of its own, and waits for the ready message of each worker it expects.
  * The first tab is the one the browser started with. The session ends before this returns, leaving what `after` ran.
  */
-const openTabs = (endpoint: string, tabs: ReadonlyArray<{ readonly url: string; readonly after?: string }>) =>
+const openTabs = (endpoint: string, tabs: ReadonlyArray<{ readonly url: string; readonly then?: ReadonlyArray<string>; readonly after?: string }>) =>
   Effect.promise(async () => {
     const ws = new WebSocket(`${endpoint}/session`)
     await new Promise((resolve) => (ws.onopen = resolve))
@@ -95,7 +95,9 @@ const openTabs = (endpoint: string, tabs: ReadonlyArray<{ readonly url: string; 
       const context = index === 0
         ? contexts[0].context
         : (await call("browsingContext.create", { type: "tab" })).context
-      await call("browsingContext.navigate", { context, url: tab.url, wait: "complete" })
+      for (const url of [tab.url, ...tab.then ?? []]) {
+        await call("browsingContext.navigate", { context, url, wait: "complete" })
+      }
       // Waits for the document's workers to be running
       await call("script.evaluate", {
         expression: "window.ready",
@@ -113,6 +115,29 @@ const openTabs = (endpoint: string, tabs: ReadonlyArray<{ readonly url: string; 
 /** A document that starts a worker, and resolves `window.ready` once it has posted a message. */
 const withWorker = `<script>const w = ${worker(`postMessage("up"); ${idle}`)}; ` +
   `window.ready = new Promise((up) => w.onmessage = up)</script>`
+
+it.live(
+  "follows the page's own history.back() to an about:blank that was in the tab's history when connected",
+  () =>
+    Effect.gen(function*() {
+      const { origin } = yield* site
+      const { endpoint } = yield* startable.start
+      const page = (html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+      // A new tab's first about:blank is replaced, not kept in history
+      yield* openTabs(endpoint, [{ url: page("<p>first</p>"), then: ["about:blank", page("<p>second</p>")] }])
+      const context = yield* Layer.build(
+        startable.attach(endpoint).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor))
+      )
+      const tab = yield* (yield* Context.get(context, Browser.Browser).pages)[0]!.control
+      const ended = yield* PageNavigation.next(tab, { url: "**" })
+      yield* tab.evaluateInMainWorld(() => history.back())
+      const navigation = yield* ended.pipe(Deadline.within("10 seconds"))
+      assert.strictEqual(navigation._tag, "Restored")
+      assert.strictEqual(yield* tab.url, "about:blank")
+      assert.strictEqual(yield* tab.evaluateInMainWorld(() => document.body.textContent), "")
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  60_000
+)
 
 it.live(
   "lists the workers pages already had once connected",
