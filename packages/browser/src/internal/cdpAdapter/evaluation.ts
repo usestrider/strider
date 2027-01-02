@@ -52,6 +52,7 @@ import {
   handOverEnded,
   type HeardContext,
   keeper,
+  leavingDocument,
   type Orphan,
   type PageEntry,
   placement,
@@ -720,6 +721,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       if (target !== undefined) target.leftOut = undefined
       // With a traversal in flight, what follows on the page's session is the incoming document's
       const page = target?.kind === "page" ? target.page : undefined
+      if (page !== undefined && leavingDocument(state, page)) page.swapping = true
       if (page !== undefined && traversing(state, page)) {
         // After what was kept is dropped above, which would report these before the page is restored
         handOverEnded(page, page.incoming ??= { kept: [], unlisted: [] })
@@ -1510,6 +1512,31 @@ interface Making {
   readonly make: Array<Runtime.CallArgument>
 }
 
+/** The frame a realm runs under: its own, or for a worker that of the iframe that started it. */
+const frameUnder = (realm: RealmEntry): FrameEntry | undefined => {
+  if (realm.frame !== undefined) return realm.frame
+  for (let target = realm.target.attachedBy; target !== undefined; target = target.attachedBy) {
+    if (target.frame !== undefined) return target.frame
+  }
+  return undefined
+}
+
+/**
+ * Whether a script call in the realm must wait: Chromium drops a page from its back/forward cache when script runs in
+ * it, and an iframe or worker with a session of its own is usable until the page's commit is folded. It waits while
+ * the page is `swapping` and a navigation to another document is in flight. A worker of an iframe that commit removed
+ * waits for its own end.
+ */
+const callHeld = (state: State, page: PageEntry, realm: RealmEntry): boolean => {
+  if (realm.ended) return false
+  for (let frame = frameUnder(realm); frame !== undefined; frame = frame.parent) {
+    if (frame.removed) return true
+    // The incoming document's own
+    if (frame.incoming) return false
+  }
+  return page.swapping === true && leavingDocument(state, page)
+}
+
 const runEvaluate = Effect.fnUntraced(function*(
   state: State,
   id: L1Target.RealmId,
@@ -1585,7 +1612,23 @@ const runEvaluate = Effect.fnUntraced(function*(
         }).pipe(on, Effect.mapError(failed), restore)
         if (object.objectId !== undefined) nodes.set(argument.node.binding, object.objectId)
       }
-      const send = (params: Runtime.CallFunctionOnParams) =>
+      // The page's own session is moved to the incoming document, so only the others need holding
+      const owner = realm.target.page
+      const awaitPage = owner === undefined || realm.target === owner.target ? undefined : Effect.suspend(() => {
+        // Nothing runs between this check and the send of a call that isn't held
+        if (!callHeld(state, owner, realm)) return Effect.void
+        return state.buffer.waitFor(() => callHeld(state, owner, realm) ? undefined : true).pipe(
+          BrowserClock.until(at),
+          Effect.flatMap((released) => {
+            if (Option.isNone(released)) {
+              const reason = new Protocol.NoReply({ method: "Runtime.callFunctionOn", timeout })
+              return Effect.fail(failed(new Protocol.ProtocolError({ reason })))
+            }
+            return realm.ended ? Effect.fail(Kit.realmGone(realm, closingOf(state, realm))) : Effect.void
+          })
+        )
+      })
+      const dispatch = (params: Runtime.CallFunctionOnParams) =>
         Runtime.callFunctionOn(params).pipe(
           on,
           Effect.catch((error) => {
@@ -1631,6 +1674,10 @@ const runEvaluate = Effect.fnUntraced(function*(
           inRealm,
           restore
         )
+      const send = (params: Runtime.CallFunctionOnParams) =>
+        awaitPage === undefined
+          ? dispatch(params)
+          : awaitPage.pipe(restore, Effect.andThen(dispatch(params)))
       const handle = (handle: Adapter.HandleId): Runtime.CallArgument | undefined => {
         const entry = state.handles.get(handle)
         return entry === undefined ? undefined : { objectId: entry.objectId as Runtime.RemoteObjectId }

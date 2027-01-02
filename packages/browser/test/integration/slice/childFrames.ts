@@ -103,6 +103,19 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
   describe(`${name} child frames`, () => {
     layer(SharedContext.layer(backend), { excludeTestServices: true, timeout })((suite) => {
       const it = SharedContext.guard(suite)
+      it.effect("a cross-site iframe answers after its page navigates to a 204 and to a download", () =>
+        Effect.gen(function*() {
+          const { crossSite, origin } = yield* site
+          const page = yield* SharedContext.newPage
+          const cross = fixtureUrl(crossSite, "<p>cross</p>")
+          yield* page.goto(fixtureUrl(origin, `<iframe src="${cross}"></iframe>`), { waitUntil: "load" })
+          const child = yield* page.frame(page.locator("iframe")).resolve
+          for (const path of ["/204", "/download"]) {
+            yield* page.goto(origin + path, { accept: ["download", "noContent"], waitUntil: "load" })
+            assert.strictEqual(yield* child.evaluateInMainWorld(() => document.body.textContent), "cross", path)
+          }
+        }).pipe(Effect.scoped))
+
       it.effect(
         "does not replay a double-click when the target frame hides pointerdown and mousedown but receives the first click",
         () =>

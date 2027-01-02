@@ -266,6 +266,9 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const frame = state.frames.get(params.frameId)
       if (frame === undefined) return keepUnlisted(params, event, stopped, { frame: params.frameId })
       if (event.target !== undefined) Moving.stopped(state, event.target, params.frameId, received)
+      // Chromium doesn't send this for the main frame between the next document's response and its commit, so the page
+      // stayed, even where the navigation stays open, as one aborted does until its download is announced
+      if (frame.parent === undefined) frame.page.swapping = false
       // A frame stops loading once no navigation request is left on it, so one a newer navigation replaced has
       // already ended. A document request aborted before any response, as for a URL whose scheme the browser
       // won't load, then ended its navigation. A download is decided from a response, so it isn't one of these.
