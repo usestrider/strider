@@ -21462,7 +21462,7 @@ const navigatedByPage = Effect.fnUntraced(function*(
   origin = 10,
   /** Whether the tab has left a document, rather than still being in its first about:blank. */
   left = true,
-  /** Whether the old page holds its answer to whether anything replaced a navigation, until `answerPage`. */
+  /** Whether the restored window holds its answer to whether anything replaced a navigation, until `answerPage`. */
   holdsAnswer = false
 ) {
   const answered = yield* Deferred.make<void>()
@@ -21483,7 +21483,7 @@ const navigatedByPage = Effect.fnUntraced(function*(
       // The realm of Strider's world in the new window, where that is the world asked
       const realm = command.params.target?.sandbox === undefined ? "R2" : "S2"
       if (command.params.expression === "0") {
-        return Effect.as(Deferred.await(pageAnswered), { type: "success", realm: "S1", result: number })
+        return Effect.as(Deferred.await(pageAnswered), { type: "success", realm: "S2", result: number })
       }
       if (command.params.expression === "performance.timeOrigin") {
         return Effect.succeed({ type: "success", realm, result: number })
@@ -21683,7 +21683,7 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
       assert.strictEqual(world.page.document!.url, "http://past.example/")
     }))
 
-  it.effect("waits for the restored realm where the old page answers before its realm is seen to end", () =>
+  it.effect("waits for the restored realm where it answers before the old page's realm is seen to end", () =>
     Effect.gen(function*() {
       const world = yield* navigatedByPage(["http://past.example/", "complete"], 10, true, true)
       const url = "http://next.example/"
