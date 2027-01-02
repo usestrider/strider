@@ -1363,6 +1363,14 @@ const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNaviga
     if (url === undefined || stringOf(readyState) !== "complete") return
     // A new `about:blank`'s time can read a few milliseconds before the start, and a restored one's much more
     const origin = timeOrigin?.type === "number" ? Number(timeOrigin.value) : undefined
+    // Strider's world doesn't name the main realm beside it, and Firefox can replace one it announced without
+    // reporting its end, as while a restored page's dialog is open: the window's realms, listed after the answer,
+    // are to hold both
+    const listed = yield* state.send(
+      Script.getRealms({ context: navigable.bidi as BrowsingContext.BrowsingContext })
+    ).pipe(Effect.orElseSucceed(() => undefined))
+    const live = new Set(listed?.realms.map((each) => each.realm))
+    if (!live.has(realm.bidi) || !live.has(result.realm)) return
     const restored = () => {
       const entry = inFlight()
       // Strider's world in the waiting window is what answered, rather than in the one being left

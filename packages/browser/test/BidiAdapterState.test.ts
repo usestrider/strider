@@ -21468,10 +21468,15 @@ const navigatedByPage = Effect.fnUntraced(function*(
   const answered = yield* Deferred.make<void>()
   const pageAnswered = yield* Deferred.make<void>()
   if (!holdsAnswer) yield* Deferred.succeed(pageAnswered, undefined)
+  /** The realms Firefox lists for the window. */
+  const listed = new Set(["S2"])
   const asked: Array<string> = []
   const root = {
     key: undefined,
     send: (command: { method: string; params: { expression?: string; target?: { sandbox?: string } } }) => {
+      if (command.method === "script.getRealms") {
+        return Effect.succeed({ realms: Array.from(listed, (realm) => ({ realm })) })
+      }
       if (command.method !== "script.evaluate") return Effect.never
       asked.push(command.method)
       const number = { type: "number", value: origin }
@@ -21537,9 +21542,13 @@ const navigatedByPage = Effect.fnUntraced(function*(
     request: (id: string, url: string) => event("network.beforeRequestSent", documentRequest(id, url)),
     drop: (id: string, url: string) =>
       event("network.fetchError", { ...documentRequest(id, url), errorText: "NS_BINDING_ABORTED" }),
+    listed,
     realmCreated: (realm: string) =>
       Effect.andThen(
-        event("script.realmCreated", { realm, context: page.bidi, type: "window", origin: "null" }),
+        Effect.suspend(() => {
+          listed.add(realm)
+          return event("script.realmCreated", { realm, context: page.bidi, type: "window", origin: "null" })
+        }),
         // Firefox announces the realm of Strider's world as it makes it
         event("script.realmCreated", {
           realm: "S2",
@@ -21610,6 +21619,17 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
       assert.strictEqual(world.page.document!.url, "http://past.example/")
       yield* world.realmDestroyed("R1")
       assert.deepStrictEqual(world.outcomes(), ["Restored"])
+    }))
+
+  it.effect("does not restore into a realm Firefox has replaced without reporting its end", () =>
+    Effect.gen(function*() {
+      const world = yield* navigatedByPage(["http://past.example/", "complete"])
+      yield* world.start("N1", "http://past.example/")
+      yield* world.realmDestroyed("R1")
+      yield* world.realmCreated("R2")
+      world.listed.delete("R2")
+      yield* world.release
+      assert.deepStrictEqual(world.outcomes(), [])
     }))
 
   it.effect("takes a document committed before its realm answers for a new one", () =>
