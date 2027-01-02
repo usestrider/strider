@@ -8778,9 +8778,14 @@ document.getElementById("form").addEventListener("submit", (event) => {
                     throw new Error("${name} thrown")
                   }</script>`
                 )
+              // Chromium 155 can lose a worker that an iframe's first document starts inline
+              const step = fixtureUrl(
+                origin,
+                `<script>location.replace(${JSON.stringify(child(origin, "same"))})</script>`
+              )
               const framed = fixtureUrl(
                 origin,
-                `<iframe src="${child(origin, "same")}"></iframe><iframe src="${child(crossSite, "cross")}"></iframe>`
+                `<iframe src="${step}"></iframe><iframe src="${child(crossSite, "cross")}"></iframe>`
               )
               yield* Effect.scoped(Effect.gen(function*() {
                 const page = yield* SharedContext.newPage
