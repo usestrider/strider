@@ -509,14 +509,19 @@ Adapter responsibilities:
     before the command. Firefox skips a second start at the URL it is loading unless a command registered it. So a
     second start at that URL, under another identity, while the command is unanswered and no other command waits for
     that URL, is the command's, unless the command's error reply was received first, or it is a restart of the same
-    load (no commit, no failed request, and no document request of its own). A reply naming an identity that hasn't
-    started, read before the first load commits, settles it the same way. One naming the first load's confirms it, as
-    does one read after that commit that names an identity never started, as Firefox can answer a `reload`. The command's id then goes with the
-    second load, and the earlier one gets an id of its own. A commit of a guessed load reports its document at once,
-    under the command's id, which stays its creator even if the load turns out to be the earlier one. The document's readiness is reported after the navigation's end, and the
-    navigation ends only when the guess is settled: by the reply, which Firefox sends as its next message after the commit, by
-    another start, or, where Firefox never replies, once the document has loaded and the page has twice answered an
-    evaluation with no start. Interrupting the command, or closing the page, ends it on what committed.
+    load (no commit, no failed request, and no document request of its own). The command's id then goes with the
+    second load, and the earlier one gets an id of its own. A reply naming the first load's identity confirms the
+    guess. One naming an identity that hasn't started, read before the first load commits, settles nothing by itself,
+    since Firefox may never start it, as when it answers a `reload`: that identity's start takes the command, and
+    otherwise the first load keeps it. Read after that commit, it confirms the first load.
+    A commit of a guessed load reports its document at once, under the command's id, which stays its creator even if
+    the load turns out to be the earlier one. Where Strider launched the browser, so that Firefox stamps its events by
+    this machine's clock, a start stamped no earlier than the command was written is the command's, and the navigation
+    ends at its commit. Otherwise, for an earlier stamp or a browser connected to, whose clock may differ, it ends
+    once the guess is settled: by the reply, which follows the commit (on Linux, up to about 40 ms later), by another
+    start, or, without either, once the document has loaded and the page has twice answered an evaluation with no
+    start. The document's readiness is reported after the navigation's end. Interrupting the command, or closing the
+    page, ends it on what committed.
     Clear aliases when their
     navigation and outstanding command correlation end, and on context removal. Firefox can also commit the error
     page of a failed navigation it was still loading under the identity of the navigation that overlaps it, and then

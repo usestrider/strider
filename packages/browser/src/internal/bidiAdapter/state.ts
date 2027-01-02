@@ -164,6 +164,8 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
    * start received later is not that command's.
    */
   readonly errorReplies: Map<PageNavigation.Id, number>
+  /** When each unanswered command was written, by this machine's clock (`Guess.sentAt`). */
+  readonly sentAt: Map<PageNavigation.Id, number>
   /** Completed when a command's navigation ends, so the command stops waiting on a reply that may never come. */
   readonly commandEnds: Map<PageNavigation.Id, Deferred.Deferred<void>>
   readonly commandNavigations: Map<
@@ -431,6 +433,10 @@ export const navigationOfRequest = (request: RequestEntry): PageNavigation.Id | 
  */
 export interface Guess {
   readonly expected: Kit.Expected
+  /** When the command was written, by this machine's clock. */
+  readonly sentAt: number | undefined
+  /** The identity the command's reply named, read before any start of it: its start takes the command. */
+  named?: string | undefined
   /** The outcome of its commit, held until the match is settled. */
   outcome?: Adapter.NavigationOutcome | undefined
   /** The committed document's readiness, reported after that outcome, as whoever hears of both expects. */

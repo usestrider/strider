@@ -443,7 +443,13 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     ? { _tag: "Failed", error: navigation.fetchFailed ?? errorText(url), errorDocument: Option.some(document.id) }
     : { _tag: "Committed", document: document.id, response: Option.fromUndefinedOr(navigation.documentHop) }
   // The command's outcome waits until it is known whose load this is
-  if (navigation.guess !== undefined && !isError) navigation.guess.outcome = outcome
+  const guess = navigation.guess
+  // A load stamped no earlier than the command was written is the command's. Firefox's stamps are by this machine's
+  // clock only where it was launched here
+  const ownByStamp = state.options.ownership === "launched" && guess?.sentAt !== undefined &&
+    navigation.startedAt !== undefined && navigation.startedAt >= guess.sentAt
+  if (ownByStamp) navigation.guess = undefined
+  if (guess !== undefined && !ownByStamp && !isError) guess.outcome = outcome
   else endNavigation(state, navigation, outcome, "bidi:browsingContext.navigationCommitted")
   if (isError || navigable.pendingTerminals.length === 0) navigable.failedNavigation = undefined
 }
@@ -833,7 +839,10 @@ const settleReply = (state: State, navigable: NavigableEntry, id: PageNavigation
     navigation.guess.outcome !== undefined
   ) {
     confirmGuess(state, navigation, evidence)
-  } else handOver(state, navigation, named, evidence)
+  } else {
+    // Read before a commit too, that identity may never start: only its start moves the command
+    navigation.guess.named = named
+  }
 }
 
 /** The navigation a command took by URL alone, if it is still unsettled. */
@@ -910,6 +919,9 @@ const started = (
   }
   // A document request this identity sent before its start is its own, so it separates it from any other
   // pending navigation to the same URL, which would otherwise take this start as its restart
+  // The command's reply named this identity before it started
+  const replied = pending.find((entry) => entry.guess?.named === params.navigation)
+  if (replied !== undefined) handOver(state, replied, params.navigation, "bidi:browsingContext.navigationStarted")
   const early = navigable.earlyDocumentRequests.get(params.navigation)
   navigable.earlyDocumentRequests.delete(params.navigation)
   // An interrupted navigation whose URL starts again, after the one that interrupted it was interrupted too, is
@@ -1180,7 +1192,11 @@ const sendNavigation = (
     }
     /** Where the reply was received, among the events */
     let received: number | undefined
-    const answered = command.pipe(
+    const written = Effect.suspend(() => {
+      navigable.sentAt.set(id, Date.now())
+      return command
+    })
+    const answered = written.pipe(
       Effect.provideService(ProtocolClient.ReplyReceived, (sequence) => {
         received = sequence
       }),
@@ -1299,6 +1315,7 @@ const sendNavigation = (
         navigable.navigationCommands.delete(id)
         navigable.commandEnds.delete(id)
         navigable.errorReplies.delete(id)
+        navigable.sentAt.delete(id)
         // With no command left waiting, as after its error, no later one is the record's
         if (waitingIds(navigable).size === 0) navigable.stale = undefined
         commandSettled(state, navigable, id)

@@ -960,7 +960,7 @@ export const startNavigation = (
   // Taken by URL alone, while the reply that says which navigation is the command's is still to come
   if (
     !sameDocument && claimed !== undefined && navigable.navigationCommands.has(claimed.id)
-  ) navigation.guess = { expected: claimed, readiness: [] }
+  ) navigation.guess = { expected: claimed, sentAt: navigable.sentAt.get(claimed.id), readiness: [] }
   if (!sameDocument && navigable.page !== navigable) navigable.page.restoring?.frames?.started(navigation)
   // It takes the document request Firefox sent before starting it, under another navigation's identity
   const held = expected === null || expected === undefined ? undefined : navigable.heldCommands.get(expected.id)
@@ -1100,6 +1100,7 @@ export const addNavigable = (state: State, info: {
     traversalCommands: new Set(),
     expected: Kit.makeExpectations(),
     errorReplies: new Map(),
+    sentAt: new Map(),
     navigationCommands: new Set(),
     sentCommands: [],
     commandEnds: new Map(),

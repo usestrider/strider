@@ -22441,6 +22441,8 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
     let failedAt = 0
     let calls = 0
     let order = 0
+    // Stamps before any command is written, as an earlier load's are
+    let epoch = 1798661068000
     const command = Effect.suspend(() => {
       const call = calls++
       return Effect.gen(function*() {
@@ -22471,7 +22473,7 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       context: "C1",
       navigation,
       url: eventUrl,
-      timestamp: 1798661068000 + millis
+      timestamp: epoch + millis
     })
     const request = (navigation: string, millis: number) => ({
       ...info(navigation, millis),
@@ -22588,6 +22590,10 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       settle,
       ownDocument,
       earlier,
+      /** Stamps what follows later than the commands written so far. */
+      stampAfterSend: () => {
+        epoch = Date.now() + 1000
+      },
       sinceCommit,
       started,
       ends,
@@ -22730,6 +22736,85 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       t.commit("A", 15)
       yield* t.reply("R")
       t.ownDocument("A")
+    }))
+
+  for (const method of ["reload", "navigate"] as const) {
+    it.effect(`ends a ${method} at its commit on a load stamped after it was written, its reply unread`, () =>
+      Effect.gen(function*() {
+        const t = yield* sendCommand(method)
+        yield* t.send
+        t.stampAfterSend()
+        t.start("A", 10)
+        t.request("A", 11)
+        t.respond("A", 12)
+        t.commit("A", 15)
+        yield* Fiber.join(t.fiber())
+        yield* t.settle
+        t.ownDocument("A")
+      }))
+
+    it.effect(`holds a ${method}'s commit of a load stamped before it was written, its reply unread`, () =>
+      Effect.gen(function*() {
+        const t = yield* sendCommand(method)
+        yield* t.send
+        t.start("A", 10)
+        t.request("A", 11)
+        t.respond("A", 12)
+        t.commit("A", 15)
+        yield* t.settle
+        assert.deepStrictEqual(t.ends(t.id()), [])
+        yield* t.reply("A")
+        t.ownDocument("A")
+      }))
+  }
+
+  // A browser connected to may be on another machine, whose clock stamps its events
+  it.effect("holds a connected browser's commit of a load stamped after the command was written", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("navigate")
+      Object.assign(t.state.options, { ownership: "attached" })
+      yield* t.send
+      t.stampAfterSend()
+      t.start("A", 10)
+      t.request("A", 11)
+      t.respond("A", 12)
+      t.commit("A", 15)
+      yield* t.settle
+      assert.deepStrictEqual(t.ends(t.id()), [])
+      yield* t.reply("A")
+      t.ownDocument("A")
+    }))
+
+  it.effect("ends a reload on its load when its reply, read before the commit, names an identity never started", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("reload")
+      yield* t.send
+      t.start("A", 10)
+      t.request("A", 11)
+      yield* t.reply("R")
+      t.respond("A", 12)
+      t.commit("A", 15)
+      yield* t.settle
+      assert.deepStrictEqual(t.ends(t.id()), [])
+      t.ready("load", "A", 16)
+      yield* t.settle
+      t.ownDocument("A")
+    }))
+
+  it.effect("gives a command to the start of the identity its reply named before that start", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("reload")
+      yield* t.send
+      t.start("A", 10)
+      yield* t.reply("B")
+      // At another URL, so only the reply says it is the command's
+      t.start("B", 30, other)
+      t.commit("B", 74, other)
+      yield* t.settle
+      assert.deepStrictEqual(t.ends(t.id()).map((outcome) => outcome._tag === "Committed" && outcome.document), [
+        t.page.document!.id
+      ])
+      assert.deepStrictEqual(t.earlier(), [{ _tag: "Superseded", by: t.id() }])
     }))
 
   it.effect("reports a guessed navigation's end before its document's load", () =>
