@@ -8692,6 +8692,61 @@ document.getElementById("form").addEventListener("submit", (event) => {
           timeout
         )
 
+        for (const nested of [true, false]) {
+          const which = nested ? "a nested iframe" : "the page's iframe"
+          it.effect(
+            `reports in order what ${which} logs as it moves to another site while its page is restored`,
+            () =>
+              Effect.gen(function*() {
+                const { crossSite, origin } = yield* site
+                const next = fixtureUrl(
+                  crossSite,
+                  `<meta http-equiv="Content-Security-Policy" content="img-src 'none'">
+                <script>console.log("next up"); reportError(new Error("next thrown"))</script><img src="/x.png">`
+                )
+                const mover = fixtureUrl(
+                  origin,
+                  `<script>onpageshow = (event) => {
+                  if (!event.persisted) return
+                  console.log("shown")
+                  location.replace(${JSON.stringify(next)})
+                }</script>`
+                )
+                const child = nested ? fixtureUrl(origin, `<iframe src="${mover}"></iframe>`) : mover
+                // Busy as it is restored, the page answers for its frame tree after the iframe's new document has spoken
+                const busy = `<script>onpageshow = (event) => {
+                if (event.persisted) setTimeout(() => { const end = performance.now() + 400; while (performance.now() < end); })
+              }</script>`
+                yield* Effect.scoped(Effect.gen(function*() {
+                  const page = yield* SharedContext.newPage
+                  yield* page.goto(fixtureUrl(origin, `<iframe src="${child}"></iframe>${busy}`), { waitUntil: "load" })
+                  yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+                  yield* page.back({ waitUntil: "load" })
+                  // Bounded, so that what is lost shows in the assertions
+                  yield* reported(page).pipe(
+                    Effect.repeat({
+                      until: (all) => all.console.length >= 3 && all.exceptions.length >= 1,
+                      schedule: Schedule.spaced("10 millis")
+                    }),
+                    Effect.timeoutOption("5 seconds")
+                  )
+                  const tree = yield* page.frames
+                  const moved = nested ? tree.children[0]!.children[0]!.id : tree.children[0]!.id
+                  const messages = (yield* ConsoleMessage.history(page)).entries
+                  assert.deepStrictEqual(
+                    messages.map((each) => [
+                      each.text.includes("Content Security Policy") ? "blocked" : each.text,
+                      Option.getOrUndefined(each.frame) === moved
+                    ]),
+                    [["shown", true], ["next up", true], ["blocked", true]]
+                  )
+                  assert.deepStrictEqual((yield* reported(page)).exceptions, ["next thrown"])
+                }))
+              }),
+            timeout
+          )
+        }
+
         it.effect("reaches an iframe that reloads itself as its restored page is shown", () =>
           Effect.gen(function*() {
             const { origin } = yield* site
