@@ -826,7 +826,12 @@ const settleReply = (state: State, navigable: NavigableEntry, id: PageNavigation
   const navigation = [...navigable.navigations.values()].find((entry) => entry.id === id && !entry.ended)
   if (navigation?.guess === undefined) return
   const evidence = "bidi:browsingContext.navigate"
-  if (named === null || named === navigation.bidi || navigation.starts.has(named) || state.navigations.has(named)) {
+  // The reply follows the command's commit, and can then name an identity Firefox never starts: after a commit, only a
+  // start moves the command
+  if (
+    named === null || named === navigation.bidi || navigation.starts.has(named) || state.navigations.has(named) ||
+    navigation.guess.outcome !== undefined
+  ) {
     confirmGuess(state, navigation, evidence)
   } else handOver(state, navigation, named, evidence)
 }

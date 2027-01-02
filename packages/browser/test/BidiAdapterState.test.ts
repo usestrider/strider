@@ -22719,6 +22719,19 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       assert.strictEqual(t.started().length, 2)
     }))
 
+  // Firefox can label a loaded document's events, and the reload's reply, with an identity it never starts
+  it.effect("ends a reload on the load that committed when its reply names an identity never started", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("reload")
+      yield* t.send
+      t.start("A", 10)
+      t.request("A", 11)
+      t.respond("A", 12)
+      t.commit("A", 15)
+      yield* t.reply("R")
+      t.ownDocument("A")
+    }))
+
   it.effect("reports a guessed navigation's end before its document's load", () =>
     Effect.gen(function*() {
       const t = yield* sendCommand("navigate")
