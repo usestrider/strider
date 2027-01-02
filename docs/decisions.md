@@ -3585,15 +3585,16 @@ with a route, since neither CDP nor WebDriver BiDi has a switch for one page.
 ## Actions, reads, expectations, and evaluations wait for a frame's pending navigation
 
 When a cross-document navigation is already under way in a frame or any of its ancestors (including the page's main
-frame), actions, reads, expectations, and page or frame evaluations targeting that frame wait for the navigation to
-end — commit, fail, return 204, become a download, cancel, or be superseded — on every browser, then proceed on the
-resulting document. A child frame's navigation blocks only that child frame and its descendants, never the main frame
-or sibling frames, and `anyFrame` searches skip child frames that are currently navigating; same-document navigations
-never cause waiting. Navigation commands (`goto`, `reload`, `back`, `forward`), `Page.close`, declarations, existing
-`JSHandle` calls, guard disarms, and trace DOM captures do not wait. If the operation's deadline passes while waiting,
-it fails with `Timeout` whose `hint` and `message` name the pending navigation's URL (redacted by
-`Diagnostics.CurrentPreset`) and `PageNavigation.Id` (and expectations record that hint in `ExpectationFailed.history`),
-while `MayHaveBeenSent` still takes precedence once input or a call has been sent.
+frame), actions, reads, expectations, and page or frame evaluations targeting that frame wait for the navigation to end
+— commit, fail, return 204, become a download, cancel, or be superseded — on every browser, then proceed on the
+resulting document. A child frame's navigation blocks only that child frame and its descendants, never the main frame or
+sibling frames, and `anyFrame` searches skip child frames that are currently navigating; same-document navigations never
+cause waiting. Navigation commands (`goto`, `reload`, `back`, `forward`), `Page.close`, declarations, existing
+`JSHandle` calls, guard disarms, and trace DOM captures do not wait for the navigation to end, though on Chromium a call
+into a cross-site iframe or a worker of the page can still be held while the page switches documents, as `PROTOCOL.md`
+describes. If the operation's deadline passes while waiting, it fails with `Timeout` whose `hint` and `message` name the
+pending navigation's URL (redacted by `Diagnostics.CurrentPreset`) and `PageNavigation.Id` (and expectations record that
+hint in `ExpectationFailed.history`), while `MayHaveBeenSent` still takes precedence once input or a call has been sent.
 
 The wait rests on every navigation ending. Where nothing opens the URL, Firefox sends no end for a navigation a page
 starts to a scheme it doesn't load itself, so Strider fails a start at such a URL at once, from the URL and Firefox's

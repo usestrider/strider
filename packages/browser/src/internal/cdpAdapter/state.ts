@@ -612,6 +612,13 @@ export interface PageEntry {
    */
   incoming?: Incoming | undefined
   /**
+   * Set when Chromium may begin to cache the document the page shows, and its iframes, whose sessions have had nothing
+   * cleared: at the response for the main frame's next document, and once the page's session has had its contexts
+   * cleared for one. Unset at the commit, when the main frame stops loading, when no navigation to another document is
+   * left, and when a resync reads the page again.
+   */
+  swapping?: boolean | undefined
+  /**
    * What cached iframes' sessions that ended during a traversal had heard, before either record above existed to take
    * it: each hands it to the first one there is (`handOverEnded`). Dropped where the page isn't restored, where its
    * main frame commits another document other than by a restore, as a resync's tree can even of a restored one, and as
@@ -977,6 +984,12 @@ export const restorePending = (state: State, page: PageEntry): boolean =>
 export const traversing = (state: State, page: PageEntry): boolean =>
   Array.from(state.navigables.get(page.id)?.navigations.values() ?? []).some((navigation) =>
     navigation.traversal && !navigation.sameDocument && !navigation.ended
+  )
+
+/** Whether a navigation of the page's main frame to another document is in flight. */
+export const leavingDocument = (state: State, page: PageEntry): boolean =>
+  Array.from(state.navigables.get(page.id)?.navigations.values() ?? []).some((navigation) =>
+    !navigation.sameDocument && !navigation.ended
   )
 
 /** What events say, while a restored document's frames are read, of frames not yet listed. */
