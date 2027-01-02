@@ -1947,9 +1947,13 @@ export interface State extends Kit.Ending {
   readonly pressedAt: Map<L1Target.NavigableId, PressedAt>
   /**
    * Where each page's last held move went, at its point in the page's coordinates: the target of the frame below the
-   * command's session that it landed in. Kept until the release is written, for a release at that point.
+   * command's session that it landed in, and where input on that target's own session goes (`sent`), if the hit test
+   * found it there. Kept until the release is written, for a release at that point.
    */
-  readonly heldOver: Map<L1Target.NavigableId, { readonly x: number; readonly y: number; readonly target: TargetEntry }>
+  readonly heldOver: Map<
+    L1Target.NavigableId,
+    { readonly x: number; readonly y: number; readonly target: TargetEntry; readonly sent: PointerTarget | undefined }
+  >
   /** Monotonic id assigned to each primary-button press so utility-world hit records cannot go stale across presses. */
   pressSequence: number
   /**

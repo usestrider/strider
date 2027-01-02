@@ -951,7 +951,8 @@ describe("CDP input into an iframe that goes away", () => {
   // The page's button is held, and the point lands in an out-of-process iframe: the held move and the release are
   // written on the page's session, which hears nothing of the iframe going and is never answered for them
   describe("a held move or release on a session above the frame under its point", () => {
-    type Stalls = "mouseMoved" | "mouseReleased"
+    // A command of this type is never answered, or the release fails as its session ending does, or every one is answered
+    type Stalls = "mouseMoved" | "mouseReleased" | "release fails" | "nothing"
     type End = "detaches" | "crashes"
 
     const held = Effect.fnUntraced(function*(
@@ -965,6 +966,7 @@ describe("CDP input into an iframe that goes away", () => {
       stallKeyUp?: Deferred.Deferred<void>
     ) {
       const sent: Array<string> = []
+      const releasedAt: Array<{ readonly x: number; readonly y: number }> = []
       const lookups: Array<string> = []
       const written = Deferred.makeUnsafe<void>()
       // The frame whose element the hit test finds
@@ -995,7 +997,7 @@ describe("CDP input into an iframe that goes away", () => {
             }
             if (command.method === "DOM.describeNode") return Effect.succeed({ node: { frameId: under } })
             if (command.method === "DOM.getBoxModel") {
-              const box = [0, 0, 100, 0, 100, 100, 0, 100]
+              const box = [10, 20, 110, 20, 110, 120, 10, 120]
               return Effect.succeed({ model: { content: box, border: box, width: 100, height: 100 } })
             }
             if (command.method !== "Input.dispatchMouseEvent") {
@@ -1008,8 +1010,17 @@ describe("CDP input into an iframe that goes away", () => {
                 : Effect.succeed({})
             }
             sent.push(`${on} ${type}`)
+            if (type === "mouseReleased") {
+              const { x, y } = command.params as { readonly x: number; readonly y: number }
+              releasedAt.push({ x, y })
+            }
             // Written as it is sent: what follows is the wait for its answer
             at[type]?.()
+            if (type === "mouseReleased" && stalls === "release fails") {
+              return Effect.fail(
+                new Protocol.ProtocolError({ reason: new Protocol.SessionEnded({ why: "detached" }) })
+              )
+            }
             if (type !== stalls) return Effect.succeed({})
             Deferred.doneUnsafe(written, Effect.void)
             return Effect.never
@@ -1092,7 +1103,24 @@ describe("CDP input into an iframe that goes away", () => {
         return waits
       })
       const call = (type: "move" | "up") => CdpInput.dispatchInput(state, page.id, [event(type)])
-      return { state, page, sent, lookups, child, sibling, end, replace, dispatch, stillWaits, call }
+      const openDialog = () => {
+        state.obligations.set("dialog" as never, { _tag: "Prompt", target: parent } as never)
+      }
+      return {
+        state,
+        page,
+        sent,
+        releasedAt,
+        lookups,
+        openDialog,
+        child,
+        sibling,
+        end,
+        replace,
+        dispatch,
+        stillWaits,
+        call
+      }
     })
 
     it.effect("waits for a drag's first step over one iframe when the destination iframe goes away", () =>
@@ -1210,6 +1238,51 @@ describe("CDP input into an iframe that goes away", () => {
       }).pipe(Effect.scoped))
 
     for (const input of ["names its frames", "names no frame"] as const) {
+      it.effect(`sends a release on the iframe's session while a dialog is open, under input that ${input}`, () =>
+        Effect.gen(function*() {
+          const harness: Effect.Success<ReturnType<typeof held>> = yield* held("nothing", input, {
+            mouseMoved: () => harness.openDialog()
+          })
+          const { state, page, sent, releasedAt, lookups, dispatch } = harness
+          assert.isUndefined(yield* dispatch)
+          assert.deepStrictEqual(sent, ["page mouseMoved", "child mouseReleased"])
+          // In the iframe's own coordinates, its content box starting at (10, 20)
+          assert.deepStrictEqual(releasedAt, [{ x: 40, y: 30 }])
+          // The held move's alone
+          assert.lengthOf(lookups, 1)
+          assert.strictEqual(state.heldButtons.get(page.id), 0)
+          assert.isFalse(state.pressedOn.has(page.id))
+        }).pipe(Effect.scoped))
+
+      it.effect(`sends a release on the page's session with no dialog, under input that ${input}`, () =>
+        Effect.gen(function*() {
+          const { sent, releasedAt, dispatch } = yield* held("nothing", input)
+          yield* dispatch
+          assert.deepStrictEqual(sent, ["page mouseMoved", "page mouseReleased"])
+          assert.deepStrictEqual(releasedAt, [{ x: 50, y: 50 }])
+        }).pipe(Effect.scoped))
+
+      it.effect(`counts a release on the iframe's session as sent when that session ends, under input that ${input}`, () =>
+        Effect.gen(function*() {
+          const harness: Effect.Success<ReturnType<typeof held>> = yield* held("release fails", input, {
+            mouseMoved: () => harness.openDialog()
+          })
+          assert.isUndefined(yield* harness.dispatch)
+          assert.deepStrictEqual(harness.sent, ["page mouseMoved", "child mouseReleased"])
+          assert.strictEqual(harness.state.heldButtons.get(harness.page.id), 0)
+        }).pipe(Effect.scoped))
+    }
+
+    it.effect("sends a release on the page's session under a dialog with no held move at its point", () =>
+      Effect.gen(function*() {
+        const { sent, openDialog, call, lookups } = yield* held("nothing", "names no frame")
+        openDialog()
+        yield* call("up")
+        assert.deepStrictEqual(sent, ["page mouseReleased"])
+        assert.deepStrictEqual(lookups, [])
+      }).pipe(Effect.scoped))
+
+    for (const input of ["names its frames", "names no frame"] as const) {
       for (const stalls of ["mouseMoved", "mouseReleased"] as const) {
         const what = stalls === "mouseMoved" ? "a held move" : "a release"
         for (const how of ["detaches", "crashes"] as const) {
@@ -1222,8 +1295,8 @@ describe("CDP input into an iframe that goes away", () => {
               assert.isUndefined(yield* dispatch)
               assert.deepStrictEqual(sent, ["page mouseMoved", "page mouseReleased"])
               assert.strictEqual(state.heldButtons.get(page.id), 0)
-              // Input that names its frames asks nothing more of the page while they are there
-              if (input === "names its frames") assert.deepStrictEqual(lookups, [])
+              // Input that names its frames asks the held move's hit test alone while they are there
+              if (input === "names its frames") assert.lengthOf(lookups, 1)
             }).pipe(Effect.scoped))
         }
 
@@ -2362,7 +2435,7 @@ describe("CDP input into an iframe that goes away", () => {
         )
       load("pressed")
       // Where a held move before it had gone
-      state.heldOver.set(page.id, { x: 10, y: 10, target: state.pressedOn.get(page.id)!.target })
+      state.heldOver.set(page.id, { x: 10, y: 10, target: state.pressedOn.get(page.id)!.target, sent: undefined })
       load("next")
       yield* state.buffer.flush
       assert.isFalse(state.heldOver.has(page.id))

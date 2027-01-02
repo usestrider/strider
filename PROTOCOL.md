@@ -129,7 +129,10 @@ interface ErrorMatcher {
   out-of-process frame below the session no call. The adapter keeps what the last held move found, with its point,
   until the release is written or the pressed iframe loses the button, across calls, since `page.mouse` sends the release in a later one. A release asks the
   page nothing: at that point, and while that frame is there, it's watched as the move was, and otherwise it waits for
-  its answer. This works around Chromium. Key events and inserted text go on the page's session, and Chromium passes
+  its answer. While a dialog is open, a release so watched is sent on the frame's own session, in its coordinates: where
+  Chromium can't tell from what it has drawn which frame is under the point, as where an element overlaps the iframe, it
+  asks the page for up to 5 s, which the page's dialog keeps it from answering, and then gives the release to no
+  document. This works around Chromium. Key events and inserted text go on the page's session, and Chromium passes
   them to the widget that has the focus, an out-of-process frame's among them, and never answers one if that widget
   goes before it handles it (its `InputHandler` answers what is pending only for the session whose own frame changes).
   So where the page has out-of-process frames when one is written, and one of them is then removed, loads another
