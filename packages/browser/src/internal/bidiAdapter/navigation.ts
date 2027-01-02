@@ -29,6 +29,7 @@ import {
   type CacheHold,
   type DocumentEntry,
   type Event,
+  type Guess,
   type HeldCommand,
   type HeldEvent,
   type HistoryUpdate,
@@ -45,10 +46,12 @@ import {
   aheadOf,
   cancelRestoration,
   commit,
+  confirmGuess,
   endCacheHold,
   endHeld,
   endNavigation,
   endUnstarted,
+  handOver,
   heldNoContent,
   reclaimPendingSandboxes,
   regainWindow,
@@ -205,6 +208,14 @@ const readiness = (
     releaseCacheHold(state, document.navigable, (hold) => hold.document === document.id)
     const stale = navigable!.stale
     if (stale?.document === document.id) state.buffer.later(askDropped(state, navigable!, stale))
+    if (readiness === "complete") {
+      for (const navigation of new Set(navigable!.navigations.values())) {
+        const guess = navigation.guess
+        if (guess?.outcome?._tag === "Committed" && guess.outcome.document === document.id) {
+          state.buffer.later(askGuessed(state, navigation, guess))
+        }
+      }
+    }
   }
   state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
 }
@@ -424,14 +435,12 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     }
   }
   document.navigationStarts = new Map(navigation.starts)
-  endNavigation(
-    state,
-    navigation,
-    isError
-      ? { _tag: "Failed", error: navigation.fetchFailed ?? errorText(url), errorDocument: Option.some(document.id) }
-      : { _tag: "Committed", document: document.id, response: Option.fromUndefinedOr(navigation.documentHop) },
-    "bidi:browsingContext.navigationCommitted"
-  )
+  const outcome: Adapter.NavigationOutcome = isError
+    ? { _tag: "Failed", error: navigation.fetchFailed ?? errorText(url), errorDocument: Option.some(document.id) }
+    : { _tag: "Committed", document: document.id, response: Option.fromUndefinedOr(navigation.documentHop) }
+  // The command's outcome waits until it is known whose load this is
+  if (navigation.guess !== undefined && !isError) navigation.guess.outcome = outcome
+  else endNavigation(state, navigation, outcome, "bidi:browsingContext.navigationCommitted")
   if (isError || navigable.pendingTerminals.length === 0) navigable.failedNavigation = undefined
 }
 
@@ -535,6 +544,8 @@ const askReplaced = (
   evidence = "bidi:browsingContext.navigationFailed"
 ) =>
   askPage(state, navigable).pipe(
+    // A command that took it may be a reload, which starts only after the parent process has answered
+    Effect.andThen(Effect.suspend(() => navigation.guess === undefined ? Effect.void : askPage(state, navigable))),
     Effect.andThen(state.buffer.run(() => {
       if (navigable.removed || navigation.interrupted !== interrupted || interrupted.by !== undefined) return
       endInterrupted(state, navigation, evidence)
@@ -792,6 +803,35 @@ const endStale = (state: State, navigable: NavigableEntry) => {
 }
 
 /**
+ * For a command Firefox never answers: once the page has answered twice, as for `askDropped`, with no other start, the
+ * load that committed is the command's.
+ */
+const askGuessed = Effect.fnUntraced(
+  function*(state: State, navigation: NavigationEntry, guess: Guess) {
+    if (Exit.isFailure(yield* askPage(state, navigation.navigable))) return
+    if (Exit.isFailure(yield* askPage(state, navigation.navigable))) return
+    yield* state.buffer.run(() => {
+      if (navigation.navigable.removed || navigation.guess !== guess) return
+      confirmGuess(state, navigation, "bidi:browsingContext.load")
+    })
+  }
+)
+
+/** Settles a command's match by the navigation its reply names (`Guess`), once the events before it are folded. */
+const settleReply = (state: State, navigable: NavigableEntry, id: PageNavigation.Id, named: string | null) => {
+  const navigation = [...navigable.navigations.values()].find((entry) => entry.id === id && !entry.ended)
+  if (navigation?.guess === undefined) return
+  const evidence = "bidi:browsingContext.navigate"
+  if (named === null || named === navigation.bidi || navigation.starts.has(named) || state.navigations.has(named)) {
+    confirmGuess(state, navigation, evidence)
+  } else handOver(state, navigation, named, evidence)
+}
+
+/** The navigation a command took by URL alone, if it is still unsettled. */
+const guessedFor = (navigable: NavigableEntry, id: PageNavigation.Id) =>
+  [...navigable.navigations.values()].find((entry) => entry.id === id && entry.guess !== undefined)
+
+/**
  * Asks the page, once its earlier load's document has loaded, whether the command's load still starts. A command sent
  * before that document committed reaches the page's process before this question, and Firefox reports its start
  * before the answer. A reload first asks Firefox's parent process about session history, so the page is asked again,
@@ -899,6 +939,8 @@ const started = (
   if (
     !closes && early === undefined &&
     previous !== undefined && previous.documentHop !== undefined && previous.documentDropped === undefined &&
+    // A committed load doesn't restart
+    previous.guess?.outcome === undefined &&
     navigable.expected.list.length === 0 &&
     navigable.commandNavigations.size === 0 && navigable.navigationCommands.size <= 1 &&
     (navigable.navigationCommands.size === 0 || navigable.navigationCommands.has(previous.id)) &&
@@ -914,6 +956,17 @@ const started = (
     navigable.navigations.set(params.navigation, previous)
     state.navigations.set(params.navigation, previous)
     return
+  }
+  // Firefox skips a second start at the URL it is loading unless a command registered it. So another start at the URL
+  // of a load a command took, while the command is unanswered and no other waits for it, is the command's
+  const guessed = closes ? undefined : pending.find((entry) => {
+    if (entry.guess === undefined || Kit.normalize(entry.url) !== url) return false
+    const failedAt = navigable.errorReplies.get(entry.id)
+    return !entry.starts.has(params.navigation!) &&
+      (failedAt === undefined || received === undefined || received < failedAt)
+  })
+  if (guessed !== undefined && !navigable.expected.list.some((expected) => Kit.normalize(expected.url) === url)) {
+    handOver(state, guessed, params.navigation, "bidi:browsingContext.navigationStarted")
   }
   const superseded = closes ? [] : followStart(navigable, params, received)
   // A start that comes before the traversal's updates have been claimed shows they were the page's own, made on the
@@ -1118,9 +1171,14 @@ const sendNavigation = (
     }
     /** Where the reply was received, among the events */
     let received: number | undefined
-    const answered = Effect.provideService(command, ProtocolClient.ReplyReceived, (sequence) => {
-      received = sequence
-    })
+    const answered = command.pipe(
+      Effect.provideService(ProtocolClient.ReplyReceived, (sequence) => {
+        received = sequence
+      }),
+      Effect.provideService(ProtocolClient.ReplyOutcome, (outcome) => {
+        if (outcome === "failure" && received !== undefined) navigable.errorReplies.set(id, received)
+      })
+    )
     return Effect.raceFirst(answered, Effect.as(Deferred.await(ended), undefined)).pipe(
       Effect.tap((reply) =>
         state.buffer.run(() => {
@@ -1134,6 +1192,11 @@ const sendNavigation = (
       ),
       // The reply bypasses the fold worker: fold the events received before it, as its error path does
       Effect.tap((reply) => reply === undefined ? Effect.void : state.root().drainObserved),
+      Effect.tap((reply) =>
+        reply === undefined ? Effect.void : state.buffer.run(() => {
+          if (!navigable.removed) settleReply(state, navigable, id, reply.navigation)
+        })
+      ),
       Effect.tap((reply) =>
         noNavigation === undefined || reply === undefined || reply.navigation !== null || navigable.removed
           ? Effect.void
@@ -1198,6 +1261,9 @@ const sendNavigation = (
                     )
                   })
                 ).pipe(Effect.andThen(state.buffer.run(() => {
+                  // No other start came before the error: the navigation it took was its own
+                  const guessed = guessedFor(navigable, id)
+                  if (guessed !== undefined) confirmGuess(state, guessed, "bidi:browsingContext.navigate")
                   markNavigationAmbiguous()
                   commandSettled(state, navigable, id, error.message)
                 })))
@@ -1211,6 +1277,8 @@ const sendNavigation = (
           dropStale(navigable, id)
           Kit.unexpect(navigable.expected, id)
           navigable.heldCommands.delete(id)
+          const guessed = guessedFor(navigable, id)
+          if (guessed !== undefined) confirmGuess(state, guessed, "bidi:browsingContext.navigate")
           markNavigationAmbiguous()
           const navigation = [...navigable.navigations.values()].find((entry) => entry.id === id)
           if (navigation?.interrupted !== undefined) {
@@ -1221,6 +1289,7 @@ const sendNavigation = (
       Effect.ensuring(state.buffer.run(() => {
         navigable.navigationCommands.delete(id)
         navigable.commandEnds.delete(id)
+        navigable.errorReplies.delete(id)
         // With no command left waiting, as after its error, no later one is the record's
         if (waitingIds(navigable).size === 0) navigable.stale = undefined
         commandSettled(state, navigable, id)

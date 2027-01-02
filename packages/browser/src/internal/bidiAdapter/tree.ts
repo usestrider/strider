@@ -286,6 +286,37 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
   }
 }
 
+/** The match stands: the navigation is the command's, and ends with its held outcome if it committed. */
+export const confirmGuess = (state: State, navigation: NavigationEntry, evidence: string) => {
+  const outcome = navigation.guess?.outcome
+  navigation.guess = undefined
+  if (outcome !== undefined) endNavigation(state, navigation, outcome, evidence)
+}
+
+/**
+ * The navigation a command took was an earlier load's, and the command's is `bidi`, still to start. The command's id
+ * goes with it. The earlier load takes an id of its own, and ends as committed if it did. A document it committed
+ * keeps the command's id as its creator, which can't be changed once reported.
+ */
+export const handOver = (state: State, from: NavigationEntry, bidi: string, evidence: string) => {
+  const guess = from.guess
+  if (guess === undefined) return
+  const { navigable } = from
+  from.guess = undefined
+  from.id = state.ids.navigation()
+  from.fromCommand = false
+  state.buffer.emit({
+    _tag: "NavigationStarted",
+    navigation: from.id,
+    navigable: navigable.id,
+    url: Urls.reported(from.url),
+    initiatedAs: "crossDocument",
+    sameDocument: false
+  })
+  navigable.commandNavigations.set(bidi, { ...guess.expected, announced: true })
+  if (guess.outcome !== undefined) endNavigation(state, from, guess.outcome, evidence)
+}
+
 export const endNavigation = (
   state: State,
   navigation: NavigationEntry,
@@ -473,6 +504,10 @@ export const removeNavigable = (
     navigable.navigationAmbiguous = false
     navigable.earlyDocumentRequests.clear()
     navigable.expected.list.length = 0
+    // One that committed ends as committed, before what's left ends with the navigable
+    for (const navigation of new Set(navigable.navigations.values())) {
+      confirmGuess(state, navigation, "bidi:browsingContext.contextDestroyed")
+    }
     for (const [bidi, navigation] of navigable.navigations) {
       navigation.ended = true
       navigation.starts.clear()
@@ -902,7 +937,8 @@ export const startNavigation = (
 ): NavigationEntry => {
   const bound = navigable.commandNavigations.get(bidi)
   navigable.commandNavigations.delete(bidi)
-  const expected = bound ?? (taken === undefined ? Kit.take(navigable.expected, url) : taken)
+  const claimed = bound === undefined && taken === undefined ? Kit.take(navigable.expected, url) : undefined
+  const expected = bound ?? (taken === undefined ? claimed : taken)
   if (!keeps && navigable.restoring?.navigation !== expected?.id) cancelRestoration(navigable)
   const initiatedAs = expected?.initiatedAs ?? type
   const navigation: NavigationEntry = {
@@ -919,6 +955,10 @@ export const startNavigation = (
     status: undefined,
     ended: false
   }
+  // Taken by URL alone, while the reply that says which navigation is the command's is still to come
+  if (
+    !sameDocument && claimed !== undefined && navigable.navigationCommands.has(claimed.id)
+  ) navigation.guess = { expected: claimed }
   if (!sameDocument && navigable.page !== navigable) navigable.page.restoring?.frames?.started(navigation)
   // It takes the document request Firefox sent before starting it, under another navigation's identity
   const held = expected === null || expected === undefined ? undefined : navigable.heldCommands.get(expected.id)
@@ -940,6 +980,11 @@ export const startNavigation = (
     // A navigable has one cross-document navigation at a time: a new one replaces the one in flight
     for (const pending of new Set(navigable.navigations.values())) {
       if (pending.sameDocument || pending.ended) continue
+      // It committed, so nothing replaces it
+      if (pending.guess?.outcome !== undefined) {
+        confirmGuess(state, pending, "bidi:browsingContext.navigationStarted")
+        continue
+      }
       const held = pending.interrupted
       if (held !== undefined) {
         pending.overlaps = navigation
@@ -982,14 +1027,16 @@ export const startNavigation = (
   if (!sameDocument) navigation.start = ++navigable.crossDocumentStarts
   navigable.navigations.set(bidi, navigation)
   state.navigations.set(bidi, navigation)
-  state.buffer.emit({
-    _tag: "NavigationStarted",
-    navigation: navigation.id,
-    navigable: navigable.id,
-    url: Urls.reported(url),
-    initiatedAs,
-    sameDocument
-  })
+  if (bound?.announced !== true) {
+    state.buffer.emit({
+      _tag: "NavigationStarted",
+      navigation: navigation.id,
+      navigable: navigable.id,
+      url: Urls.reported(url),
+      initiatedAs,
+      sameDocument
+    })
+  }
   // Its request answered and ended before it started, it ends as one already started would have
   const noContent = held === undefined ? undefined : heldNoContent(held)
   if (noContent !== undefined) endNavigation(state, navigation, noContent, "bidi:network.fetchError")
@@ -1050,6 +1097,7 @@ export const addNavigable = (state: State, info: {
     navigationAmbiguous: false,
     traversalCommands: new Set(),
     expected: Kit.makeExpectations(),
+    errorReplies: new Map(),
     navigationCommands: new Set(),
     sentCommands: [],
     commandEnds: new Map(),

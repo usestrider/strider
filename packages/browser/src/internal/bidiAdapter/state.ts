@@ -159,9 +159,21 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
    * start (`expected` or `commandNavigations`).
    */
   readonly sentCommands: Array<PageNavigation.Id>
+  /**
+   * Where each command's error reply was received, marked as it is read, before the events ahead of it are folded: a
+   * start received later is not that command's.
+   */
+  readonly errorReplies: Map<PageNavigation.Id, number>
   /** Completed when a command's navigation ends, so the command stops waiting on a reply that may never come. */
   readonly commandEnds: Map<PageNavigation.Id, Deferred.Deferred<void>>
-  readonly commandNavigations: Map<string, Kit.Expected & { readonly received?: number | undefined }>
+  readonly commandNavigations: Map<
+    string,
+    Kit.Expected & {
+      readonly received?: number | undefined
+      /** Its start was already reported, under the navigation it was handed over from. */
+      readonly announced?: boolean | undefined
+    }
+  >
   /** Only unresolved terminal correlation waits; observation and other lifecycle events never wait behind it. */
   readonly pendingTerminals: Array<{
     readonly kind: "commit" | "failure" | "abort"
@@ -413,7 +425,21 @@ export interface HeldEvent {
 export const navigationOfRequest = (request: RequestEntry): PageNavigation.Id | undefined =>
   request.navigation?.id ?? heldBy(request)?.expected.id
 
+/**
+ * A command's match to a navigation by URL alone. Firefox's events can arrive late, so the start can be an earlier
+ * load's: the command's reply, or a second start at that URL, settles it.
+ */
+export interface Guess {
+  readonly expected: Kit.Expected
+  /** The outcome of its commit, held until the match is settled. */
+  outcome?: Adapter.NavigationOutcome | undefined
+}
+
 export interface NavigationEntry extends Kit.NavigationNode {
+  /** Changes only where its command moves to another navigation (`handOver`). */
+  id: PageNavigation.Id
+  /** A navigate or reload command took it, and the command's reply hasn't yet shown whether it is the command's. */
+  guess?: Guess | undefined
   /** When it first started, kept after `starts` is cleared. */
   startedAt?: number | undefined
   /**
@@ -432,7 +458,7 @@ export interface NavigationEntry extends Kit.NavigationNode {
   readonly traversal: boolean
   documentHop: NetworkRequest.HopId | undefined
   /** A navigate, reload, or traversal command of Strider's started it. */
-  readonly fromCommand: boolean
+  fromCommand: boolean
   /** Where it has gone, normalized: its URL and each hop of its document request, redirects included. */
   readonly destinations: Set<string>
   status: number | undefined

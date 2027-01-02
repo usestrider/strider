@@ -892,7 +892,16 @@ identity until that navigation finishes or a later command replaces it, so a sta
 command: it goes with the command or supersedes it. Firefox can also drop the command's load for the earlier document.
 That document's `load` alone doesn't prove it, since Firefox can commit and load it and still start a reload, so the
 page is then asked whether a start is coming, and asked twice, since a reload first asks Firefox's parent process
-about session history. Rejected: telling a waiting command's start by its URL alone; reading every commit with no
+about session history.
+
+A command's start taken by its URL alone is a guess, since Firefox's events can be read after the command was sent
+though they happened before it. The command's reply, or a second start at that URL, which Firefox makes only for a
+command, settles it, and the outcome of a commit waits until then, so an ordinary `goto` resolves at its reply rather
+than at its commit. The committed document is reported at once and keeps the command's id as its creator. Rejected:
+holding the commit itself, which the events after it depend on; giving the guessed load an id of its own, which would
+leave the usual, correct match's document created by another navigation; and waiting before a command is sent.
+
+Rejected: telling a waiting command's start by its URL alone; reading every commit with no
 start as an earlier load's, since a command whose identity does commit with none would wait out its deadline; reading
 the earlier document's `load` as proof of a drop; and retries, timers, or longer deadlines.
 

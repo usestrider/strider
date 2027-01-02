@@ -1,6 +1,6 @@
 /**
  * A `goto` the page's own navigation or `window.stop()` overtakes, which Firefox answers with an error, and a `goto`
- * or `reload` that interrupts a load as its response arrives.
+ * or `reload` that interrupts a load as its response arrives, or follows one of the same URL.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import * as NodeSocket from "@effect/platform-node/NodeSocket"
@@ -23,7 +23,8 @@ const backend = Firefox.layer({ executablePath: firefox.executable }).pipe(
 
 /**
  * A server whose `/slow-page` answers after half a second. `/held` is answered only once the page fetches `/busy`, and
- * `/asked` says whether `/held` has been requested. `/soon` answers after 40 ms, and `asked` counts its requests.
+ * `/asked` says whether `/held` has been requested. `/soon` answers after 40 ms, and `asked` counts its requests,
+ * and those of `/numbered`, whose answers say which they were, at once or after 40 ms with `?slow`.
  */
 const server = Effect.acquireRelease(
   Effect.callback<{ readonly origin: string; readonly asked: () => number; readonly close: () => void }>((resume) => {
@@ -37,6 +38,14 @@ const server = Effect.acquireRelease(
       if (request.url === "/soon") {
         asked++
         return void setTimeout(() => answer("Soon"), 40)
+      }
+      if (request.url?.startsWith("/numbered")) {
+        const number = String(++asked)
+        const send = () => {
+          response.writeHead(200, { "content-type": "text/html", "cache-control": "no-store", "x-answer": number })
+          response.end("<title>Numbered</title>")
+        }
+        return void (request.url.endsWith("?slow") ? setTimeout(send, 40) : send())
       }
       if (request.url === "/slow-page") return void setTimeout(() => answer("Slow"), 500)
       if (request.url === "/held") return void (held = () => answer("Held"))
@@ -176,6 +185,32 @@ describe("Firefox navigation overtaken by the page's own", () => {
             )
           }
           yield* Fiber.interrupt(loading)
+        }
+      }).pipe(Effect.scoped))
+
+    // Firefox's events can be read up to 40 ms late, so the page's load can start, and commit, as if the reload were
+    // under way
+    it.effect("returns a reload's own document while the page is loading the same URL", () =>
+      Effect.gen(function*() {
+        const { asked, origin } = yield* server
+        const page = yield* Browser.newPage()
+        for (let attempt = 0; attempt < 8; attempt++) {
+          yield* page.goto(`${origin}/numbered${attempt % 2 === 0 ? "" : "?slow"}`, { waitUntil: "load" })
+          const before = asked()
+          const loading = yield* page.evaluateInMainWorld(() => {
+            setTimeout(() => location.href = String(location), 0)
+          }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
+          while (asked() === before) yield* Effect.sleep("1 millis")
+          yield* Effect.sleep(`${[0, 10, 20, 36][attempt >> 1]!} millis`)
+          const result = yield* page.reload().pipe(Deadline.within("5 seconds"))
+          assert(result._tag === "Committed", `attempt ${attempt}: ${result._tag}`)
+          // The reload's request is the last one
+          assert.strictEqual(
+            Option.getOrThrow(result.response).headers["x-answer"],
+            String(asked()),
+            `attempt ${attempt}`
+          )
+          yield* Fiber.join(loading)
         }
       }).pipe(Effect.scoped))
 

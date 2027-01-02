@@ -32,7 +32,7 @@ import {
   settleChallenge,
   type State
 } from "./state.ts"
-import { endHeld, endNavigation, heldNoContent, startNavigation } from "./tree.ts"
+import { endHeld, endNavigation, handOver, heldNoContent, startNavigation } from "./tree.ts"
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -126,6 +126,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
           const timestamp = navigation.starts.get(params.navigation!)!
           navigation.navigable.navigations.delete(params.navigation!)
           state.navigations.delete(params.navigation!)
+          // A command took the first by URL alone: this one, a command's, is the command's
+          if (navigation.guess !== undefined) {
+            navigation.starts.delete(params.navigation!)
+            handOver(state, navigation, params.navigation!, "bidi:network.beforeRequestSent")
+          }
           // Nor did it restart after all, so the one that interrupted it still stands
           const lost = navigation.overlaps
           if (lost?.interrupted?.lost) {

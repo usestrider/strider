@@ -502,11 +502,20 @@ Adapter responsibilities:
     then superseded by that load, at that commit where its own request was aborted, and otherwise once the document has
     loaded and the page has twice answered an evaluation with no start. A rejected evaluation is no answer, and the
     command waits to its deadline.
-    Registration isn't always seen. A reply is applied after any start received in the same batch, even one received
-    after the reply. So with nothing received under `M`, or with several commands unanswered, the URL can be all there
-    is: a start at the URL a command loads is taken as its own (for a `reload` whose reply hasn't been read, the
-    current document's URL, where no other command waits for it), and a start at another URL leaves the command
-    waiting to its deadline, though Firefox may never start it.
+    Registration isn't always seen. Until a command's reply is read, a start at the URL it loads is taken as its own
+    (for a `reload`, the current document's URL, where no other command waits for it), and a start at another URL
+    leaves it waiting to its deadline, though Firefox may never start it. A match by URL is only a guess, since an
+    event can be read up to 40 ms after it happens: the start, and even the commit, can be an earlier load's, sent
+    before the command. Firefox skips a second start at the URL it is loading unless a command registered it. So a
+    second start at that URL, under another identity, while the command is unanswered and no other command waits for
+    that URL, is the command's, unless the command's error reply was received first, or it is a restart of the same
+    load (no commit, no failed request, and no document request of its own). A reply naming an identity that hasn't
+    started settles it the same way, and one naming the first load's confirms it. The command's id then goes with the
+    second load, and the earlier one gets an id of its own. A commit of a guessed load reports its document at once,
+    under the command's id, which stays its creator even if the load turns out to be the earlier one. The navigation
+    ends only when the guess is settled: by the reply, which Firefox sends as its next message after the commit, by
+    another start, or, where Firefox never replies, once the document has loaded and the page has twice answered an
+    evaluation with no start. Interrupting the command, or closing the page, ends it on what committed.
     Clear aliases when their
     navigation and outstanding command correlation end, and on context removal. Firefox can also commit the error
     page of a failed navigation it was still loading under the identity of the navigation that overlaps it, and then

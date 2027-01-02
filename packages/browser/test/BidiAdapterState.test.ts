@@ -22437,20 +22437,26 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
 
   const sendCommand = Effect.fnUntraced(function*(method: "reload" | "navigate", showing = url) {
     const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
-    const answer = yield* Deferred.make<string>()
+    const answer = yield* Deferred.make<string, Protocol.ProtocolError>()
+    let failedAt = 0
     let calls = 0
     let order = 0
     const command = Effect.suspend(() => {
       const call = calls++
-      return Effect.flatMap(ProtocolClient.ReplyReceived, (received) =>
-        Effect.andThen(
-          Deferred.succeed(entered[call]!, undefined),
-          // The first of two is given up on by its caller
-          call === 0 && order < 0 ? Effect.never : Effect.map(Deferred.await(answer), (navigation) => {
-            received?.(++order)
-            return { navigation, url }
-          })
-        ))
+      return Effect.gen(function*() {
+        const received = yield* ProtocolClient.ReplyReceived
+        const outcome = yield* ProtocolClient.ReplyOutcome
+        yield* Deferred.succeed(entered[call]!, undefined)
+        // The first of two is given up on by its caller
+        if (call === 0 && order < 0) return yield* Effect.never
+        const navigation = yield* Effect.tapError(Deferred.await(answer), () =>
+          Effect.sync(() => {
+            received?.(failedAt)
+            outcome?.("failure")
+          }))
+        received?.(++order)
+        return { navigation, url }
+      })
     })
     const { facts, page, state } = yield* withPage({
       "browsingContext.reload": command,
@@ -22478,8 +22484,7 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
     const load = {
       start: (navigation: string, millis: number, eventUrl = url) =>
         event("browsingContext.navigationStarted", info(navigation, millis, eventUrl)),
-      request: (navigation: string, millis: number) =>
-        event("network.beforeRequestSent", request(navigation, millis)),
+      request: (navigation: string, millis: number) => event("network.beforeRequestSent", request(navigation, millis)),
       respond: (navigation: string, millis: number) => {
         event("network.responseStarted", { ...request(navigation, millis), response })
         event("network.responseCompleted", { ...request(navigation, millis), response })
@@ -22507,34 +22512,47 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       : Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
     event("browsingContext.navigationCommitted", info("D", 0, showing))
     let fiber: Fiber.Fiber<string, unknown>
-    let id = ""
+    let id = "" as PageNavigation.Id
     const send = Effect.gen(function*() {
       fiber = yield* Effect.forkChild(run)
       yield* Deferred.await(entered[calls > 0 ? 1 : 0])
       id = page.expected.list.at(-1)!.id
     })
     /** Sends a command and gives up on it, as a caller interrupting it does. */
-    const interrupted = (kind: "reload" | "navigate") =>
-      Effect.gen(function*() {
-        order = -1_000
-        const sent = yield* Effect.forkChild(
-          kind === "reload"
-            ? Navigation.reload(state, page.id, { ignoreCache: false })
-            : Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
-        )
-        yield* Deferred.await(entered[0])
-        yield* Fiber.interrupt(sent)
-        order = 0
-      })
+    const interrupted = Effect.fnUntraced(function*(kind: "reload" | "navigate") {
+      order = -1_000
+      const sent = yield* Effect.forkChild(
+        kind === "reload"
+          ? Navigation.reload(state, page.id, { ignoreCache: false })
+          : Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
+      )
+      yield* Deferred.await(entered[0])
+      yield* Fiber.interrupt(sent)
+      order = 0
+    })
     const settle = Effect.gen(function*() {
       for (let turn = 0; turn < 10; turn++) yield* state.buffer.flush
     })
-    const reply = (navigation: string) =>
-      Effect.gen(function*() {
-        yield* Deferred.succeed(answer, navigation)
-        yield* Fiber.join(fiber)
-        yield* settle
-      })
+    const reply = Effect.fnUntraced(function*(navigation: string) {
+      yield* Deferred.succeed(answer, navigation)
+      yield* Fiber.join(fiber)
+      yield* settle
+    })
+    /** Fails the command's reply, as read here: what is applied before the command resumes was received after it. */
+    const fail = Effect.suspend(() => {
+      failedAt = ++order
+      return Deferred.fail(
+        answer,
+        new Protocol.ProtocolError({
+          reason: new Protocol.Rejected({
+            method: "browsingContext.navigate",
+            reason: "Unrecognized",
+            code: "unknown error",
+            description: "Error: A new navigation interrupted an unfinished navigation"
+          })
+        })
+      )
+    })
     const started = () =>
       facts.filter((fact) => fact._tag === "NavigationStarted").map((fact): string => fact.navigation)
     const ends = (navigation: string) =>
@@ -22560,9 +22578,11 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       send,
       interrupted,
       reply,
+      fail,
       settle,
       ownDocument,
       earlier,
+      started,
       ends,
       state,
       page,
@@ -22637,6 +22657,20 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
         }))
     }
 
+    it.effect(`keeps a goto when the page's own load of its URL commits first, reply read ${reply} its commit`, () =>
+      Effect.gen(function*() {
+        const t = yield* sendCommand("navigate")
+        yield* t.send
+        t.start("A", 10)
+        t.request("A", 11)
+        t.respond("A", 12)
+        t.commit("A", 15)
+        const committed = t.page.document!.id
+        yield* ownLoad(t, reply)
+        assert.strictEqual(t.earlier()[0]?._tag, "Committed")
+        assert.notStrictEqual(t.page.document!.id, committed)
+      }))
+
     it.effect(`keeps a reload sent for another URL than the page's load then shows, reply ${reply} commit`, () =>
       Effect.gen(function*() {
         const t = yield* sendCommand("reload", other)
@@ -22664,6 +22698,20 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       t.ownDocument("A")
     }))
 
+  it.effect("leaves a command its navigation when its error reply is read before another start", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("navigate")
+      yield* t.send
+      t.start("A", 10)
+      t.request("A", 11)
+      yield* t.fail
+      t.start("B", 30)
+      yield* Fiber.join(t.fiber())
+      yield* t.settle
+      // The command didn't move to the start, which would give the first load an id of its own
+      assert.strictEqual(t.started().length, 2)
+    }))
+
   it.effect("ends a committed navigation as committed when its command is interrupted before the reply", () =>
     Effect.gen(function*() {
       const t = yield* sendCommand("navigate")
@@ -22676,5 +22724,20 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       yield* Fiber.interrupt(t.fiber())
       yield* t.settle
       t.ownDocument("A")
+    }))
+  it.effect("ends a committed navigation as committed when its page closes before the reply", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("navigate")
+      yield* t.send
+      t.start("A", 10)
+      t.request("A", 11)
+      t.respond("A", 12)
+      t.commit("A", 15)
+      const committed = t.page.document!.id
+      Tree.removeNavigable(t.state, t.page, new Target.PageClosed({ by: "script" }), "test")
+      yield* t.settle
+      assert.deepStrictEqual(t.ends(t.id()).map((outcome) => outcome._tag === "Committed" && outcome.document), [
+        committed
+      ])
     }))
 })
