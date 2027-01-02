@@ -230,16 +230,20 @@ const hasUnfinishedRequests = (state: State, targetId: string) => {
 }
 
 /**
- * The page and document a new worker is under: those of the frame that started it, or of the worker that did. The
- * document is the page's, which a frame's worker is cached and restored with.
+ * The page, document, and frame a new worker was started in: those of the worker that started it, or else of the frame
+ * `parentFrameId` names, as `parentId` is the page's target for a same-site iframe's worker too. The document is the
+ * page's, which a frame's worker is cached and restored with. Unknown for a frame the page no longer has, as one of a
+ * document it has left.
  */
-const startedIn = (state: State, parent: string | undefined) => {
-  if (parent === undefined) return undefined
-  const worker = state.discovered.get(parent)
+const startedIn = (state: State, { parentId, parentFrameId }: Target.TargetInfo) => {
+  const worker = parentId === undefined ? undefined : state.discovered.get(parentId)
   if (worker?.type === "worker") return worker.startedIn
-  const page = state.frames.get(parent)?.page
+  if (parentFrameId === undefined) return undefined
+  const page = state.frames.get(parentFrameId)?.page
   const loaderId = page === undefined ? undefined : state.navigables.get(page.id)?.document?.loaderId
-  return page === undefined || loaderId === undefined ? undefined : { page: page.id, loaderId }
+  return page === undefined || loaderId === undefined
+    ? undefined
+    : { page: page.id, loaderId, frameId: parentFrameId }
 }
 
 const attached = (
@@ -2802,11 +2806,10 @@ export const register = (handlers: Kit.Handlers<Event>) =>
     // `parentFrameId` is the frame that started it, which may be no target, so its `parentId` comes first
     .on(Target.targetCreated, ({ targetInfo }, { state }) => {
       if (targetInfo.type !== "worker" && targetInfo.type !== "iframe") return
-      const parent = targetInfo.parentId ?? targetInfo.parentFrameId
       state.discovered.set(targetInfo.targetId, {
         type: targetInfo.type,
-        parent,
-        startedIn: targetInfo.type === "worker" ? startedIn(state, parent) : undefined,
+        parent: targetInfo.parentId ?? targetInfo.parentFrameId,
+        startedIn: targetInfo.type === "worker" ? startedIn(state, targetInfo) : undefined,
         attached: false,
         warned: false
       })

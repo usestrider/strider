@@ -1659,10 +1659,13 @@ export interface DiscoveredTarget {
   /** The target it is under. */
   readonly parent: string | undefined
   /**
-   * For a worker, the page and the loader of the document it showed as discovery named the worker, where known, which
-   * is the next document where Chromium named it late. Dropped where its script shows that (`disownLateWorker`).
+   * For a worker, the page and the loader of the document it showed as discovery named the worker, and the frame that
+   * started it, where known (`startedIn` in `targets.ts`). The document is the next one where Chromium named the worker
+   * late, and is dropped where its script shows that (`disownLateWorker`).
    */
-  startedIn: { readonly page: L1Target.NavigableId; readonly loaderId: string } | undefined
+  startedIn:
+    | { readonly page: L1Target.NavigableId; readonly loaderId: string; readonly frameId: string }
+    | undefined
   /** Whether a session has ever attached to it. A worker that none has may still be held at its start. */
   attached: boolean
   /** Whether it has been warned about as not having started. */
