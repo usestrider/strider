@@ -28387,6 +28387,26 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("fails a stream the streaming session fails after the listening session reports the end", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* workerFetching(h)
+        yield* h.emit("Network.responseReceived", heldResponse(false), "worker")
+        const reading = yield* streaming(h, `${child}held`, "worker")
+        yield* h.emit("Network.loadingFinished", heldEnd, "beside-W")
+        yield* h.emit("Network.loadingFailed", {
+          requestId: "held",
+          timestamp: 2,
+          type: "Fetch",
+          errorText: "net::ERR_FAILED"
+        }, "worker")
+        yield* h.settle
+        endedOnce(h)
+        const error = yield* Fiber.join(reading).pipe(Effect.flip)
+        assert.strictEqual(error.reason._tag === "Unsupported" && error.reason.capability, "body.failed")
+      })
+    ))
+
   it.live("fails a stream of a worker's body whose chunk and end only its listening session hears", () =>
     run((h) =>
       Effect.gen(function*() {

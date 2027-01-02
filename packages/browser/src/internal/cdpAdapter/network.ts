@@ -251,7 +251,7 @@ const besideOf = (state: State, request: RequestEntry) => {
     request.beside === undefined && state.listenedWorkers.size > 0 && request.target.kind === "worker" &&
     state.listenedWorkers.has(request.target.targetId)
   ) {
-    request.beside = { redirects: new Set(), ended: false, own: 0, listener: 0, counted: 0 }
+    request.beside = { redirects: new Set(), bytes: undefined, own: 0, listener: 0, counted: 0 }
   }
   return request.beside
 }
@@ -292,9 +292,24 @@ export const listenerReported = (
   if (target.ended || requestScope(target).ended) mayMissExtraInfo(state, request)
 }
 
-/** Whether a loading end is the worker's own session's report of one its listening session reported first. */
-const endHeard = (state: State, target: TargetEntry, requestId: string) =>
-  state.requests.get(requestKey(target, requestId))?.beside?.ended === true
+/**
+ * Marks that a worker's listening session reported a request's end first: the request ends now, but the session a
+ * stream asked for its bytes may still have some to report.
+ */
+const endedFirst = (request: RequestEntry | undefined) => {
+  if (request?.beside !== undefined) request.beside.bytes = Deferred.makeUnsafe<void, string>()
+}
+
+/**
+ * Whether a loading end is the worker's own session's report of one its listening session reported first. The request
+ * has ended already; the bytes of its body end with this report, or fail with `error`.
+ */
+const endHeard = (state: State, target: TargetEntry, requestId: string, error?: string) => {
+  const bytes = state.requests.get(requestKey(target, requestId))?.beside?.bytes
+  if (bytes === undefined) return false
+  Deferred.doneUnsafe(bytes, error === undefined ? Effect.void : Effect.fail(error))
+  return true
+}
 
 // ── Events ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -1112,7 +1127,7 @@ export const register = (handlers: Kit.Handlers<Event>) => {
       endAuthObligations(state, target, request, params.requestId, "cdp:Network.loadingFinished")
       // A request the next commit already ended stays failed
       if (request === undefined || Deferred.isDoneUnsafe(request.finished)) return
-      if (event.listener === true && request.beside !== undefined) request.beside.ended = true
+      if (event.listener === true) endedFirst(request)
       const sizes = sizesOf(state, request)
       timingOf(state, request)?.finish(params.timestamp)
       dropCollectors(state, request)
@@ -1150,17 +1165,17 @@ export const register = (handlers: Kit.Handlers<Event>) => {
     })
     .on(Network.loadingFailed, (params, event) => {
       const { received, state, target } = event
-      if (target === undefined || endHeard(state, target, params.requestId)) return
+      if (target === undefined) return
       // A request the browser blocks itself, as by a content security policy or as mixed content, has an empty
       // `errorText` and its cause in `blockedReason` (`csp`, `mixed-content`, …)
       const errorText = params.errorText === "" ? params.blockedReason ?? "" : params.errorText
+      if (endHeard(state, target, params.requestId, errorText)) return
       eventSourceEnded(state, target, params.requestId, params.canceled === true ? undefined : errorText)
       // A request with a carried change that the page aborted can go on, so a moving iframe's parent waits for its
       // redirects until the change ends
       if (!(params.canceled === true && state.carried.has(params.requestId))) Moving.failed(state, params.requestId)
       if (awaited(Network.loadingFailed.method, params.requestId, params, event)) return
-      const beside = state.requests.get(requestKey(target, params.requestId))?.beside
-      if (event.listener === true && beside !== undefined) beside.ended = true
+      if (event.listener === true) endedFirst(state.requests.get(requestKey(target, params.requestId)))
       fail(state, target, params.requestId, errorText, params.canceled ?? false, received)
     })
     .on(Network.webSocketCreated, (params, { state, target }) => {
@@ -1489,7 +1504,7 @@ const settled = (state: State, request: RequestEntry) =>
 
 /**
  * A hop's body as Chromium receives it: what it has buffered, then each `Network.dataReceived` chunk, until the
- * request finishes loading. A request that has already finished is read whole (`Network.getResponseBody`).
+ * session asked for the bytes says the request has finished loading. A request that has already finished is read whole (`Network.getResponseBody`).
  */
 export const responseBodyChunks = (
   state: State,
@@ -1528,12 +1543,14 @@ export const responseBodyChunks = (
     state.streaming.set(session, (state.streaming.get(session) ?? 0) + 1)
     // Only this session was asked for the bytes: once it ends, an end another reports says nothing of the rest
     const cut = () => {
-      if (Deferred.isDoneUnsafe(request.finished)) return
+      // The request's end says the bytes have ended too, unless a listening session reported it first
+      const bytes = request.beside?.bytes
+      if (bytes === undefined ? Deferred.isDoneUnsafe(request.finished) : Deferred.isDoneUnsafe(bytes)) return
       Queue.failCauseUnsafe(
         queue,
         Cause.fail(Kit.unsupported(
           "body.evicted",
-          "The browser's session streaming the body ended before the request did, as where the page was left, so the " +
+          "The browser's session streaming the body ended before it sent all of it, as where the page was left, so the " +
             "body can't be read to its end"
         ))
       )
@@ -1565,7 +1582,13 @@ export const responseBodyChunks = (
     listener = (data) => {
       Queue.offerUnsafe(queue, decode(data))
     }
+    // A failure fails the stream whichever session says it first. Where a listening session said the request
+    // finished, the stream goes on until this one says so too, or ends (`cut`)
     yield* Deferred.await(request.finished).pipe(
+      Effect.andThen(Effect.suspend(() => {
+        const bytes = request.beside?.bytes
+        return bytes === undefined ? Effect.void : Deferred.await(bytes)
+      })),
       Effect.matchEffect({
         onSuccess: () => Effect.sync(() => Queue.endUnsafe(queue)),
         onFailure: (error) =>

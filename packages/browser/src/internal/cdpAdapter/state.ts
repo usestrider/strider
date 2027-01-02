@@ -1445,12 +1445,13 @@ export interface RequestEntry {
   extraInfoUnsure?: boolean | undefined
   /**
    * For a request of a worker with a listening session (`State.listenedWorkers`), what tells apart the two reports of
-   * one message: the redirects folded, whether the listening session reported the end first, and how many chunks of
-   * data each session reported and how many were counted.
+   * one message: the redirects folded, how many chunks of data each session reported and how many were counted, and,
+   * where the listening session reported the end first, the end of the body's bytes, which only the worker's own
+   * session can say: completed as it reports the end too.
    */
   beside?: {
     readonly redirects: Set<string>
-    ended: boolean
+    bytes: Deferred.Deferred<void, string> | undefined
     own: number
     listener: number
     counted: number
@@ -1805,7 +1806,7 @@ export interface State extends Kit.Ending {
   readonly streaming: Map<ProtocolClient.Session, number>
   /**
    * What fails each body stream reading on a session, run as its target's entry ends: its bytes come on that session
-   * alone, so a request that hasn't ended by then has no more to give it.
+   * alone, so one whose bytes haven't ended by then gets no more.
    */
   readonly streamsCut: Map<ProtocolClient.Session, Set<() => void>>
   /** Commits a frame's document body stream waits for, by loader id, until the document commits or its request ends. */
