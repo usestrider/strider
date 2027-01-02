@@ -22460,7 +22460,8 @@ describe("BidiAdapter state: which load a navigate command takes", () => {
     method: "reload" | "navigate",
     showing = url,
     /** How far ahead of this machine's the browser's clock is, for one connected to. */
-    skew?: number
+    skew?: number,
+    ignoreCache = false
   ) {
     const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
     // One reply for each command sent
@@ -22491,6 +22492,7 @@ describe("BidiAdapter state: which load a navigate command takes", () => {
       })
     })
     const { facts, page, state } = yield* withPage({
+      "network.setCacheBehavior": {},
       "browsingContext.reload": command,
       "browsingContext.navigate": command,
       "script.evaluate": { type: "success", realm: "R2", result: { type: "number", value: 0 } }
@@ -22579,7 +22581,7 @@ describe("BidiAdapter state: which load a navigate command takes", () => {
       epoch = Date.now() + skew
     }
     const run = method === "reload"
-      ? Navigation.reload(state, page.id, { ignoreCache: false })
+      ? Navigation.reload(state, page.id, { ignoreCache })
       : Navigation.navigate(state, page.id, url, { referrer: Option.none(), referrerPolicy: Option.none() })
     event("browsingContext.navigationCommitted", info("D", 0, showing))
     let fiber: Fiber.Fiber<string, unknown>
@@ -23029,6 +23031,27 @@ describe("BidiAdapter state: which load a navigate command takes", () => {
       const given = t.started().at(-1)!
       assert.notStrictEqual(given, t.id())
       assert.deepStrictEqual(t.ends(given).map((outcome) => outcome._tag), ["Committed"])
+    }))
+
+  it.effect("keeps a reload past the cache through the late start of an earlier load", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("reload", url, undefined, true)
+      yield* t.send
+      t.start("A", 10)
+      t.request("A", 11)
+      t.abort("A", 29)
+      t.stampAfterSend()
+      t.start("B", 30)
+      t.request("B", 31)
+      t.respond("B", 32)
+      t.commit("B", 36)
+      yield* t.reply("B")
+      yield* t.settle
+      t.ownDocument("B")
+      assert.strictEqual(t.state.cache.reloads.get(t.page.bidi)?.document, t.page.document!.id)
+      t.ready("load", "B", 37)
+      yield* t.settle
+      assert.strictEqual(t.state.cache.reloads.size, 0)
     }))
 
   // A connected browser whose clock stepped back after a stamp of it was seen, by which its command's own load
