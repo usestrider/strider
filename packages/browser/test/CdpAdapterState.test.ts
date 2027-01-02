@@ -27181,7 +27181,7 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         wallTime: 1,
         initiator: { type: "other", url: `${url}next` },
         redirectHasExtraInfo: false,
-        type: "Other",
+        type: "Script",
         frameId: "T1"
       }).pipe(Effect.andThen(h.settle))
 
