@@ -288,43 +288,50 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
 }
 
 /**
- * The navigation a command took was an earlier load's, and the command's is `bidi`, still to start. The command's id
- * goes with it, and the earlier load takes an id of its own.
+ * The navigation a command took by URL was an earlier load's: it takes an id of its own, and the command's match is
+ * returned, to move elsewhere.
  */
-export const handOver = (state: State, from: NavigationEntry, bidi: string) => {
+export const giveUp = (state: State, from: NavigationEntry): Kit.Expected | undefined => {
   const guess = from.guess
-  if (guess === undefined) return
-  const { navigable } = from
+  if (guess === undefined) return undefined
   from.guess = undefined
   from.id = state.ids.navigation()
   from.fromCommand = false
   state.buffer.emit({
     _tag: "NavigationStarted",
     navigation: from.id,
-    navigable: navigable.id,
+    navigable: from.navigable.id,
     url: Urls.reported(from.url),
     initiatedAs: "crossDocument",
     sameDocument: false
   })
-  navigable.commandNavigations.set(bidi, { ...guess.expected, announced: true })
+  return guess.expected
+}
+
+/** Moves a command from an earlier load to `bidi`, its own, still to start. The command's id goes with it. */
+export const handOver = (state: State, from: NavigationEntry, bidi: string) => {
+  const expected = giveUp(state, from)
+  if (expected !== undefined) from.navigable.commandNavigations.set(bidi, { ...expected, announced: true })
 }
 
 /** Ends a command on the outcome of a load that had an id of its own, which its reply then named as the command's. */
 export const endAdopted = (
   state: State,
   navigable: NavigableEntry,
-  expected: Kit.Expected,
+  expected: Kit.Expected & { readonly announced?: boolean | undefined },
   outcome: Adapter.NavigationOutcome
 ) => {
   const evidence = "bidi:browsingContext.navigate"
-  state.buffer.emit({
-    _tag: "NavigationStarted",
-    navigation: expected.id,
-    navigable: navigable.id,
-    url: Urls.reported(expected.url),
-    initiatedAs: expected.initiatedAs,
-    sameDocument: false
-  })
+  if (expected.announced !== true) {
+    state.buffer.emit({
+      _tag: "NavigationStarted",
+      navigation: expected.id,
+      navigable: navigable.id,
+      url: Urls.reported(expected.url),
+      initiatedAs: expected.initiatedAs,
+      sameDocument: false
+    })
+  }
   state.buffer.emit({ _tag: "NavigationEnded", navigation: expected.id, outcome, evidence })
   const hold = state.cache.reloads.get(navigable.bidi)
   if (hold?.navigation === expected.id) {

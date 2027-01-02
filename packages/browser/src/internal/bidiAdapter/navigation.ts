@@ -39,7 +39,6 @@ import {
   observeStamp,
   type RealmEntry,
   sendInRealm,
-  stampedBefore,
   type State
 } from "./state.ts"
 import * as SubframeTraversal from "./subframeTraversal.ts"
@@ -52,6 +51,7 @@ import {
   endHeld,
   endNavigation,
   endUnstarted,
+  giveUp,
   handOver,
   heldNoContent,
   reclaimPendingSandboxes,
@@ -447,7 +447,6 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   const outcome: Adapter.NavigationOutcome = isError
     ? { _tag: "Failed", error: navigation.fetchFailed ?? errorText(url), errorDocument: Option.some(document.id) }
     : { _tag: "Committed", document: document.id, response: Option.fromUndefinedOr(navigation.documentHop) }
-  // The command's outcome waits until it is known whose load this is
   endNavigation(state, navigation, outcome, "bidi:browsingContext.navigationCommitted")
   if (isError || navigable.pendingTerminals.length === 0) navigable.failedNavigation = undefined
 }
@@ -740,7 +739,6 @@ const holdFailed = (state: State, navigable: NavigableEntry, held: HeldCommand, 
  * loads what the command would, and is otherwise superseded by it: the commands returned are.
  */
 const followStart = (
-  state: State,
   navigable: NavigableEntry,
   params: BrowsingContext.NavigationInfo,
   received: number | undefined
@@ -755,12 +753,10 @@ const followStart = (
   // A reload reloads the document the frame has when Firefox gets to it
   const loads = (expected: Kit.Expected) =>
     expected.initiatedAs === "reload" ? atCurrent : Kit.normalize(expected.url) === url
-  // A command written after this start isn't taken, moved, or superseded by it
-  const later = (expected: Kit.Expected) => stampedBefore(state, navigable, expected.id, params.timestamp)
   // Those whose identity was registered before this start was received: by the reply, or by an event under it
   const registered: Array<readonly [string | undefined, Kit.Expected]> = []
   for (const [identity, expected] of navigable.commandNavigations) {
-    if (identity === bidi || navigable.droppedStarts.has(identity) || later(expected)) continue
+    if (identity === bidi || navigable.droppedStarts.has(identity)) continue
     if (
       identity === stale?.bidi || expected.received === undefined || received === undefined ||
       expected.received < received
@@ -769,7 +765,7 @@ const followStart = (
   // An event came under an identity no reply has named yet: it is the one unanswered command's
   if (stale !== undefined && stale.bidi !== bidi && !navigable.commandNavigations.has(stale.bidi)) {
     const unanswered = navigable.expected.list.filter((expected) =>
-      navigable.navigationCommands.has(expected.id) && !navigable.heldCommands.has(expected.id) && !later(expected)
+      navigable.navigationCommands.has(expected.id) && !navigable.heldCommands.has(expected.id)
     )
     if (unanswered.length === 1) registered.push([undefined, unanswered[0]!])
   }
@@ -786,9 +782,7 @@ const followStart = (
   } else if (atCurrent && !navigable.expected.list.some((expected) => Kit.normalize(expected.url) === url)) {
     // With a reload's reply not read and nothing under its identity, the URL is all there is: an earlier load can have
     // replaced the document since the reload was sent
-    const reload = navigable.expected.list.findIndex((expected) =>
-      expected.initiatedAs === "reload" && !later(expected)
-    )
+    const reload = navigable.expected.list.findIndex((expected) => expected.initiatedAs === "reload")
     if (reload >= 0) navigable.expected.list[reload] = { ...navigable.expected.list[reload]!, url: current }
   }
   return registered.map(([, expected]) => expected)
@@ -822,22 +816,31 @@ const endStale = (state: State, navigable: NavigableEntry) => {
 
 /**
  * What a command's reply, once the events before it are folded, says of its match. It can name a load that already
- * runs or ended under an id of its own, as one stamped before the command by a clock that misled: the command then ends
- * as that load does. One it names that hasn't started may never start, so only its start moves the command.
+ * runs or ended under an id of its own, as one stamped before the command by a clock that misled: that load is the
+ * command's, which ends as it does, and one the command had taken by URL takes an id of its own. A load it names that
+ * hasn't started may never start, so only its start moves the command.
  */
 const settleReply = (state: State, navigable: NavigableEntry, id: PageNavigation.Id, named: string | null) => {
   if (named === null) return
   const taken = [...navigable.navigations.values()].find((entry) => entry.id === id)
-  const load = navigable.navigations.get(named)
-  if (taken !== undefined) {
+  // A commit with no start under that identity isn't a load of it: its start is still to come
+  const load = navigable.navigations.get(named)?.commitOnly === true ? undefined : navigable.navigations.get(named)
+  let expected: Kit.Expected & { readonly announced?: boolean | undefined }
+  if (taken === undefined) {
+    const bound = navigable.commandNavigations.get(named)
+    if (bound?.id !== id || load === undefined) return
+    navigable.commandNavigations.delete(named)
+    expected = bound
+  } else {
     if (taken === load || taken.starts.has(named)) taken.guess = undefined
     else if (taken.guess !== undefined && load === undefined) taken.guess.named = named
-    return
+    // Only a load still running can be given up: one that ended has ended the command
+    if (load === undefined || taken.guess === undefined || taken.ended) return
+    // Its start reported the command's
+    const given = giveUp(state, taken)
+    if (given === undefined) return
+    expected = { ...given, announced: true }
   }
-  const expected = navigable.commandNavigations.get(named)
-  // A commit with no start under that identity isn't a load of it: its start is still to come
-  if (expected?.id !== id || load === undefined || load.commitOnly === true) return
-  navigable.commandNavigations.delete(named)
   const sentAt = navigable.sentAt.get(id)
   if (sentAt !== undefined && load.startedAt !== undefined) {
     state.clock.atLeast = Math.max(state.clock.atLeast, sentAt - load.startedAt)
@@ -978,7 +981,6 @@ const started = (
   const guessed = closes ? undefined : pending.find((entry) => {
     if (entry.guess === undefined || !navigable.navigationCommands.has(entry.id)) return false
     if (Kit.normalize(entry.url) !== url) return false
-    if (stampedBefore(state, navigable, entry.id, params.timestamp)) return false
     const failedAt = navigable.errorReplies.get(entry.id)
     return !entry.starts.has(params.navigation!) &&
       (failedAt === undefined || received === undefined || received < failedAt)
@@ -986,7 +988,7 @@ const started = (
   if (guessed !== undefined && !navigable.expected.list.some((expected) => Kit.normalize(expected.url) === url)) {
     handOver(state, guessed, params.navigation)
   }
-  const superseded = closes ? [] : followStart(state, navigable, params, received)
+  const superseded = closes ? [] : followStart(navigable, params, received)
   // A start that comes before the traversal's updates have been claimed shows they were the page's own, made on the
   // document being left
   if (!closes) navigable.restoring?.disown?.()

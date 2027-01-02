@@ -511,7 +511,7 @@ Adapter responsibilities:
     browser connected to may not: the smallest receipt time minus stamp seen bounds how far its clock is behind, and a
     start is earlier only if its stamp plus that is still before the command.
     A reply naming a load that already runs or ended under an identity of its own, as where a clock misled, ends the
-    command as that load does. A page's load that starts after the command was written, before Firefox handled it, can
+    command as that load does, and a load taken by URL that still runs then keeps an identity of its own. A page's load that starts after the command was written, before Firefox handled it, can
     still be taken for the command's. Firefox skips a second start at the URL it is loading unless a command
     registered it, so a second start at that URL, while the command is unanswered and no other waits for that URL,
     takes the command, as does a second document request under another identity. What was already reported of the

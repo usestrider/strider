@@ -432,10 +432,6 @@ export interface HeldEvent {
 export const navigationOfRequest = (request: RequestEntry): PageNavigation.Id | undefined =>
   request.navigation?.id ?? heldBy(request)?.expected.id
 
-/**
- * A command's match to a navigation by URL alone, while neither has ended. A load the page starts after the command was
- * sent, but before Firefox handled it, can still be the one matched: a second start at that URL shows it.
- */
 /** Records a stamp of the browser's clock as it is handled (`State.clock`). */
 export const observeStamp = (state: State, stamp: number) => {
   state.clock.least = Math.min(state.clock.least ?? Infinity, Date.now() - stamp)
@@ -451,6 +447,10 @@ export const stampedBefore = (state: State, navigable: NavigableEntry, id: PageN
   return least !== undefined && stamp + Math.max(least, atLeast) < sentAt
 }
 
+/**
+ * A command's match to a navigation by URL alone, while neither has ended. A load the page starts after the command was
+ * sent, but before Firefox handled it, can still be the one matched: a second start at that URL shows it.
+ */
 export interface Guess {
   readonly expected: Kit.Expected
   /** The identity the command's reply named, read before any start of it: its start takes the command. */
@@ -465,7 +465,7 @@ export interface NavigationEntry extends Kit.NavigationNode {
   /** What it ended with. */
   outcome?: Adapter.NavigationOutcome | undefined
   /** A command whose reply named this load, which had an id of its own: it ends as this one does. */
-  adopted?: Kit.Expected | undefined
+  adopted?: (Kit.Expected & { readonly announced?: boolean | undefined }) | undefined
   /** When it first started, kept after `starts` is cleared. */
   startedAt?: number | undefined
   /**
@@ -929,15 +929,15 @@ export interface State extends Kit.Ending {
   /** Firefox's privileged channel for canceling downloads, checked apart from the scripts switch's. */
   downloadAccess: SystemAccess.Status
   /**
-   * The cache behavior last set: the session's, and each page's where it differs from it, by browsing context.
-   * Setting the session's clears every page's. Its lock keeps one change at a time, each reading the registry
-   * once the one before it has been sent.
-   */
-  /**
    * How far a connected browser's clock can be behind this machine's, in milliseconds: the smallest receipt time minus
    * event stamp seen, but no less than a command's reply has shown (`atLeast`).
    */
   readonly clock: { least: number | undefined; atLeast: number }
+  /**
+   * The cache behavior last set: the session's, and each page's where it differs from it, by browsing context.
+   * Setting the session's clears every page's. Its lock keeps one change at a time, each reading the registry
+   * once the one before it has been sent.
+   */
   readonly cache: {
     /** The session's setting; `"unknown"` while a command that sets it is unanswered or failed */
     bypass: boolean | "unknown"

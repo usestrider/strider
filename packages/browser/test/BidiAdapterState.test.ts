@@ -22456,7 +22456,11 @@ describe("BidiAdapter state: which load a navigate command takes", () => {
     skew?: number
   ) {
     const entered = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const
-    const answer = yield* Deferred.make<string, Protocol.ProtocolError>()
+    // One reply for each command sent
+    const answers = [
+      yield* Deferred.make<string, Protocol.ProtocolError>(),
+      yield* Deferred.make<string, Protocol.ProtocolError>()
+    ] as const
     let failedAt = 0
     let calls = 0
     let order = 0
@@ -22470,7 +22474,7 @@ describe("BidiAdapter state: which load a navigate command takes", () => {
         yield* Deferred.succeed(entered[call]!, undefined)
         // The first of two is given up on by its caller
         if (call === 0 && order < 0) return yield* Effect.never
-        const navigation = yield* Effect.tapError(Deferred.await(answer), () =>
+        const navigation = yield* Effect.tapError(Deferred.await(answers[call]!), () =>
           Effect.sync(() => {
             received?.(failedAt)
             outcome?.("failure")
@@ -22594,24 +22598,22 @@ describe("BidiAdapter state: which load a navigate command takes", () => {
       for (let turn = 0; turn < 10; turn++) yield* state.buffer.flush
     })
     const reply = Effect.fnUntraced(function*(navigation: string) {
-      yield* Deferred.succeed(answer, navigation)
+      yield* Deferred.succeed(answers[calls - 1]!, navigation)
       yield* Fiber.join(fiber)
       yield* settle
     })
     /** Fails the command's reply, as read here: what is applied before the command resumes was received after it. */
     const reject = (description: string) => Effect.suspend(() => {
       failedAt = ++order
-      return Deferred.fail(
-        answer,
-        new Protocol.ProtocolError({
-          reason: new Protocol.Rejected({
-            method: `browsingContext.${method}`,
-            reason: "Unrecognized",
-            code: "unknown error",
-            description
-          })
+      const error = new Protocol.ProtocolError({
+        reason: new Protocol.Rejected({
+          method: `browsingContext.${method}`,
+          reason: "Unrecognized",
+          code: "unknown error",
+          description
         })
-      )
+      })
+      return Effect.forEach(answers.slice(0, calls), (answer) => Deferred.fail(answer, error))
     })
     const sinceCommit = () => {
       const tags = facts.map((fact) => fact._tag)
@@ -22978,6 +22980,79 @@ describe("BidiAdapter state: which load a navigate command takes", () => {
 
   // Firefox can drop the command's load for an earlier load's document, and label that document's events with the
   // identity it gave the command, which it never starts
+  // The page's load starts between the command's send and Firefox handling it, and Firefox's start of the command's
+  // load looks like a restart of it until that load sends a document request of its own
+  it.effect("gives a command to a second document request's load after it looked like a restart", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("reload")
+      yield* t.send
+      t.stampAfterSend()
+      t.start("A", 10)
+      t.request("A", 11)
+      t.event("browsingContext.navigationFailed", t.info("A", 29))
+      t.start("B", 30)
+      t.request("B", 31)
+      t.respond("B", 32)
+      t.commit("B", 36)
+      yield* t.reply("B")
+      t.ownDocument("B")
+      assert.deepStrictEqual(t.earlier(), [{ _tag: "Superseded", by: t.id() }])
+    }))
+
+  it.effect("moves a command to the ended load its reply names from the one it took by URL", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("navigate")
+      yield* t.send
+      t.start("A", 10)
+      t.request("A", 11)
+      t.respond("A", 12)
+      t.commit("A", 15)
+      const own = t.page.document!.id
+      t.stampAfterSend()
+      t.start("B", 30)
+      yield* t.reply("A")
+      assert.deepStrictEqual(t.ends(t.id()), [{
+        _tag: "Committed",
+        document: own,
+        response: Option.some(t.state.requests.get("A")!.hop)
+      }])
+      assert.strictEqual(t.started().filter((each) => each === t.id()).length, 1)
+      t.commit("B", 36)
+      yield* t.settle
+      assert.strictEqual(t.ends(t.id()).length, 1)
+      // The load it had taken ends once, under an id of its own
+      const given = t.started().at(-1)!
+      assert.notStrictEqual(given, t.id())
+      assert.deepStrictEqual(t.ends(given).map((outcome) => outcome._tag), ["Committed"])
+    }))
+
+  // A connected browser whose clock stepped back after a stamp of it was seen, by which its command's own load
+  // looks earlier than the command until a reply names it
+  it.effect("takes a connected browser's load at its start once a reply has shown how far its clock is behind", () =>
+    Effect.gen(function*() {
+      const behind = 300_000
+      const t = yield* sendCommand("navigate", url, -behind)
+      // As seen from a stamp before its clock stepped back
+      t.state.clock.least = 0
+      yield* t.send
+      t.stampAt(t.page.sentAt.get(t.id())! - behind)
+      t.start("A", 5)
+      t.request("A", 6)
+      t.respond("A", 7)
+      t.commit("A", 8)
+      yield* t.reply("A")
+      t.ownDocument("A")
+      yield* t.send
+      t.stampAt(t.page.sentAt.get(t.id())! - behind)
+      t.start("B", 20)
+      t.request("B", 21)
+      t.respond("B", 22)
+      t.commit("B", 23)
+      yield* t.settle
+      yield* Fiber.join(t.fiber())
+      t.ownDocument("B")
+    }))
+
   for (const reply of ["before", "after"] as const) {
     it.effect(`supersedes a reload Firefox drops for the page's document, its reply read ${reply} the load`, () =>
       Effect.gen(function*() {
