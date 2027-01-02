@@ -28,6 +28,7 @@ import { join } from "node:path"
 import { inspect } from "node:util"
 import * as vm from "node:vm"
 import * as BrowsingContext from "../src/bidi-protocol/BrowsingContext.ts"
+import type * as BidiNetwork from "../src/bidi-protocol/Network.ts"
 import * as Script from "../src/bidi-protocol/Script.ts"
 import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
@@ -9829,7 +9830,7 @@ describe("BidiAdapter state", () => {
       if (options.challenged !== undefined) {
         state.intercepts.set("auth" as Adapter.RegistrationId, {
           registration: "auth" as Adapter.RegistrationId,
-          bidi: "I" as Network.Intercept,
+          bidi: "I" as BidiNetwork.Intercept,
           scope: { _tag: "Browser" },
           globs: [],
           phases: ["auth"]

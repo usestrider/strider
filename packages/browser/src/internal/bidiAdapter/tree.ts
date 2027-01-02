@@ -312,6 +312,7 @@ export const endNavigation = (
         url: navigation.url,
         initiatedAs: "crossDocument",
         bidi: navigation.bidi,
+        startedAt: navigation.startedAt,
         aliases: new Set(
           [...navigation.navigable.navigations].filter(([, entry]) => entry === navigation).map(([bidi]) => bidi)
         )
@@ -966,6 +967,7 @@ export const startNavigation = (
     held.from.overlaps = navigation
   }
   if (!sameDocument && taken !== null && navigable.replaced !== undefined) {
+    navigation.tookOver = navigable.replaced
     // Firefox can label the replaced load's document request as this one's too
     if (navigation.overlaps === undefined) {
       navigation.overlaps = navigable.replaced

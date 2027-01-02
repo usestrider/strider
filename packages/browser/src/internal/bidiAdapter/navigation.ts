@@ -27,6 +27,7 @@ import * as OwnerlessWorkers from "./ownerlessWorkers.ts"
 import * as RestoredEvents from "./restoredEvents.ts"
 import {
   type CacheHold,
+  type DocumentEntry,
   type Event,
   type HeldCommand,
   type HeldEvent,
@@ -176,19 +177,19 @@ const readiness = (
   if (document === undefined) return
   const navigation = bidi === null ? undefined : state.navigations.get(bidi)
   const startedAt = bidi === null ? undefined : navigation?.starts.get(bidi)
-  if (
-    navigation !== undefined && !navigation.ended && !document.earlierLoads && startedAt !== undefined &&
-    params.timestamp <= startedAt
-  ) {
-    // Firefox stamps a delayed old-document load with the current navigation's identity.
-    // Its timestamp, not its arrival or a matching destination URL, proves it predates that start. Firefox's
-    // timestamps are whole milliseconds, so a load stamped in the same millisecond as the start counts as before it.
-    return
-  }
-  if (bidi !== null) {
-    const documentStart = document.navigationStarts?.get(bidi)
-    if (documentStart !== undefined && params.timestamp < documentStart) return
-    if (document.navigation !== undefined && document.navigation !== bidi && documentStart === undefined) return
+  const documentStart = bidi === null ? undefined : document.navigationStarts?.get(bidi)
+  if (documentStart !== undefined) {
+    if (params.timestamp < documentStart) return
+  } else {
+    if (
+      navigation !== undefined && !navigation.ended && startedAt !== undefined && params.timestamp <= startedAt
+    ) {
+      // Firefox stamps a delayed old-document load with the current navigation's identity.
+      // Its timestamp, not its arrival or a matching destination URL, proves it predates that start. Firefox's
+      // timestamps are whole milliseconds, so a load stamped in the same millisecond as the start counts as before it.
+      return
+    }
+    if (bidi !== null && document.navigation !== undefined && document.navigation !== bidi) return
   }
   if (readiness === "interactive" && document.complete) {
     // Loaded again after it was complete: `document.open()` replaced its tree (probe 17)
@@ -220,13 +221,29 @@ const keptWatch = (state: State, navigable: NavigableEntry, { id }: NavigationEn
 }
 
 /**
+ * The nearest of `load` and the loads it took over from that has ended without a document and was going to `url`,
+ * normalized. Nothing older than one that has committed its document can still come.
+ */
+const replacedAt = (load: NavigationEntry | undefined, url: string) => {
+  for (let entry = load; entry !== undefined && entry.documentCommitted !== true; entry = entry.tookOver) {
+    if (entry.ended && entry.destinations.has(url)) return entry
+  }
+  return undefined
+}
+
+/** Bounds an earlier load's document, committed under `bidi`, by that load's own start, where it had one. */
+const boundByStart = (document: DocumentEntry, bidi: string, startedAt: number | undefined) => {
+  if (startedAt !== undefined) document.navigationStarts = new Map([[bidi, startedAt]])
+}
+
+/**
  * Whether a navigation can't have a document at `url` yet: no response to the current hop of its document request,
  * or, for an `http(s)` URL, which takes a request, no request at all.
  */
 const unanswered = (state: State, { documentHop }: NavigationEntry, url: string) => {
   if (documentHop === undefined) return /^https?:/i.test(url)
   const request = state.hops.get(documentHop)
-  return request !== undefined && request.respondedHop !== documentHop
+  return request !== undefined && (request.respondedHop !== documentHop || request.challenge?.asked === true)
 }
 
 const committed = (state: State, navigable: NavigableEntry, params: BrowsingContext.NavigationInfo) => {
@@ -248,13 +265,14 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   const failedHere = isError && rejected?.bidi !== undefined && rejected.bidi !== bidi &&
     Kit.normalize(rejected.url) === target
   const dropped = navigable.droppedStarts.delete(bidi)
-  // The replaced load commits one document
-  const replacedLoad = navigable.replaced?.documentCommitted === true ? undefined : navigable.replaced
+  // Each replaced load commits one document
+  const loading = navigable.replaced?.documentCommitted === true ? undefined : navigable.replaced
+  const replacedLoad = replacedAt(navigable.replaced, target)
   // Firefox 158 registers a command's identity before its load starts, so a commit under an identity with no start
   // received can be an earlier load's. With such a load to account for, it takes neither the identity nor the command
   // waiting for it
   const unstarted = params.navigation !== null && known === undefined && !dropped &&
-    (replacedLoad !== undefined || failedHere)
+    (loading !== undefined || failedHere)
   const identifiedFailure = rejected !== undefined &&
     (rejected.bidi === bidi || (bidi !== null && rejected.aliases?.has(bidi)) ||
       (rejected.bidi === undefined && navigable.navigationCommands.size === 0 &&
@@ -269,7 +287,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     // earlier failure's destination, and for none of this navigation's own (its URL or a redirect hop), is the
     // earlier one's document.
     const watchOn = keptWatch(state, navigable, known)
-    commit(
+    const document = commit(
       state,
       navigable,
       url,
@@ -277,7 +295,8 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
       { _tag: "ErrorPage", navigation: rejected.id },
       bidi,
       "bidi:browsingContext.navigationCommitted"
-    ).earlierLoads = true
+    )
+    boundByStart(document, bidi, rejected.startedAt)
     watchOn()
     navigable.failedNavigation = undefined
     known.committedOthersErrorPage = true
@@ -287,12 +306,10 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   // It has dropped the command's load for that document if it aborted the request first. Otherwise a commit at a URL
   // the command never went to, or before the response to its request, shows that its own document is still to come:
   // a document can't commit before its response starts
-  const replaced = known?.overlaps
+  const replaced = replacedAt(known?.tookOver, target)
   if (
-    !isError && known?.fromCommand === true && !known.ended && replaced?.ended === true &&
-    replaced.destinations.has(target) &&
-    (known.documentDropped !== undefined ||
-      replaced.documentCommitted !== true && (!known.destinations.has(target) || unanswered(state, known, url)))
+    !isError && known?.fromCommand === true && !known.ended && replaced !== undefined &&
+    (known.documentDropped !== undefined || !known.destinations.has(target) || unanswered(state, known, url))
   ) {
     replaced.documentCommitted = true
     const watchOn = keptWatch(state, navigable, known)
@@ -305,7 +322,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
       bidi,
       "bidi:browsingContext.navigationCommitted"
     )
-    document.earlierLoads = true
+    boundByStart(document, bidi, replaced.startedAt)
     document.startUrl = url
     document.committedAt = params.timestamp
     if (known.documentDropped === undefined) {
@@ -324,7 +341,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   // The load a waiting command replaced, or for an error page the one that failed, has had its one outcome
   const earlier = !unstarted
     ? undefined
-    : replacedLoad?.destinations.has(target) === true
+    : replacedLoad !== undefined
     ? replacedLoad.id
     : failedHere
     ? rejected.id
@@ -398,6 +415,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   }
   // Only a document of its own: one committed above under its identity was an earlier load's
   navigation.documentCommitted = true
+  navigation.tookOver = undefined
   document.committedAt = params.timestamp
   if (navigable.page !== navigable) {
     const frames = navigable.page.restoring?.frames
@@ -916,6 +934,7 @@ const started = (
     supersedeUnstarted(state, navigable, expected, navigation.id, "bidi:browsingContext.navigationStarted")
   }
   navigation.starts.set(params.navigation, params.timestamp)
+  navigation.startedAt = params.timestamp
   // A traversal command watches its own
   if (navigable.page === navigable && !closes && !navigation.traversal) {
     watchForRestore(state, navigable, navigation.id)

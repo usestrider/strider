@@ -95,6 +95,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         // Firefox retries a request whose challenge got credentials under the same id and redirect count: the same
         // hop, sent again with the credentials, so the 401 or 407 wasn't its response, as Chromium reports it
         request.challenge = undefined
+        request.respondedHop = undefined
         request.headerBytes = Sizes.noHeaders
         retry = true
       } else if (request === undefined) {
@@ -141,6 +142,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
             false
           )
           navigation.starts.set(params.navigation!, timestamp)
+          navigation.startedAt = timestamp
         }
         const id = state.ids.request()
         request = {

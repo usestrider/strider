@@ -347,6 +347,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         context.proxyAttempts ??= new Set()
         context.proxyAttempts.add(params.request.request)
         if (attempted) settleChallenge(state, request)
+        else if (request.challenge !== undefined) request.challenge.asked = true
         state.buffer.later(state.send(Network.continueWithAuth({
           request: params.request.request,
           ...(attempted
@@ -363,7 +364,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const challenge = context?.proxy?.credentials !== undefined && website !== undefined
         ? websiteChallenge(bytesText(website.value))
         : params.response.authChallenges?.[0]
-      pause(
+      const paused = pause(
         state,
         params,
         "auth",
@@ -372,6 +373,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         challenge,
         source
       )
+      if (paused && request.challenge !== undefined) request.challenge.asked = true
     })
     .on(BrowsingContext.userPromptOpened, (params, { state }) => {
       const navigable = navigableOf(state, params.context)

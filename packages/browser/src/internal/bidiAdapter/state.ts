@@ -175,13 +175,19 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   }>
   /** The last failure can still install its error document. */
   failedNavigation:
-    | (Kit.Expected & { readonly bidi?: string | undefined; readonly aliases?: ReadonlySet<string> | undefined })
+    | (Kit.Expected & {
+      readonly bidi?: string | undefined
+      readonly aliases?: ReadonlySet<string> | undefined
+      /** When it first started (`NavigationEntry.startedAt`). */
+      readonly startedAt?: number | undefined
+    })
     | undefined
   readonly navigations: Map<string, NavigationEntry>
   /**
    * The last load a waiting command replaced, until the next cross-document navigation starts: Firefox can commit its
    * document, once, under an identity with no start received, or under the identity of the navigation that replaced
-   * it (`NavigationEntry.displacedBy`), and label its late document requests with another's.
+   * it (`NavigationEntry.displacedBy`), and label its late document requests with another's. It can have taken over
+   * from an older one (`NavigationEntry.tookOver`).
    */
   replaced: NavigationEntry | undefined
   /**
@@ -298,11 +304,9 @@ export interface DocumentEntry {
   navigation: string | undefined
   committedAt?: number | undefined
   /**
-   * It is an earlier load's document, committed under the identity of a navigation that had started, so its readiness
-   * can be stamped no later than that start.
+   * Correlated wire identities and their start bounds, retained for this document's readiness, which is judged by the
+   * bound alone. An earlier load's document committed under a started navigation's identity has its own load's start.
    */
-  earlierLoads?: boolean | undefined
-  /** Correlated wire identities and their start bounds, retained for this document's readiness. */
   navigationStarts?: ReadonlyMap<string, number> | undefined
   readonly realms: Set<RealmEntry>
   /** Realms retired by `NoSuchFrame` while a same-origin replacement main realm was pending. */
@@ -410,6 +414,13 @@ export const navigationOfRequest = (request: RequestEntry): PageNavigation.Id | 
   request.navigation?.id ?? heldBy(request)?.expected.id
 
 export interface NavigationEntry extends Kit.NavigationNode {
+  /** When it first started, kept after `starts` is cleared. */
+  startedAt?: number | undefined
+  /**
+   * The replaced load it took over from as it started, which can have taken over from another. Dropped once it
+   * commits its own document.
+   */
+  tookOver?: NavigationEntry | undefined
   /** Start timestamps for the wire identities currently correlated with this logical navigation. */
   readonly starts: Map<string, number>
   readonly bidi: string
@@ -481,6 +492,11 @@ export interface HeldChallenge {
    * it, matching `entry.answering`.
    */
   pendingContinue: boolean
+  /**
+   * Firefox asked for the hop's credentials and Strider hasn't declined: it is waiting for an answer, or sends the
+   * hop again with the ones given, so no document of this hop can commit.
+   */
+  asked?: boolean | undefined
 }
 
 export interface PendingAnswer {
