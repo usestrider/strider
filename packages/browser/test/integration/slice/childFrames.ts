@@ -533,7 +533,10 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
                 fixtureUrl(
                   origin,
                   "<aside>source</aside>" +
-                    `<iframe id="target" src="${fixtureUrl(crossSite, "<p>in</p>")}"></iframe>`
+                    `<iframe id="target" src="${fixtureUrl(crossSite, "<p>in</p>")}"></iframe>` +
+                    // Over a corner of the iframe, away from the release point, so that Chromium can't tell from what it
+                    // has drawn alone which frame is under the point
+                    "<b style='position:fixed;left:200px;top:100px;width:50px;height:20px;background:red'>x</b>"
                 ),
                 { waitUntil: "load" }
               )
@@ -555,7 +558,7 @@ export const childFrames = (name: string, backend: Layer.Layer<Browser.Browser, 
               // The dialog is decided only after the release, so a release that waits for the page takes its deadline
               const released = performance.now()
               yield* button.release
-              assert.isBelow(performance.now() - released, 5000)
+              assert.isBelow(performance.now() - released, 2000)
               yield* Deferred.succeed(decide, undefined)
             })),
           timeout
