@@ -39,6 +39,7 @@ import type * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserImpl from "../src/internal/browser.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as CdpAdapter from "../src/internal/cdpAdapter.ts"
+import * as LeftOfPage from "../src/internal/cdpAdapter/leftOfPage.ts"
 import * as CdpState from "../src/internal/cdpAdapter/state.ts"
 import * as Cleanup from "../src/internal/declarationCleanup.ts"
 import * as Fold from "../src/internal/fold.ts"
@@ -5308,6 +5309,107 @@ describe("Chromium capture document replacement", () => {
         assert.deepStrictEqual(Array.from(yield* Fiber.join(second)), [0])
       })
     ).pipe(onTestClock))
+
+  // A clip left of the page takes two captures: one of the background, then one of the part on the page
+  const leftOfPage = {
+    format: "png",
+    quality: Option.none(),
+    fullPage: false,
+    scale: "device",
+    omitBackground: false,
+    clipScale: 1,
+    clip: Option.some({ x: -30, y: 20, width: 60, height: 20 })
+  } as const
+
+  it.effect("sends no second capture for a caller interrupted before the first one's reply", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+        assert(ready._tag === "PageReady")
+        const first = yield* Effect.forkScoped(
+          h.connection.screenshot(ready.page, { ...leftOfPage, omitBackground: true })
+        )
+        yield* replyScreenshotGeometry(h)
+        const background = yield* Queue.take(h.captures)
+        yield* Fiber.interrupt(first)
+        const second = yield* Effect.forkScoped(
+          h.connection.screenshot(ready.page, { ...leftOfPage, clip: Option.none() })
+        )
+        yield* drain
+        assert.strictEqual(yield* Queue.size(h.captures), 0, "the first capture has not replied")
+        yield* replyCapture(h.browser, background)
+        yield* drain
+        assert.strictEqual(yield* Queue.size(h.captures), 0, "no capture of the part on the page")
+        const reset = yield* Queue.take(h.preparation)
+        assert.strictEqual(reset.method, "Emulation.setDefaultBackgroundColorOverride")
+        yield* h.browser.receive({ id: reset.id, sessionId: reset.sessionId, result: {} })
+        const next = yield* Queue.take(h.captures)
+        assert.isUndefined(next.params?.clip, "the next capture is the second screenshot's")
+        yield* replyCapture(h.browser, next)
+        assert.deepStrictEqual(Array.from(yield* Fiber.join(second)), [0])
+      })
+    ).pipe(onTestClock))
+
+  for (const fails of [false, true]) {
+    it.effect(`draws a part too large for one message from pieces, and releases them${fails ? " on failure" : ""}`, () =>
+      Effect.gen(function*() {
+        const h = yield* sentHeaders()
+        const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+        assert(ready._tag === "PageReady")
+        const pending = yield* Effect.forkScoped(Effect.exit(h.connection.screenshot(ready.page, leftOfPage)))
+        yield* replyScreenshotGeometry(h)
+        yield* replyCapture(h.browser, yield* Queue.take(h.captures))
+        const part = "A".repeat(LeftOfPage.pieceLength) + "BBBB"
+        const capture = yield* Queue.take(h.captures)
+        yield* h.browser.receive({ id: capture.id, sessionId: capture.sessionId, result: { data: part } })
+        const call = Effect.gen(function*() {
+          const command = yield* Queue.take(h.preparation)
+          assert.strictEqual(command.method, "Runtime.callFunctionOn")
+          return {
+            command,
+            declaration: String(command.params?.functionDeclaration),
+            arguments: command.params?.arguments as ReadonlyArray<{ value?: string; objectId?: string }>
+          }
+        })
+        const reply = (command: Sent, result: object) =>
+          h.browser.receive({ id: command.id, sessionId: command.sessionId, result })
+        const list = yield* call
+        yield* reply(list.command, { result: { type: "object", subtype: "array", objectId: "pieces" } })
+        const pieces: Array<string> = []
+        let next = yield* call
+        while (next.declaration.includes("list.push")) {
+          assert.strictEqual(next.arguments[0]?.objectId, "pieces")
+          pieces.push(next.arguments[1]!.value!)
+          yield* reply(next.command, { result: { type: "undefined" } })
+          next = yield* call
+        }
+        assert.isTrue(pieces.every((piece) => piece.length <= LeftOfPage.pieceLength), "each piece is within it")
+        assert.isTrue(pieces.join("") === part, "the pieces are the part")
+        assert.strictEqual(next.arguments[1]?.objectId, "pieces", "the drawing takes the pieces")
+        yield* reply(
+          next.command,
+          fails
+            ? {
+              result: { type: "object", subtype: "error" },
+              exceptionDetails: { exceptionId: 1, text: "Uncaught", lineNumber: 0, columnNumber: 0 }
+            }
+            : { result: { type: "string", value: "AQ==", deepSerializedValue: { type: "string", value: "AQ==" } } }
+        )
+        const exit = yield* Fiber.join(pending)
+        if (fails) assert(Exit.isFailure(exit))
+        else {
+          assert(Exit.isSuccess(exit))
+          assert.deepStrictEqual(Array.from(exit.value), [1])
+        }
+        assert.deepStrictEqual(
+          h.commands.filter((command) => command.method === "Runtime.releaseObject").map((command) =>
+            command.params?.objectId
+          ),
+          ["pieces"]
+        )
+      }).pipe(onTestClock))
+  }
 
   // Inside an operation its deadline takes the command timeout's place, and the capture keeps the connection's
   it.effect("waits for a capture past a short command timeout set around the screenshot", () =>

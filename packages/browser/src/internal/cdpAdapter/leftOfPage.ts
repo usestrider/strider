@@ -21,7 +21,7 @@ const maxPixels = 16384 * 16384
 const farAbove = -1_000_000
 
 /** Under the 100 MB Chromium takes in one message over its debugging socket. */
-const pieceLength = 32 * 1024 * 1024
+export const pieceLength = 32 * 1024 * 1024
 
 export interface Split {
   /** The clip to take the background from. */
