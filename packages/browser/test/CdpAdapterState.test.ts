@@ -11534,8 +11534,10 @@ describe("CDP script calls into a page being left", () => {
     const navigation = Tree.startNavigation(state, main, "next", url, "crossDocument", false, 0)
     Object.assign(navigation, { traversal })
     // Held by the navigation's response before any clear, or without one by the clear of the page's contexts
-    if (responded) navigation.responded = true
-    else {
+    if (responded) {
+      navigation.responded = true
+      page.swapping = true
+    } else {
       Evaluation.register(Kit.handlers<State.Event>())
         .apply("Runtime.executionContextsCleared", {}, { state, target, received: 1 })
     }
@@ -26868,6 +26870,24 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         // Chromium reports the download on the browser session after the page has stopped loading.
         yield* h.settle
         yield* h.browser.receive({ method: "Browser.downloadWillBegin", params: {} })
+        yield* h.settle
+        yield* call
+        yield* h.settle
+        assert.isTrue(sent())
+      })
+    ))
+
+  it.live("sends an iframe call once another navigation has replaced the one that had a response", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const { call, sent, respond } = yield* navigatingFrom(h, 200)
+        yield* respond
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "second",
+          url: "https://second.test/",
+          navigationType: "differentDocument"
+        })
         yield* h.settle
         yield* call
         yield* h.settle

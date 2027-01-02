@@ -607,9 +607,10 @@ export interface PageEntry {
    */
   incoming?: Incoming | undefined
   /**
-   * Set once the page's session has had its contexts cleared for a document the main frame is navigating to, until
-   * that commits or no such navigation is left. Chromium may by then be caching the document the page shows, and its
-   * iframes, whose sessions have had nothing cleared.
+   * Set when Chromium may begin to cache the document the page shows, and its iframes, whose sessions have had nothing
+   * cleared: at the response for the main frame's next document, and once the page's session has had its contexts
+   * cleared for one. Unset at the commit, when the main frame stops loading, when no navigation to another document is
+   * left, and when a resync reads the page again.
    */
   swapping?: boolean | undefined
   /**

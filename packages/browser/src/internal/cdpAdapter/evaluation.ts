@@ -1523,9 +1523,9 @@ const frameUnder = (realm: RealmEntry): FrameEntry | undefined => {
 
 /**
  * Whether a script call in the realm must wait: Chromium drops a page from its back/forward cache when script runs in
- * it, and an iframe or worker with a session of its own is usable until the page's commit is folded. It waits from the
- * response for the page's next document, which comes before Chromium starts to switch, and where a navigation has no
- * response, from the clear of the page's contexts. A worker of an iframe that commit removed waits for its own end.
+ * it, and an iframe or worker with a session of its own is usable until the page's commit is folded. It waits while
+ * the page is `swapping` and a navigation to another document is in flight. A worker of an iframe that commit removed
+ * waits for its own end.
  */
 const callHeld = (state: State, page: PageEntry, realm: RealmEntry): boolean => {
   if (realm.ended) return false
@@ -1534,9 +1534,7 @@ const callHeld = (state: State, page: PageEntry, realm: RealmEntry): boolean => 
     // The incoming document's own
     if (frame.incoming) return false
   }
-  return Array.from(state.navigables.get(page.id)?.navigations.values() ?? []).some((navigation) =>
-    !navigation.sameDocument && !navigation.ended && (navigation.responded || page.swapping === true)
-  )
+  return page.swapping === true && leavingDocument(state, page)
 }
 
 const runEvaluate = Effect.fnUntraced(function*(
