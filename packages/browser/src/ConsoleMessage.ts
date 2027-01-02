@@ -372,10 +372,12 @@ export type Source = typeof Source.Type
  * was removed, or loaded another document, before Strider connected. Chromium keeps such a message as one string,
  * so its `text` is Chromium's own, which can differ from how the same call reads otherwise: an object reads
  * `[object Object]` and format specifiers such as `%s` can be left in place. It has no arguments. What a
- * cross-site iframe logged while `page.back()` or `page.forward()` restored its page has no arguments either, where the
- * iframe then moved to its parent's process or was removed before the restore finished: it names the iframe's frame
- * where that is still there, and otherwise `none`. Strider hears such a message where the page had a route, a binding,
- * an init script, or an override in force (a viewport aside), or one of its cached iframes had a request in flight.
+ * cross-site iframe logged while its page was restored has no arguments either, where the iframe then moved to its
+ * parent's process or was removed before the restore finished: it names the iframe's frame where that is still there,
+ * and otherwise `none`. Where `page.back()` or `page.forward()` restored the page, Strider hears what a cross-site
+ * iframe logged before it left its restored document. Where the page went back or forward by itself, as with
+ * `history.back()`, it can miss that unless the page had a route, a binding, an init script, or an override in force
+ * (a viewport aside), or one of its cached iframes had a request in flight.
  * What a same-site iframe logs as its page is restored can have no arguments too, where the iframe then moves to
  * another site, or is inside another iframe and loads another document. It names the iframe's frame.
  *

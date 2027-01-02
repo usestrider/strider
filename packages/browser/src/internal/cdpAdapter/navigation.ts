@@ -726,7 +726,7 @@ export const traverse = Effect.fnUntraced(function*(
   )
   const entry = history.entries[history.currentIndex + delta]
   if (entry === undefined) return Option.none<PageNavigation.Id>()
-  // A cached document's sessions must hear its requests before it is restored. The entry's id stays right meanwhile
+  // A cached document's sessions must be listening before it is restored. The entry's id stays right meanwhile
   yield* cachedListening(state, page, entry.url)
   const navigation = yield* sendExpected(
     state,

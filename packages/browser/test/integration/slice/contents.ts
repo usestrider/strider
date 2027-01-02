@@ -8848,11 +8848,13 @@ document.getElementById("form").addEventListener("submit", (event) => {
                   const after = yield* ConsoleMessage.next(page, { text: "after" }).pipe(Deadline.within("3 seconds"))
                   assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
                   yield* after
+                  // A blocked fetch is logged twice: the policy's violation, then the failed load
+                  const blocked = removed ? [] : [/violates the following Content Security Policy/, /^Fetch API cannot/]
                   const messages = (yield* ConsoleMessage.history(page)).entries.map((message) => message.text)
-                  const blocked = messages.filter((text) => /Content Security Policy/i.test(text))
-                  assert.lengthOf(blocked, removed ? 0 : 1)
-                  assert.deepStrictEqual(messages.filter((text) => !blocked.includes(text)), ["leaving", "after"])
-                  assert.isBelow(messages.indexOf(blocked[0] ?? "leaving"), messages.indexOf("after"))
+                  assert.lengthOf(messages, blocked.length + 2)
+                  assert.strictEqual(messages[0], "leaving")
+                  blocked.forEach((pattern, index) => assert.match(messages[index + 1]!, pattern))
+                  assert.strictEqual(messages.at(-1), "after")
                   const exceptions = (yield* UncaughtException.history(page)).entries
                   assert.deepStrictEqual(exceptions.map((exception) => exception.message), ["boom"])
                 }))

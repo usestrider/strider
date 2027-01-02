@@ -665,7 +665,8 @@ const urlLeft = (state: State, page: PageEntry, loaderId: string | undefined): s
  * Asks for the sessions of the iframes cached with a document of a page, where the page has something to keep on them
  * (`hasKeepsakes`) or one of them has a request in flight, whose end only a session hears. All of them are asked for,
  * or none: Chromium attaches an iframe left alone under its parent's kept session while the page is still cached, where
- * it would be set up as a new one, with no parent listed.
+ * it would be set up as a new one, with no parent listed. Where they aren't asked for here, going back, or forward, to
+ * their document asks for them (`cachedListening`).
  */
 const askCached = (state: State, page: PageEntry, loaderId: string | undefined) => {
   const cached = Array.from(state.keptFrames.values()).filter((kept) =>
@@ -686,7 +687,8 @@ const askCached = (state: State, page: PageEntry, loaderId: string | undefined) 
  * Whether a page has a route, a binding, an init script, or an override in force, which its cached iframes need on a
  * session of their own to have them as they're restored. A viewport is the page's alone, and focus emulation, which
  * every context declares, is only ever written at the restore. Cached iframes are given sessions without one of these
- * where one of them has a request in flight (`askCached`).
+ * where one of them has a request in flight (`askCached`), and as the page goes back, or forward, to their document
+ * (`cachedListening`).
  */
 const hasKeepsakes = (state: State, page: PageEntry): boolean => {
   const where = placement(page)
@@ -728,8 +730,10 @@ const ask = (state: State, kept: KeptFrame): Effect.Effect<void> => {
 }
 
 /**
- * Waits until the sessions asked for on the iframes and workers of the document a page goes back, or forward, to are
- * listening. That is each cached document left at `url`, or at a URL not known. The wait covers each iframe's attach and
+ * Asks for a session on each iframe cached with the document a page goes back, or forward, to that has none yet, then
+ * waits until the sessions asked for on that document's iframes and workers are listening. That is each cached document
+ * left at `url`, or at a URL not known. Chromium attaches an iframe itself only as the restore starts, and it can leave
+ * its document before that session listens, taking what it logged and threw with it. The wait covers each iframe's attach and
  * setup, each cached worker's first setup, and what is attached again as a page is left again. A worker is reported
  * before the answer that sets up what started it, so each round looks for those the last one reported. It ends early for
  * what goes, and altogether once the page ends or a dialog is open on it. It can't hold back a page that goes back by
@@ -738,6 +742,11 @@ const ask = (state: State, kept: KeptFrame): Effect.Effect<void> => {
 export const cachedListening = (state: State, page: PageEntry, url: string): Effect.Effect<void> =>
   Effect.suspend(() => {
     const restorable = Kit.normalize(url)
+    const restores = (kept: KeptFrame) =>
+      kept.page === page && (kept.url === undefined || Kit.normalize(kept.url) === restorable)
+    const unasked = Array.from(state.keptFrames.values()).filter((kept) =>
+      restores(kept) && kept.asked !== true && kept.arrived === undefined
+    )
     const seen = new Set<object>()
     const until = (over: () => boolean) => state.buffer.waitFor(() => over() ? true : undefined)
     const round: Effect.Effect<void> = Effect.suspend(() => {
@@ -751,7 +760,7 @@ export const cachedListening = (state: State, page: PageEntry, url: string): Eff
         Effect.andThen(done, target.session.drainObserved)
       const loaders = new Set<string | undefined>()
       for (const kept of state.keptFrames.values()) {
-        if (kept.page !== page || (kept.url !== undefined && Kit.normalize(kept.url) !== restorable)) continue
+        if (!restores(kept)) continue
         loaders.add(kept.loaderId)
         if (kept.asking !== undefined && !Deferred.isDoneUnsafe(kept.asking)) {
           wait(kept.asking, Deferred.await(kept.asking), () => state.keptFrames.get(kept.targetId) !== kept)
@@ -773,13 +782,19 @@ export const cachedListening = (state: State, page: PageEntry, url: string): Eff
       if (waiting.length === 0) return Effect.void
       return Effect.all(waiting, { concurrency: "unbounded", discard: true }).pipe(Effect.andThen(round))
     })
-    return Effect.raceFirst(
+    const listening = Effect.raceFirst(
       round,
       until(() =>
         page.ended || page.target.ended ||
         Array.from(state.obligations.values()).some((each) => each._tag === "Prompt" && each.target.page === page)
       )
-    ).pipe(Effect.asVoid)
+    )
+    // Apart from the caller: one interrupted once an attach is sent would leave the session unrecognized
+    return Effect.forEach(unasked, (kept) => Effect.forkIn(ask(state, kept), state.cleanupScope), { discard: true })
+      .pipe(
+        Effect.andThen(listening),
+        Effect.asVoid
+      )
   })
 
 /**
