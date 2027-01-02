@@ -340,6 +340,11 @@ export interface TargetEntry {
    * have is here: their creations, ends, and messages. A page's session also keeps here what its realms not yet
    * reported say, and every console call, exception, and `Log` entry that comes behind a waiting one. It also keeps
    * what an ended session of a cached iframe had logged and thrown, until the restore lists the frames (`left`).
+   *
+   * An out-of-process frame's session keeps nothing here of its own: what it keeps goes in its page's (`keeper`),
+   * marked with the session (`Orphan.of`). It keeps what is of a context whose frame isn't listed, and, while the
+   * frame tree is awaited, each message whose own frame isn't listed or that comes behind a waiting one. After that it
+   * keeps each that comes behind a waiting one of its own.
    */
   orphans?: Array<Orphan> | undefined
   event: DispatchContext
@@ -1045,9 +1050,13 @@ export interface HeardContext {
  * yet.
  */
 export interface Orphan extends Deferrable {
+  /** The session it was received on, which for an out-of-process frame's isn't the one that keeps it (`keeper`). */
+  readonly of: TargetEntry
+  /** For the creation of a context: whether its end is kept too. */
+  over?: boolean | undefined
   readonly contextId: number | undefined
   readonly uniqueId: string | undefined
-  /** For a message: whether what it is reported with is still to come. */
+  /** For a message: whether what it is reported with is still to come: its realm, or the frame tree. */
   readonly waits?: (() => boolean) | undefined
   /** Whether it is of a cached iframe's session that ended before the iframe was listed (`Deferrable.outlived`). */
   readonly left?: boolean | undefined
@@ -1056,11 +1065,22 @@ export interface Orphan extends Deferrable {
 }
 
 /**
- * Reports a session's kept messages in the order received, up to the first that still waits, or all of them
- * `regardless`. What is kept of contexts stays until the frame tree is read.
+ * The session whose `orphans` keep what a session says: an out-of-process frame's page's, so that one list holds them
+ * all in the order received.
+ */
+export const keeper = (target: TargetEntry): TargetEntry =>
+  target.kind === "iframe" && target.page !== undefined ? target.page.target : target
+
+/** Whether a restore of the page is yet to list the frames of its tree. */
+export const awaitingTree = (state: State, page: PageEntry): boolean =>
+  page.restoring?.listed !== true && restorePending(state, page)
+
+/**
+ * Reports the kept messages a session's are among, in the order received, up to the first that still waits, or all of
+ * them `regardless`. What is kept of contexts stays until the frame tree is read.
  */
 export const reportKept = (target: TargetEntry, regardless = false): void => {
-  const kept = target.orphans
+  const kept = keeper(target).orphans
   if (kept === undefined) return
   for (let index = 0; index < kept.length;) {
     const each = kept[index]!

@@ -347,6 +347,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         context.proxyAttempts ??= new Set()
         context.proxyAttempts.add(params.request.request)
         if (attempted) settleChallenge(state, request)
+        else if (request.challenge !== undefined) request.challenge.asked = true
         state.buffer.later(state.send(Network.continueWithAuth({
           request: params.request.request,
           ...(attempted
@@ -363,7 +364,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const challenge = context?.proxy?.credentials !== undefined && website !== undefined
         ? websiteChallenge(bytesText(website.value))
         : params.response.authChallenges?.[0]
-      pause(
+      const paused = pause(
         state,
         params,
         "auth",
@@ -372,6 +373,7 @@ export const register = (handlers: Kit.Handlers<Event>) =>
         challenge,
         source
       )
+      if (paused && request.challenge !== undefined) request.challenge.asked = true
     })
     .on(BrowsingContext.userPromptOpened, (params, { state }) => {
       const navigable = navigableOf(state, params.context)
@@ -704,6 +706,11 @@ export const resolve = Effect.fnUntraced(function*(state: State, id: Adapter.Obl
       const credentials = decision._tag === "ProvideCredentials" &&
         (decision.once !== true || (entry !== undefined && entry.credentialsAttempted !== true))
       if (obligation.phase === "auth" && !credentials) yield* state.buffer.run(() => settleChallenge(state, entry))
+      // A route's continue lets the response go. Marked before it is sent, since the document can commit next
+      if (
+        obligation.phase === "response" && entry !== undefined &&
+        (decision._tag === "Continue" || decision._tag === "ContinueResponse")
+      ) yield* state.buffer.run(() => entry.respondedHop = entry.hop)
       // Read before the answer: the request sent again can arrive before the answer's reply
       const held = entry?.heldBody
       yield* Kit.answerPause(id, decide(state, obligation, decision), notHeld, (evidence) =>
