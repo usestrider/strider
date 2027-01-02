@@ -478,13 +478,14 @@ Adapter responsibilities:
     replaced. With such a load, which commits one document (or, for an error page, one that failed at that URL), the
     commit takes neither the identity nor the command, and a start that arrives for an identity only a commit holds
     takes it over.
-    It can also come after the command's navigation has started and sent its document request, under its identity.
-    A document can't commit before its response starts, so such a commit is the replaced load's where that load has
+    It can also come after the command's navigation has started and sent its document request, under its identity. A
+    document can't commit before its response starts, so such a commit is the replaced load's where that load has
     committed no document, the URL is one of its own, and either the command never went there or the current hop of
-    its request has no response yet, or, for an `http(s)` URL, which takes a request, there is no request yet. The command stays open for its own commit, which can be under the same identity,
-    with no start, or under another that starts again. If Firefox then drops the command's request, the replaced load
-    supersedes it, as where Firefox drops the request before that commit. The earlier document's readiness can be
-    stamped no later than the command's start, and still counts for it.
+    its request has no response yet, or, for an `http(s)` URL, which takes a request, there is no request yet. The
+    command stays open for its own commit, which can be under the same identity, with no start, or under another
+    that starts again. If Firefox then drops the command's request, the replaced load supersedes it, as where
+    Firefox drops the request before that commit. The earlier document's readiness can be stamped no later than the
+    command's start, and still counts for it.
     Firefox keeps one navigation per tab: until a command's registered identity `M` finishes or a later command replaces
     it, every start is labeled `M`. So a start under another identity `X` shows that `M` never starts, where `M` was
     registered first: the command's reply, or an event under `M`, was received before the start. If `X` is another
