@@ -22167,3 +22167,53 @@ for (
       )
     }))
 }
+
+describe("BidiAdapter state: a restore while a goto waits after the page it replaced", () => {
+  // The page's load is replaced by a goto, whose identity the load's page then commits under, before the response to
+  // the goto's request
+  const shown = Effect.fnUntraced(function*() {
+    const world = yield* navigatedByPage(["http://past.example/", "complete"])
+    const first = "http://slow.example/"
+    const url = "http://next.example/"
+    yield* world.start("A", first)
+    yield* world.request("A", first)
+    const goto = yield* Navigation.navigate(world.state, world.page.id, url, {
+      referrer: Option.none(),
+      referrerPolicy: Option.none()
+    }).pipe(Effect.forkChild)
+    yield* world.settle
+    yield* world.event("browsingContext.navigationFailed", {
+      context: world.page.bidi,
+      navigation: "A",
+      url: first,
+      timestamp: 1000
+    })
+    yield* world.start("N1", url)
+    yield* world.request("N1", url)
+    yield* world.realmDestroyed("R1")
+    yield* world.realmCreated("R2")
+    yield* world.commit("N1", first)
+    return { ...world, first, goto }
+  })
+
+  it.effect("does not take the replaced load's page for a restored one", () =>
+    Effect.gen(function*() {
+      const world = yield* shown()
+      yield* world.release
+      assert.deepStrictEqual(world.outcomes(), ["Superseded"])
+      assert.strictEqual(world.page.document!.url, world.first)
+      yield* Fiber.interrupt(world.goto)
+    }))
+
+  it.effect("reports the page's own restore made after that commit", () =>
+    Effect.gen(function*() {
+      const world = yield* shown()
+      world.world2.realm = "S2"
+      yield* world.realmDestroyed("R2")
+      yield* world.realmCreated("R3")
+      yield* world.release
+      assert.deepStrictEqual(world.outcomes(), ["Superseded", "Superseded", "Restored"])
+      assert.strictEqual(world.page.document!.url, "http://past.example/")
+      yield* Fiber.interrupt(world.goto)
+    }))
+})
