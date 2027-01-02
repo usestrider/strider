@@ -9,6 +9,7 @@ import type * as NetworkRequest from "../../NetworkRequest.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import * as HeaderFields from "../headerFields.ts"
+import * as Urls from "../urls.ts"
 
 const destinations: Readonly<Record<string, NetworkRequest.ResourceType>> = {
   document: "document",
@@ -32,11 +33,27 @@ const hasHeader = (request: Network.RequestData, name: string, value: string): b
     header.name.toLowerCase() === name && header.value.type === "string" && header.value.value === value
   )
 
+// An EventSource's request has no destination or initiator type; the browser sets this Accept header on it
+const acceptsEventStream = (request: Network.RequestData): boolean => hasHeader(request, "accept", "text/event-stream")
+
+// A WebSocket's handshake has no destination or initiator type. Firefox sends `Sec-Fetch-Mode: websocket` only to a
+// trustworthy host, but this key with every handshake. Extra headers can put the key on any request, so the rest
+// have to hold too
+const isHandshake = (request: Network.RequestData): boolean =>
+  request.destination === "" && request.initiatorType === null && !acceptsEventStream(request) &&
+  request.headers.some((header) => header.name.toLowerCase() === "sec-websocket-key")
+
+/**
+ * The URL of a request, or of its response, as Strider reports it: a WebSocket's handshake by the socket's `ws:` or
+ * `wss:` URL, where Firefox names it by the `http:` or `https:` one it sends it to.
+ */
+export const reportedUrl = (request: Network.RequestData, url: string = request.url): string =>
+  isHandshake(request) ? url.replace(/^http(s?):/i, "ws$1:") : url
+
 export const resourceType = (request: Network.RequestData): NetworkRequest.ResourceType => {
   const known = destinations[request.destination]
   if (known !== undefined) return known
-  // A WebSocket's handshake has no destination or initiator type; Firefox names its fetch mode in this header
-  if (hasHeader(request, "sec-fetch-mode", "websocket")) return "webSocket"
+  if (isHandshake(request)) return "webSocket"
   switch (request.initiatorType) {
     case "fetch":
       return "fetch"
@@ -44,10 +61,9 @@ export const resourceType = (request: Network.RequestData): NetworkRequest.Resou
       return "xhr"
     case "beacon":
       return "ping"
-    // An EventSource's request has no destination or initiator type either; the browser sets this Accept header on
-    // it. A fetch() that sets the same header keeps its own initiator type, so it is classified above
+    // A fetch() that accepts an event stream keeps its own initiator type, so it is classified above
     default:
-      return hasHeader(request, "accept", "text/event-stream") ? "eventSource" : "other"
+      return acceptsEventStream(request) ? "eventSource" : "other"
   }
 }
 
@@ -146,7 +162,8 @@ export const buttons: Readonly<Record<string, number>> = { none: 0, left: 0, mid
  * wildcard, or every URL.
  */
 export const coveringPattern = (glob: string): Network.UrlPattern | undefined => {
-  const match = /^([a-z][a-z0-9+.-]*):\/\/([^/*:]+)(?::(\d+))?\//i.exec(glob)
+  // Firefox matches a handshake by the URL it sends it to
+  const match = /^([a-z][a-z0-9+.-]*):\/\/([^/*:]+)(?::(\d+))?\//i.exec(Urls.httpScheme(glob))
   if (match === null) return undefined
   return {
     type: "pattern",

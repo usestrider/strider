@@ -1706,7 +1706,8 @@ export const make = Effect.fnUntraced(function*(options: {
           if (Option.isSome(owner.context)) {
             const listener = owner.context.value.storageSources
             if (listener !== undefined) {
-              const url = URL.parse(fact.request.url)
+              // A socket's handshake touches the origin its cookies and storage are under
+              const url = URL.parse(Urls.httpScheme(fact.request.url))
               if (url !== null) listener.observe([url.origin], true, Option.getOrUndefined(owner.page))
             }
           }

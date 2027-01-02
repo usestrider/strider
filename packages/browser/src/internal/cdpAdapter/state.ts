@@ -708,6 +708,8 @@ export interface DocumentEntry {
   restored?: Deferred.Deferred<void> | undefined
   readonly id: L1Target.DocumentId
   readonly frame: FrameEntry
+  /** The session that last committed the document here, or adopted it from its frame tree. */
+  reportedBy: TargetEntry | undefined
   loaderId: string | undefined
   url: string
   /** The origin and the frame's name as the document committed. A page can rename its window with no event. */

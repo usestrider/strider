@@ -1631,7 +1631,7 @@ const installTree = (
       const document = commit(
         state,
         frame,
-        frameDocument(node.frame),
+        { ...frameDocument(node.frame), reportedBy: target },
         (navigation) =>
           navigation !== undefined
             ? { _tag: "Navigation", navigation: navigation.id }
@@ -1651,7 +1651,7 @@ const installTree = (
           received
         )
       }
-    }
+    } else frame.document.reportedBy = target
     for (const child of node.childFrames ?? []) visit(child, frame)
   }
   visit(tree, target.frame?.parent)
@@ -1881,7 +1881,7 @@ export const restoreFrames = (
         const added = commit(
           state,
           child,
-          frameDocument(node.frame),
+          { ...frameDocument(node.frame), reportedBy: target },
           () => ({ _tag: "Adopted" }),
           undefined,
           "cdp:Page.getFrameTree",
