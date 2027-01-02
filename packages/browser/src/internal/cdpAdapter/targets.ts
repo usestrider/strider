@@ -111,6 +111,7 @@ import {
 import { whileSwapping } from "./swapping.ts"
 import {
   addFrame,
+  attachFrame,
   beforeUnloadRendererEnding,
   commit,
   contextFor,
@@ -348,7 +349,7 @@ const attached = (
         : undefined
       const created = newTarget(state, kind, info, session, known?.page ?? parentFrame?.page ?? parentPage, known)
       const frame = known ??
-        (parentFrame === undefined ? undefined : addFrame(state, info.targetId, parentFrame, created))
+        (parentFrame === undefined ? undefined : attachFrame(state, info.targetId, parentFrame, created))
       const under = created.page === undefined ? undefined : state.navigables.get(created.page.id)?.document?.loaderId
       // Under a session that may be kept through the cache, this one may be too (`keepAttached`), and Chromium reports
       // its contexts only once
@@ -1825,10 +1826,11 @@ const behindFrames = (events: ReadonlyArray<Deferrable | Orphan>): ReadonlyArray
  * ended session of an iframe heard, only the last start of the iframe's own load of another document is folded, as that
  * of the move that ended the session, any earlier load being over. It folds only where that document hasn't committed
  * on that session, nor the iframe any document on another since. The rest was about documents that went with the
- * session. A frame whose commit comes first is added by it, and what was held about the frame until then is dropped
- * (`navigation.ts`). An ended session's console calls, exceptions, and `Log` entries, which the page's session keeps
- * (`keepOutlived`), still fold at their place in that order, each just before the next message (`behindFrames`). The
- * effect returned ends once the frames are listed, those attached inside them included.
+ * session. Where a frame's commit comes first, whether it lists the frame or the frame's new session already has,
+ * what was held about the frame until then is dropped (`navigation.ts`). An ended session's console calls, exceptions,
+ * and `Log` entries, which the page's session keeps (`keepOutlived`), still fold at their place in that order, each
+ * just before the next message (`behindFrames`). The effect returned ends once the frames are listed, those attached
+ * inside them included.
  */
 export const restoreFrames = (
   state: State,
