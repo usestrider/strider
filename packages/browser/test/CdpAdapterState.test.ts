@@ -27056,8 +27056,9 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       )
     const warning = (h: Harness, worker = "W") => {
       const page = h.facts.flatMap((fact) => fact._tag === "PageAdded" ? [fact.page] : [])[0]!
-      return `The worker ${worker} of the restored page ${page} hasn't started. Chromium can leave a worker that was ` +
-        "starting as its page was left stuck; if its script isn't still loading, reloading the page starts it again."
+      return `The worker ${worker} hasn't started since the page ${page} was restored. The restored document started ` +
+        "it, or the one before it did as it was left, and Chromium can leave such a worker stuck. If a worker of this " +
+        "page doesn't answer, and its script isn't still loading, reloading the page starts it again."
     }
 
     for (const by of ["page.back()", "the page's own history.back()"]) {
@@ -27159,40 +27160,96 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         ))
     }
 
+    /** What the page's session is told of a dedicated worker's script, whose request id is the worker's target id. */
+    const scriptRequest = (h: Harness, script: string) =>
+      h.emit("Network.requestWillBeSent", {
+        requestId: "W",
+        loaderId: "",
+        documentURL: script,
+        request: {
+          url: script,
+          method: "GET",
+          headers: { Accept: "*/*" },
+          initialPriority: "VeryLow",
+          referrerPolicy: "strict-origin-when-cross-origin"
+        },
+        timestamp: 1,
+        wallTime: 1,
+        initiator: { type: "other", url: `${url}next` },
+        redirectHasExtraInfo: false,
+        type: "Other",
+        frameId: "T1"
+      }).pipe(Effect.andThen(h.settle))
+
+    /**
+     * Chromium can commit the next page before it reports the worker the old page's `pagehide` started. Both documents
+     * have the same target and frame ids. Goes back and then forward, which restores the next page.
+     */
+    const lateWorker = Effect.fnUntraced(function*(h: Harness, next: string) {
+      const frame = frameInfo("T1", "L2", next)
+      yield* h.emit("Page.frameStartedNavigating", {
+        frameId: "T1",
+        loaderId: "L2",
+        url: next,
+        navigationType: "differentDocument"
+      })
+      yield* h.emit("Page.frameNavigated", { frame, type: "Navigation" })
+      yield* h.announce({ ...info, title: "", url: "", parentId: "T1" } as { readonly targetId: string })
+      yield* scriptRequest(h, `${url}worker.js`)
+      yield* restorePage(h)
+      h.trees.current = { frame }
+      yield* h.emit("Page.frameStartedNavigating", {
+        frameId: "T1",
+        loaderId: "forward",
+        url: next,
+        navigationType: "historyDifferentDocument"
+      })
+      yield* h.emit("Runtime.executionContextsCleared", {})
+      const forward = context(3, "T1")
+      forward.context.origin = new URL(next).origin
+      yield* h.emit("Runtime.executionContextCreated", forward)
+      yield* h.emit("Page.frameNavigated", { frame, type: "BackForwardCacheRestore" })
+      yield* h.settle
+    })
+
     it.live("doesn't warn on forward about the previous site's pagehide worker", () =>
       timed((h, pass) =>
         Effect.gen(function*() {
-          // Chromium can commit the next site before the old page's pagehide starts a slow-loading worker.
-          // Both documents have the same target and frame ids. Only the first page creates a worker.
-          const next = "https://other.test/"
-          const frame = frameInfo("T1", "L2", next)
-          yield* h.emit("Page.frameStartedNavigating", {
-            frameId: "T1",
-            loaderId: "L2",
-            url: next,
-            navigationType: "differentDocument"
-          })
-          yield* h.emit("Page.frameNavigated", { frame, type: "Navigation" })
-          const worker = { ...info, title: "", url: "", parentId: "T1" }
-          yield* h.announce(worker)
-          yield* restorePage(h)
-          h.trees.current = { frame }
-          yield* h.emit("Page.frameStartedNavigating", {
-            frameId: "T1",
-            loaderId: "forward",
-            url: next,
-            navigationType: "historyDifferentDocument"
-          })
-          yield* h.emit("Runtime.executionContextsCleared", {})
-          const forward = context(3, "T1")
-          forward.context.origin = new URL(next).origin
-          yield* h.emit("Runtime.executionContextCreated", forward)
-          yield* h.emit("Page.frameNavigated", { frame, type: "BackForwardCacheRestore" })
+          yield* lateWorker(h, "https://other.test/")
           yield* pass(5_000)
           assert.deepStrictEqual(h.ended().slice(-2), ["Restored", "Restored"])
           assert.deepStrictEqual(h.warnings, [])
         })
       ))
+
+    it.live("is warned about on the next page of one origin, which can't be told from the page that started it", () =>
+      timed((h, pass) =>
+        Effect.gen(function*() {
+          yield* lateWorker(h, `${url}next`)
+          yield* pass(5_000)
+          assert.deepStrictEqual(h.warnings, [warning(h)])
+        })
+      ))
+
+    for (
+      const [what, script] of [
+        ["a blob: URL of the page's origin", `blob:${url}0b7c`],
+        ["a blob: URL of an opaque origin", "blob:null/0b7c"],
+        ["a data: URL", "data:text/javascript,"]
+      ] as const
+    ) {
+      it.live(`is warned about where its script is ${what}`, () =>
+        timed((h, pass) =>
+          Effect.gen(function*() {
+            yield* started(h)
+            yield* scriptRequest(h, script)
+            yield* leavePage(h)
+            yield* restorePage(h)
+            yield* pass(5_000)
+            assert.deepStrictEqual(h.warnings, [warning(h)])
+          })
+        ))
+    }
 
     it.live("is warned about once, however often its page is restored", () =>
       timed((h, pass) =>
