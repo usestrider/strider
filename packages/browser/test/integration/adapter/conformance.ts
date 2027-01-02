@@ -1590,6 +1590,137 @@ export const conformance = (backend: Backend) =>
             assert.deepStrictEqual(failures, [])
           }), timeout)
 
+        // A document the pointer has left stays unhovered when its layout changes, though it shares a process with
+        // the document the pointer went to: two frames of one site, then the page and a nested frame of its site
+        it.effect("keeps a left document unhovered when its layout changes", () =>
+          Effect.gen(function*() {
+            const world = yield* shared(backend)
+            const { page } = yield* world.newPage
+            const fixture = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
+            const child = (name: string) =>
+              `<!doctype html><body style="margin:0" data-name="${name}"><button style="position:absolute;left:0;top:0;width:100%;height:100%">${name}</button><script>top.postMessage('${name}', '*')</script></body>`
+            const iframe = (id: string, left: number, name: string) =>
+              `<iframe id="${id}" src="${
+                fixture(world.site.crossSite, child(name))
+              }" style="position:absolute;left:${left}px;top:0;width:100px;height:60px;border:0"></iframe>`
+            yield* goto(
+              world,
+              page,
+              fixture(
+                world.site.origin,
+                `<!doctype html><body style="margin:0"><script>window.got = []; addEventListener('message', (e) => got.push(e.data))</script><div id="parent" style="position:absolute;left:0;top:0;width:80px;height:60px"></div>${
+                  iframe("a", 100, "leftA")
+                }${iframe("b", 220, "leftB")}</body>`
+              )
+            )
+            const frameOf = Effect.fnUntraced(function*(name: string) {
+              const marker = encodeURIComponent(`data-name="${name}"`)
+              const committed = yield* world.facts.when(
+                "DocumentCommitted",
+                (fact) => fact.navigable !== page && fact.url.includes(marker)
+              )
+              return committed.navigable
+            })
+            const loadedFrames = (...names: ReadonlyArray<string>) =>
+              evaluate(
+                world,
+                page,
+                `() => new Promise((resolve) => { const done = () => ${
+                  JSON.stringify(names)
+                }.every((name) => got.includes(name)) && resolve(true); done(); addEventListener('message', done) })`
+              )
+            const a = yield* frameOf("leftA")
+            const b = yield* frameOf("leftB")
+            yield* loadedFrames("leftA", "leftB")
+            const none = { alt: false, control: false, meta: false, shift: false }
+            const move = (x: number) =>
+              ({
+                _tag: "Mouse",
+                type: "move",
+                x,
+                y: 30,
+                button: "none",
+                clickCount: 0,
+                modifiers: none,
+                buttons: 0
+              }) as const
+            const into = (frame: Target.NavigableId, left: number) => {
+              const matrix = Matrix.translation(left, 0)
+              return { frame, matrix, path: [{ frame, matrix }] }
+            }
+            const hovered = (navigable: Target.NavigableId) =>
+              evaluate(world, navigable, "() => document.querySelector('button').matches(':hover')")
+            const arrived = (navigable: Target.NavigableId) =>
+              hovered(navigable).pipe(
+                Effect.filterOrFail((hover) => hover === true, () => "the pointer did not arrive"),
+                Effect.retry({ times: 20, schedule: Schedule.spaced("100 millis") })
+              )
+            // Changes the element's height, and reports after two frames whether it is hovered again and how many
+            // times the pointer was reported over it
+            const relayout = (navigable: Target.NavigableId, selector: string) =>
+              evaluate(
+                world,
+                navigable,
+                `() => new Promise((resolve) => {
+                  const element = document.querySelector('${selector}')
+                  let pointerover = 0
+                  element.addEventListener('pointerover', () => pointerover++)
+                  element.style.height = '59px'
+                  requestAnimationFrame(() => requestAnimationFrame(() =>
+                    resolve({ hover: element.matches(':hover'), pointerover })))
+                })`
+              )
+            const left = { hover: false, pointerover: 0 }
+
+            // A's button fills A, so it also covers the point the pointer takes in B
+            yield* world.adapter.dispatchInput(page, [move(150)], into(a, 100))
+            yield* arrived(a)
+            yield* world.adapter.dispatchInput(page, [move(270)], into(b, 220))
+            yield* arrived(b)
+            const frames = yield* relayout(a, "button")
+            assert.strictEqual(yield* hovered(b), true, "B, which has the pointer")
+
+            // The page's element covers the point the pointer takes in C, which is nested in A
+            yield* evaluate(
+              world,
+              a,
+              `() => new Promise((resolve) => {
+                const frame = document.createElement('iframe'); frame.id = 'c';
+                frame.style = 'position:absolute;left:50px;top:0;width:50px;height:60px;border:0';
+                frame.onload = () => resolve(true); frame.src = ${
+                  JSON.stringify(fixture(world.site.origin, child("leftC")))
+                };
+                document.body.append(frame)
+              })`
+            )
+            const c = yield* frameOf("leftC")
+            yield* loadedFrames("leftC")
+            const nested = {
+              frame: c,
+              matrix: Matrix.translation(150, 0),
+              path: [
+                { frame: a, matrix: Matrix.translation(100, 0) },
+                { frame: c, matrix: Matrix.translation(150, 0) }
+              ]
+            }
+            yield* world.adapter.dispatchInput(page, [move(40)])
+            yield* world.adapter.dispatchInput(page, [move(125)], into(a, 100))
+            yield* world.adapter.dispatchInput(page, [move(175)], nested)
+            yield* arrived(c)
+            const top = yield* relayout(page, "#parent")
+            assert.strictEqual(yield* hovered(c), true, "C, which has the pointer")
+
+            const entry = (yield* SubscriptionRef.get(world.adapter.capabilities)).entries.find((each) =>
+              each.name === "input.frameBoundaries"
+            )
+            assert.isDefined(entry)
+            // Where the backend can't tell the page of a crossing, its hover stays on its element
+            assert.deepStrictEqual(
+              { a: frames, page: top },
+              { a: left, page: entry.status === "supported" ? left : { hover: true, pointerover: 0 } }
+            )
+          }), timeout)
+
         it.effect(
           "sends input into a cross-site frame that has not drawn its first frame yet",
           () =>
