@@ -8809,6 +8809,58 @@ document.getElementById("form").addEventListener("submit", (event) => {
           )
         }
 
+        for (const leaves of ["moves to its page's site", "is removed by the page"] as const) {
+          const removed = leaves === "is removed by the page"
+          it.effect(
+            `reports what a cross-site iframe logged as it was restored and then ${leaves}, with nothing to keep`,
+            () =>
+              Effect.gen(function*() {
+                const { crossSite, origin } = yield* site
+                const next = fixtureUrl(origin, `<script>onpageshow = () => console.log("after")</script>`)
+                // The iframe's policy blocks its request, which the browser logs itself
+                const outer = fixtureUrl(
+                  crossSite,
+                  `<meta http-equiv="Content-Security-Policy" content="connect-src 'none'">` +
+                    `<script>onpageshow = event => {
+                    if (!event.persisted) return
+                    console.log("leaving")
+                    reportError(new Error("boom"))
+                    ${
+                      removed
+                        ? `parent.postMessage("remove", "*")`
+                        : `fetch("/blocked").catch(() => {})
+                    location.replace(${JSON.stringify(next)})`
+                    }
+                  }</script>`
+                )
+                const framed = fixtureUrl(
+                  origin,
+                  `<iframe src="${outer.replaceAll("&", "&amp;").replaceAll("\"", "&quot;")}"></iframe>` +
+                    `<script>onmessage = () => {
+                    document.querySelector("iframe").remove()
+                    console.log("after")
+                  }</script>`
+                )
+                yield* Effect.scoped(Effect.gen(function*() {
+                  const page = yield* SharedContext.newPage
+                  yield* page.goto(framed, { waitUntil: "load" })
+                  yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+                  const after = yield* ConsoleMessage.next(page, { text: "after" }).pipe(Deadline.within("3 seconds"))
+                  assert.strictEqual(Option.getOrThrow(yield* page.back({ waitUntil: "load" }))._tag, "Restored")
+                  yield* after
+                  const messages = (yield* ConsoleMessage.history(page)).entries.map((message) => message.text)
+                  const blocked = messages.filter((text) => /Content Security Policy/i.test(text))
+                  assert.lengthOf(blocked, removed ? 0 : 1)
+                  assert.deepStrictEqual(messages.filter((text) => !blocked.includes(text)), ["leaving", "after"])
+                  assert.isBelow(messages.indexOf(blocked[0] ?? "leaving"), messages.indexOf("after"))
+                  const exceptions = (yield* UncaughtException.history(page)).entries
+                  assert.deepStrictEqual(exceptions.map((exception) => exception.message), ["boom"])
+                }))
+              }),
+            timeout
+          )
+        }
+
         it.effect(
           "keeps only the new document of a restored iframe that moves to its parent's renderer",
           () =>
