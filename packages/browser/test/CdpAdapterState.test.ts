@@ -9675,11 +9675,9 @@ describe("CDP iframes handed back to their page's session", () => {
       harness.restores()
       yield* harness.delivered
       assert.deepStrictEqual(harness.sent, ["page Fetch.enable"])
-      const [{ handleAuthRequests, patterns }] = harness.enabled as Array<
-        { handleAuthRequests: boolean; patterns: Array<{ urlPattern: string }> }
-      >
-      assert.isTrue(handleAuthRequests)
-      assert.includeMembers(patterns.map((pattern) => pattern.urlPattern), [
+      const enable = harness.enabled[0] as { handleAuthRequests: boolean; patterns: Array<{ urlPattern: string }> }
+      assert.isTrue(enable.handleAuthRequests)
+      assert.includeMembers(enable.patterns.map((pattern) => pattern.urlPattern), [
         "https://page.test/*",
         "https://auth.test/*"
       ])

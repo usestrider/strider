@@ -60,6 +60,10 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
 - A request sent from a `pagehide` handler, such as an analytics beacon, can go past the routes. In every browser they
   miss the ones sent as the page closes. On Chromium, such requests from a cross-site iframe can bypass routes when the
   page or the iframe navigates. Removing an iframe can also let its requests through, even on the same site.
+- A page restored from the back/forward cache, as `page.back()` can restore it, has the routes registered then: one
+  added while it was cached takes its requests, and one removed no longer does. The page's own `pageshow` runs first,
+  so a route added meanwhile can miss a request made there: on Chromium in the page and its same-site iframes, and on
+  Firefox in its iframes.
 - A handler runs in the request phase, before the request is sent, unless given a `phase`.
 - A fulfilled response can have any status from 100 to 599, an informational one such as 100 included. The page
   reads its `statusText`, or without one the status's standard phrase (`Unprocessable Content` for 422), or

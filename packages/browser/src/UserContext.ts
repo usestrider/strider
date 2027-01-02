@@ -377,6 +377,10 @@ export interface UserContext extends ObservedUserContext {
    * the route is registered, and Strider tests each. A string pattern can pause fewer, though it can still pause some
    * it doesn't match, such as every URL under a `URLPattern` string's fixed start.
    *
+   * A page restored from the back/forward cache catches up: a route added while it was cached takes its requests, and
+   * one removed no longer does. Restored by a history traversal of Strider's, it catches up before that returns, though
+   * the traversal can return first while a dialog is open or as the page is left again.
+   *
    * **Gotchas**
    *
    * On an attached Chromium, a `noopener` popup, as a `target="_blank"` link opens by default, and a tab that opens
@@ -406,6 +410,9 @@ export interface UserContext extends ObservedUserContext {
    * On stock WebKit, a route doesn't see a synchronous XHR: the request goes to the network unrouted. A route
    * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
    * request, response, or failure is reported for it.
+   *
+   * A restored page's own `pageshow` runs before it catches up, so a route added meanwhile can miss a request made
+   * there: on Chromium in the page and its same-site iframes, and on Firefox in its iframes.
    *
    * A request sent from a `pagehide` handler, such as an analytics beacon, can go past the routes. In every browser
    * they miss the ones sent as the page closes. On Chromium, such requests from a cross-site iframe can bypass routes
