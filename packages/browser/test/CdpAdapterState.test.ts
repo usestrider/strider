@@ -28491,6 +28491,24 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       })
     ))
 
+  it.live("keeps a nested iframe's contexts in order through a resync before the restore's tree arrives", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* nestedMoved(h)
+        yield* h.settle
+        // Answer the resync's read while the restore's earlier read is still outstanding
+        h.trees.held = false
+        yield* resync(h)
+        yield* h.answerTree
+        assert.deepStrictEqual(saidSoFar(h).map(([text, , realm]) => [text, realm]), [
+          ["old", false],
+          ["new call", true],
+          ["thrown", true]
+        ])
+        assert.strictEqual(realmsLeft(h), 1)
+      })
+    ))
+
   for (const ends of ["contexts are cleared", "context is destroyed", "session ends"] as const) {
     it.live(`reports what a nested iframe's new session said where its ${ends} before the frame tree is read`, () =>
       run((h) =>
