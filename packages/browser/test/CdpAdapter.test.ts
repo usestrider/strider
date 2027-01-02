@@ -5351,6 +5351,36 @@ describe("Chromium capture document replacement", () => {
       })
     ).pipe(onTestClock))
 
+  it.effect("refuses a scaled clip that rounds up to 65536 image pixels before capturing", () =>
+    Effect.gen(function*() {
+      const error = yield* Effect.flip(LeftOfPage.split({ x: -1, y: 0, width: 87381, height: 20 }, 0.75, 0))
+      assert.strictEqual(error.reason._tag, "InvalidInput")
+    }))
+
+  it.effect("attributes malformed base64 in the composed image to the command that returned it", () =>
+    Effect.gen(function*() {
+      const h = yield* sentHeaders()
+      const ready = h.facts.find((fact) => fact._tag === "PageReady")!
+      assert(ready._tag === "PageReady")
+      const pending = yield* Effect.forkScoped(Effect.flip(h.connection.screenshot(ready.page, leftOfPage)))
+      yield* replyScreenshotGeometry(h)
+      yield* replyCapture(h.browser, yield* Queue.take(h.captures))
+      yield* replyCapture(h.browser, yield* Queue.take(h.captures))
+      const draw = yield* Queue.take(h.preparation)
+      assert.strictEqual(draw.method, "Runtime.callFunctionOn")
+      const value = { type: "string", value: "!!!!" }
+      yield* h.browser.receive({
+        id: draw.id,
+        sessionId: draw.sessionId,
+        result: { result: { ...value, deepSerializedValue: value } }
+      })
+      const error = yield* Fiber.join(pending)
+      assert(error.reason._tag === "Protocol")
+      const reason = error.reason.error.reason
+      assert(reason._tag === "Decode")
+      assert.strictEqual(reason.method, draw.method)
+    }).pipe(onTestClock))
+
   for (const fails of [false, true]) {
     it.effect(`draws a part too large for one message from pieces, and releases them${fails ? " on failure" : ""}`, () =>
       Effect.gen(function*() {

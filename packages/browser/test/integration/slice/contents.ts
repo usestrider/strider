@@ -6441,6 +6441,17 @@ register(function (self, n) {
                   yield* scrollPage(x, y)
                   check(yield* clip(-530, 60), 60, 20, 30, `right to left ${x},${y}`)
                 }
+
+                // At device scale 1 the unscrolled left edge is exact even this far from the origin.
+                yield* page.goto(
+                  fixtureUrl(
+                    origin,
+                    `<!DOCTYPE html><html dir="rtl">${style}<div style="width: 5000500px; height: 1px"></div>` +
+                      `<div id="l" style="left: -5000000px; width: 30px"></div>`
+                  ),
+                  { waitUntil: "load" }
+                )
+                check(yield* clip(-5000030, 60), 60, 20, 30, "wide right-to-left page")
               }))
 
               yield* Effect.scoped(Effect.gen(function*() {
