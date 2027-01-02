@@ -687,19 +687,14 @@ const placeWorker = (state: State, target: TargetEntry, parent: TargetEntry) => 
   ], { concurrency: "unbounded", discard: true })
 }
 
-/** Whether a worker, or one it was started by, has yet to be placed (`placeWorker`). */
-const placing = (target: TargetEntry): boolean =>
-  target.placing === true || (target.attachedBy?.kind === "worker" && placing(target.attachedBy))
-
 /**
  * Runs once `target` has had its `setAutoAttach` reply, or that command was given up, after the events received by now
- * have folded. A worker's setup is over by then, but for a cached one's (`full` false) that has since been adopted,
- * whose full setup is still to report it: the worker that started it can be placed while this one is under way.
+ * have folded. A worker's setup is over by then.
  */
-const autoAttachAnswered = (state: State, target: TargetEntry, full: boolean) =>
+const autoAttachAnswered = (state: State, target: TargetEntry) =>
   state.control.run(
     Effect.suspend(() => {
-      if (!target.ended && !placing(target) && (full || target.cached === true)) {
+      if (!target.ended) {
         PendingWorkers.answered(state, target)
         // After any realm it reported. One that answered none of its setup is listed once it does
         if (target.kind === "worker") PendingWorkers.stopWaiting(state, target)
@@ -720,7 +715,9 @@ const runWorkerGate = <E>(
 ) =>
   gate.pipe(
     Effect.flatMap((synced) => synced.after ?? Effect.void),
-    Effect.andThen(autoAttachAnswered(state, target, full)),
+    // Only a full setup ends the page's wait: a cached worker's can end after the worker was adopted, before its
+    // full setup has listed it
+    Effect.andThen(full ? autoAttachAnswered(state, target) : Effect.void),
     Effect.catchCause((cause) =>
       Cause.hasInterruptsOnly(cause)
         ? Effect.void
@@ -2421,7 +2418,7 @@ const gate = Effect.fnUntraced(
       Effect.onError(() => resumed ? Effect.void : release),
       Effect.scoped
     )
-    const answered = autoAttachAnswered(state, target, true)
+    const answered = autoAttachAnswered(state, target)
     if (due !== undefined) return { ...synced, after: Effect.andThen(answered, writeDueScripts(state, target, due)) }
     if (!waiting) return { ...synced, after: answered }
     return staged ? synced : { ...synced, after: release }
