@@ -28356,6 +28356,37 @@ describe("CDP frames of a page the back/forward cache restores", () => {
     assert.include(JSON.stringify(error), "can't be read to its end")
   }
 
+  it.live("fails a stream when only the listening session hears the last chunk and end before detach", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* workerFetching(h)
+        yield* h.emit("Network.responseReceived", heldResponse(false), "worker")
+        const reading = yield* streaming(h, `${child}held`, "worker")
+        yield* h.emit("Network.dataReceived", chunk("held"), "beside-W")
+        yield* h.emit("Network.loadingFinished", heldEnd, "beside-W")
+        yield* leave(h)
+        endedOnce(h)
+        streamCut(yield* Fiber.join(reading).pipe(Effect.flip))
+      })
+    ))
+
+  it.live("reads the last chunk when the listening session reports the end before the streaming session", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* workerFetching(h)
+        yield* h.emit("Network.responseReceived", heldResponse(false), "worker")
+        const reading = yield* streaming(h, `${child}held`, "worker")
+        yield* h.emit("Network.dataReceived", chunk("held"), "beside-W")
+        yield* h.emit("Network.loadingFinished", heldEnd, "beside-W")
+        yield* h.settle
+        yield* h.emit("Network.dataReceived", { ...chunk("held"), data: "YWJjZA==" }, "worker")
+        yield* h.emit("Network.loadingFinished", heldEnd, "worker")
+        yield* h.settle
+        endedOnce(h)
+        assert.deepStrictEqual(yield* Fiber.join(reading), [Uint8Array.of(97, 98, 99, 100)])
+      })
+    ))
+
   it.live("fails a stream of a worker's body whose chunk and end only its listening session hears", () =>
     run((h) =>
       Effect.gen(function*() {
