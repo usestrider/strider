@@ -219,6 +219,17 @@ describe("Firefox capture during document replacement", () => {
                 const column = pngRegion(image, { x: 0, y: 0, width: 1, height: rows })
                 return { rows, painted: column.filter((pixel) => pixel[3] === 255).length }
               }
+              // Half a column triggers a second request. Only 50 rows are on the page at the second size read.
+              yield* page.setContent(square)
+              const first = yield* holdNext("browsingContext.captureScreenshot")
+              const growing = yield* Effect.forkChild(page.screenshot({ area: { clip: rect(399.5, 550, 10, 100) } }))
+              yield* first.held
+              const second = yield* holdNext("browsingContext.captureScreenshot")
+              yield* first.release
+              yield* second.held
+              yield* resize(700)
+              yield* second.release
+              assert.deepStrictEqual(painted(yield* Fiber.join(growing)), { rows: 100, painted: 50 })
               assert.deepStrictEqual(painted(yield* resized(570, 40, "png")), { rows: 40, painted: 20 })
               assert.deepStrictEqual(painted(yield* resized(700, 100, "png")), { rows: 100, painted: 100 })
               // Shrinking leaves half a pixel on the page, which the image keeps as one row.
