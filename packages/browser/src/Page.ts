@@ -1943,6 +1943,12 @@ export interface Page extends ReadonlyPage {
    *   a `URLPattern` string's fixed start, and Strider tests each; a `RegExp` or a `URLPattern` object, which the browser can't read, pauses every request
    *   of the page while the route is registered.
    *
+   * A page restored from the back/forward cache catches up: a route added while it was cached takes its requests,
+   * and one removed no longer does. Restored by a history traversal of Strider's, it catches up before that returns,
+   * though the traversal can return first while a dialog is open or as the page is left again. After the page calls
+   * `history.back()`, Chromium catches up soon after the restore, and on Firefox and stock WebKit the routes apply
+   * from the start, except in Firefox's iframes (below).
+   *
    * **Gotchas**
    *
    * On Chromium, a request already underway without response interception may not pick up a later response
@@ -1972,6 +1978,15 @@ export interface Page extends ReadonlyPage {
    * On stock WebKit, a route doesn't see a synchronous XHR: the request goes to the network unrouted. A route
    * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
    * request, response, or failure is reported for it.
+   *
+   * On Chromium, a page restored from the back/forward cache runs before it catches up: a request the page or a
+   * same-site iframe starts by then, as in `pageshow` or a timer soon after, can miss a route added meanwhile,
+   * unless the page has had some route in force ever since it was left. Once `page.back()` returns with no dialog
+   * open, the page has caught up.
+   *
+   * On Firefox, a restored page's iframes can miss the page's routes, kept or added: what they request in `pageshow`
+   * goes to the network, and after the page calls `history.back()`, so does what they request later. A route on the
+   * context takes these requests.
    *
    * A request sent from a `pagehide` handler, such as an analytics beacon, can go past the routes. In every browser
    * they miss the ones sent as the page closes. On Chromium, such requests from a cross-site iframe can bypass routes

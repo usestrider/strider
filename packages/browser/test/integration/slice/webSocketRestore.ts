@@ -1,7 +1,8 @@
-/** WebSocket routes and observations in a page restored from the back/forward cache, one case per rule. */
+/** HTTP routes, and WebSocket routes and observations, in a page restored from the back/forward cache, one case per rule. */
 import { assert, describe, layer } from "@effect/vitest"
-import { type Browser, NetworkConnection, type Page, type WebSocketRoute } from "@usestrider/browser"
+import { type Browser, NetworkConnection, type Page, Route, type WebSocketRoute } from "@usestrider/browser"
 import * as Effect from "effect/Effect"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import type * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
@@ -27,6 +28,32 @@ const ask = (path: string) =>
 /** Answers each message with `data`. */
 const answering = (data: string) => (connection: WebSocketRoute.Connection) =>
   connection.open({ fromPage: (_, endpoint) => endpoint.send({ _tag: "Text", data }) })
+
+const fulfilling = (text: string) => () => Route.fulfill(HttpServerResponse.text(text))
+
+/** Starts a dedicated worker that fetches what it's sent and answers with the text. */
+const startWorker = () =>
+  new Promise<string>((resolve) => {
+    const code = `onmessage = ({ data }) => fetch(data).then((response) => response.text()).then(postMessage)
+      postMessage("up")`
+    const worker = new Worker(URL.createObjectURL(new Blob([code])))
+    worker.onmessage = () => resolve("up")
+    Reflect.set(window, "worker", worker)
+  })
+
+/** What the document and its worker each get for `path` over HTTP. */
+const askHttp = (path: string) => {
+  const url = location.origin + path
+  const worker: Worker = Reflect.get(window, "worker")
+  const inWorker = new Promise<string>((resolve) => {
+    worker.onmessage = (event) => resolve(event.data)
+    worker.postMessage(url)
+  })
+  return Promise.all([fetch(url).then((response) => response.text()), inWorker]).then((answers) =>
+    // The server's own page, which no route answered
+    answers.map((answer) => answer.startsWith("<title>") ? "server" : answer).join(", ")
+  )
+}
 
 const back = Effect.fnUntraced(function*(page: Page.Page) {
   assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
@@ -129,18 +156,25 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
           assert.strictEqual(yield* frame.evaluateInMainWorld(ask, "/ws"), "got ping")
         }).pipe(Effect.scoped))
 
-      it.effect("a restored page and its iframes have the routes registered when it comes back", () =>
+      it.effect("a restored page, its iframes, and their workers have the HTTP and WebSocket routes registered when it comes back", () =>
         Effect.gen(function*() {
           const { crossSite, origin } = yield* site
           const page = yield* newPage
+          const dropped = yield* page.route("**/removed", fulfilling("removed"))
           // One before the documents load, for the context, and one into documents already loaded, for the page
           yield* page.context.routeWebSocket("**/ws-kept", answering("kept"), consent)
           const inEach = yield* framed(page, origin, crossSite)
+          yield* inEach(startWorker)
           const removed = yield* page.routeWebSocket("**/ws-removed", answering("removed"), consent)
           yield* leaveFromPage(page, fixtureUrl(origin, "other"))
           yield* removed.remove
+          yield* dropped.remove
+          yield* page.route("**/added", fulfilling("added"))
           yield* page.routeWebSocket("**/ws-added", answering("added"), consent)
           yield* back(page)
+          for (const [path, expected] of [["/added", "added, added"], ["/removed", "server, server"]]) {
+            assert.deepStrictEqual(yield* inEach(askHttp, path!), [expected, expected, expected], path)
+          }
           for (
             const [path, expected] of [
               ["/ws-kept", "got kept"],

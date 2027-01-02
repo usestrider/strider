@@ -93,7 +93,11 @@ const moveTraversal = (state: State, frame: FrameEntry, url: string) => {
   frame.expected.list.push({ ...expected!, url })
 }
 
-/** Lists a restored document's frames and then its workers, which `restored` waits for. */
+/**
+ * Lists a restored document's frames and then its workers, and beside that sends the page's interception again, which
+ * `restored` waits for both of. Chromium gives an interceptor only to the documents the page shows as it is sent, so
+ * what was registered while this one was cached misses it until then. A request it makes as it is shown goes first.
+ */
 const listRestored = (
   state: State,
   target: TargetEntry,
@@ -102,10 +106,13 @@ const listRestored = (
 ): void => {
   const done = Deferred.makeUnsafe<void>()
   document.restored = done
-  const work = restoreFrames(state, target, document, unlisted).pipe(
-    Effect.andThen(Effect.suspend(() => restoreWorkers(state, target, document) ?? Effect.void)),
-    Effect.ensuring(Deferred.succeed(done, undefined))
+  const listed = restoreFrames(state, target, document, unlisted).pipe(
+    Effect.andThen(Effect.suspend(() => restoreWorkers(state, target, document) ?? Effect.void))
   )
+  const work = Effect.all([handBackIntercepts(state, target, document.frame.page).pipe(Effect.ignore), listed], {
+    concurrency: "unbounded",
+    discard: true
+  }).pipe(Effect.ensuring(Deferred.succeed(done, undefined)))
   state.buffer.later(Effect.forkIn(work, state.cleanupScope))
 }
 
@@ -734,8 +741,8 @@ export const traverse = Effect.fnUntraced(function*(
 })
 
 /**
- * Waits until a restored document's frames and workers are listed, or until the document is left, its page ends, or a
- * dialog is open, which holds back the browser's answer.
+ * Waits until a restored document's frames and workers are listed and the page's interception is sent again, or until
+ * the document is left, its page ends, or a dialog is open, which holds back the browser's answer.
  */
 export const restored = (state: State, id: L1Target.DocumentId): Effect.Effect<void> =>
   Effect.suspend(() => {

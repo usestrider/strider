@@ -9348,6 +9348,9 @@ describe("CDP iframes handed back to their page's session", () => {
   const setup = Effect.fnUntraced(
     function*(options?: { readonly browserRefuses?: boolean }) {
       const sent: Array<string> = []
+      const enabled: Array<unknown> = []
+      // Whether the page's renderer has yet to answer, as where a script keeps it busy
+      let busy = false
       const recording = (key: string) =>
         ({
           ...session,
@@ -9355,6 +9358,11 @@ describe("CDP iframes handed back to their page's session", () => {
           send: (command: Protocol.Command<string, unknown, unknown>) =>
             Effect.suspend(() => {
               if (command.method.startsWith("Fetch.")) sent.push(`${key} ${command.method}`)
+              if (command.method === "Fetch.enable") enabled.push(command.params)
+              // What a restored page's session says it holds
+              if (command.method === "Page.getFrameTree") {
+                return Effect.succeed({ frameTree: { frame: { id: "T1", loaderId: "restored" } } })
+              }
               return key === "browser" && options?.browserRefuses === true
                 ? Effect.fail(crashedReply)
                 : Effect.succeed({})
@@ -9373,8 +9381,9 @@ describe("CDP iframes handed back to their page's session", () => {
           },
           send: (command: Protocol.Command<string, unknown, unknown>) =>
             Effect.suspend(() => {
-              if (command.method === "Runtime.evaluate") onCheck()
-              return page.send(command)
+              if (command.method !== "Runtime.evaluate") return page.send(command)
+              onCheck()
+              return busy ? Effect.never : page.send(command)
             })
         } as ProtocolClient.Session
       )
@@ -9531,6 +9540,36 @@ describe("CDP iframes handed back to their page's session", () => {
         { _tag: "Page", page: fixture.page.id },
         { _tag: "Intercept", patterns: ["https://page.test/*"], phases: ["request"] }
       )
+      /** The page's document is restored from the back/forward cache, as the one its frame shows. */
+      const restores = () =>
+        navigation.apply(
+          "Page.frameNavigated",
+          {
+            frame: {
+              id: "T1",
+              loaderId: "restored",
+              url: "https://page.test/",
+              securityOrigin: "https://page.test",
+              mimeType: "text/html"
+            },
+            type: "BackForwardCacheRestore"
+          },
+          { state, target: fixture.target, received: 1 }
+        )
+      /** Whether what waits for the restore has stopped waiting. */
+      const restored = () => Deferred.isDoneUnsafe(state.frames.get("T1")!.document!.restored!)
+      const dialogOpens = () =>
+        obligations.apply(
+          "Page.javascriptDialogOpening",
+          { frameId: "T1", url: "https://page.test/", type: "alert", message: "", hasBrowserHandler: false },
+          { state, target: fixture.target, received: 2 }
+        )
+      const navigates = () =>
+        navigation.apply(
+          "Page.frameStartedNavigating",
+          { frameId: "T1", loaderId: "next", url: "https://next.test/", navigationType: "differentDocument" },
+          { state, target: fixture.target, received: 2 }
+        )
       const detach = (target: State.TargetEntry) =>
         Effect.sync(() => Targets.ended(state, target.session, new Protocol.SessionEnded({ why: "detached" }))).pipe(
           Effect.andThen(state.buffer.flush),
@@ -9564,6 +9603,14 @@ describe("CDP iframes handed back to their page's session", () => {
         state,
         sent,
         browserSent,
+        enabled,
+        restores,
+        restored,
+        dialogOpens,
+        navigates,
+        keepsBusy: () => {
+          busy = true
+        },
         takesNextDocumentLate: () => {
           late = 1
           onCheck = () => {
@@ -9613,6 +9660,60 @@ describe("CDP iframes handed back to their page's session", () => {
       yield* harness.delivered
       assert.deepStrictEqual(harness.sent, ["page Fetch.enable"])
     }).pipe(Effect.scoped))
+
+  it.effect("sends the page's interception again once a restored document commits, auth patterns included", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup()
+      yield* harness.route
+      yield* Declare.declare(
+        harness.state,
+        { _tag: "Page", page: harness.page.page!.id },
+        { _tag: "Intercept", patterns: ["https://auth.test/*"], phases: ["auth"] }
+      )
+      harness.sent.length = 0
+      harness.enabled.length = 0
+      harness.restores()
+      yield* harness.delivered
+      assert.deepStrictEqual(harness.sent, ["page Fetch.enable"])
+      const enable = harness.enabled[0] as { handleAuthRequests: boolean; patterns: Array<{ urlPattern: string }> }
+      assert.isTrue(enable.handleAuthRequests)
+      assert.includeMembers(enable.patterns.map((pattern) => pattern.urlPattern), [
+        "https://page.test/*",
+        "https://auth.test/*"
+      ])
+      assert.isTrue(harness.restored())
+    }).pipe(Effect.scoped))
+
+  it.effect("sends nothing as a restored document commits where there's nothing to intercept", () =>
+    Effect.gen(function*() {
+      const harness = yield* setup()
+      harness.restores()
+      yield* harness.delivered
+      assert.deepStrictEqual(harness.sent, [])
+      assert.isTrue(harness.restored())
+    }).pipe(Effect.scoped))
+
+  for (
+    const [name, ends] of [
+      ["a dialog opens in it", (harness: Harness) => harness.dialogOpens()],
+      ["it is left again", (harness: Harness) => harness.navigates()]
+    ] as const
+  ) {
+    it.effect(`stops holding a restore for the interception once ${name}`, () =>
+      Effect.gen(function*() {
+        const harness = yield* setup()
+        yield* harness.route
+        harness.sent.length = 0
+        harness.keepsBusy()
+        harness.restores()
+        yield* harness.delivered
+        assert.deepStrictEqual(harness.sent, ["page Fetch.enable"])
+        assert.isFalse(harness.restored())
+        ends(harness)
+        yield* harness.delivered
+        assert.isTrue(harness.restored())
+      }).pipe(Effect.scoped))
+  }
 
   it.effect("sends it again where the browser took the document in after the reply", () =>
     Effect.gen(function*() {
