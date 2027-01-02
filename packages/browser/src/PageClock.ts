@@ -160,7 +160,7 @@ export interface PageClock {
    * passed its time, the next multiple of 16 ms. A timer that `pageshow` sets is moved with the others, so it can fire
    * as the clock catches up, but it never waits longer than its delay. `page.back()` and `page.forward()` return once
    * that is done, though they can return before it while a dialog is open. After a restore the page starts itself, such
-   * as by `history.back()`, it happens soon after, except on Firefox, where such a restore goes unnoticed and the page
+   * as by `history.back()`, it happens soon after, except on WebKit, where such a restore goes unnoticed and the page
    * doesn't catch up. The restored page's own `pageshow` runs first, before the clock catches up. A running clock's
    * timer that came due in real time while the page was cached can fire before that too, even if the clock was paused
    * meanwhile. A timer that fires as the clock catches up reads the clock's time and mode now, the ones the page has

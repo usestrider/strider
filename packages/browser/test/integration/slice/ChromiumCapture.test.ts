@@ -1,9 +1,11 @@
 /** The native capture/navigation overlap, followed by an explicit replacement capture. */
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { assert, describe, layer } from "@effect/vitest"
-import { Browser, Page } from "@usestrider/browser"
+import { Browser, Page, Pixels } from "@usestrider/browser"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Stream from "effect/Stream"
 import * as BrowserImpl from "../../../src/internal/browser.ts"
 import * as CdpAdapter from "../../../src/internal/cdpAdapter.ts"
@@ -105,6 +107,59 @@ describe("Chromium capture invalidation", () => {
               })
             )
           )
+        }),
+      timeout
+    )
+
+    it.effect(
+      "fails a clip left of the page whose document is replaced before its image is drawn",
+      () =>
+        Effect.gen(function*() {
+          const { origin } = yield* site
+          const held = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const backend = BrowserImpl.layer(Effect.fnUntraced(function*(sink) {
+            const { transport } = yield* ChromiumLauncher.launch({
+              startupWindow: true,
+              executablePath: chromium.executable
+            })
+            return yield* CdpAdapter.connect(
+              {
+                ...transport,
+                // Holds the call that draws the image, once both captures have answered
+                send: (message: string) =>
+                  message.includes("createImageBitmap")
+                    ? Deferred.succeed(held, undefined).pipe(
+                      Effect.andThen(Deferred.await(release)),
+                      Effect.andThen(transport.send(message))
+                    )
+                    : transport.send(message)
+              },
+              { sink, ownership: "launched" }
+            )
+          }))
+          yield* Effect.gen(function*() {
+            const page = yield* Browser.newPage()
+            yield* page.goto(`${origin}/fixture?html=first`, { waitUntil: "load" })
+            const capture = yield* Effect.forkChild(Effect.flip(
+              page.screenshot({
+                area: {
+                  clip: {
+                    x: Pixels.Css.make(-10),
+                    y: Pixels.Css.make(0),
+                    width: Pixels.Css.make(20),
+                    height: Pixels.Css.make(20)
+                  }
+                }
+              })
+            ))
+            yield* Deferred.await(held)
+            yield* page.goto(`${origin}/fixture?html=next`, { waitUntil: "load" })
+            yield* Deferred.succeed(release, undefined)
+            const error = yield* Fiber.join(capture)
+            assert(Page.isPageError(error))
+            assert.strictEqual(error.reason._tag, "CaptureInvalidated")
+          }).pipe(Effect.scoped, Effect.provide(backend))
         }),
       timeout
     )

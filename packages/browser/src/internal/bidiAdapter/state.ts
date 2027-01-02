@@ -96,11 +96,19 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
    */
   readonly pendingRealms: Array<RealmEntry>
   /**
-   * The traversal eligible to observe a restoration, from command issuance until its own navigation ends or it is
-   * cancelled.
+   * The navigation eligible to observe a restoration, until it ends or the record is cancelled: a traversal command's,
+   * from its issuance, or a cross-document navigation the page's own frame started any other way (`byPage`).
    */
   restoring: {
-    readonly navigation: PageNavigation.Id
+    /** Of a page's own navigation, changed to the traversal's where the restore supersedes that navigation. */
+    navigation: PageNavigation.Id
+    /** Gives way to commands, and leaves nothing ambiguous as it ends: no traversal of Strider's is to be heard from. */
+    readonly byPage?: boolean | undefined
+    /**
+     * While a new realm is being asked whether its document was restored, keeps `then` to run after the answer, and
+     * returns true.
+     */
+    readonly afterAnswer?: ((then: () => void) => boolean) | undefined
     readonly arrived: (realm: RealmEntry) => void
     /** A successful traversal claims a held history update only if it was received before this reply. */
     readonly sameDocumentThrough?: number | undefined
@@ -167,12 +175,19 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
   }>
   /** The last failure can still install its error document. */
   failedNavigation:
-    | (Kit.Expected & { readonly bidi?: string | undefined; readonly aliases?: ReadonlySet<string> | undefined })
+    | (Kit.Expected & {
+      readonly bidi?: string | undefined
+      readonly aliases?: ReadonlySet<string> | undefined
+      /** When it first started (`NavigationEntry.startedAt`). */
+      readonly startedAt?: number | undefined
+    })
     | undefined
   readonly navigations: Map<string, NavigationEntry>
   /**
    * The last load a waiting command replaced, until the next cross-document navigation starts: Firefox can commit its
-   * document, once, under an identity with no start received, and label its late document requests with another's.
+   * document, once, under an identity with no start received, or under the identity of the navigation that replaced
+   * it (`NavigationEntry.displacedBy`), and label its late document requests with another's. It can have taken over
+   * from an older one (`NavigationEntry.tookOver`).
    */
   replaced: NavigationEntry | undefined
   /**
@@ -288,7 +303,10 @@ export interface DocumentEntry {
   /** The navigation that created it, whose readiness events are this document's. */
   navigation: string | undefined
   committedAt?: number | undefined
-  /** Correlated wire identities and their start bounds, retained for this document's readiness. */
+  /**
+   * Correlated wire identities and their start bounds, retained for this document's readiness, which is judged by the
+   * bound alone. An earlier load's document committed under a started navigation's identity has its own load's start.
+   */
   navigationStarts?: ReadonlyMap<string, number> | undefined
   readonly realms: Set<RealmEntry>
   /** Realms retired by `NoSuchFrame` while a same-origin replacement main realm was pending. */
@@ -396,6 +414,14 @@ export const navigationOfRequest = (request: RequestEntry): PageNavigation.Id | 
   request.navigation?.id ?? heldBy(request)?.expected.id
 
 export interface NavigationEntry extends Kit.NavigationNode {
+  /** When it first started, kept after `starts` is cleared. */
+  startedAt?: number | undefined
+  /**
+   * The load it took over from as it started whose document can still commit: one replaced, one not yet answered
+   * for, or the one whose identity its request carried. That one can have taken over from another. Dropped once it
+   * commits its own document.
+   */
+  tookOver?: NavigationEntry | undefined
   /** Start timestamps for the wire identities currently correlated with this logical navigation. */
   readonly starts: Map<string, number>
   readonly bidi: string
@@ -429,7 +455,7 @@ export interface NavigationEntry extends Kit.NavigationNode {
    * commit was an earlier load's.
    */
   commitOnly?: boolean | undefined
-  /** Firefox committed a document for it. */
+  /** Firefox committed its own document, not an earlier load's under its identity. */
   documentCommitted?: boolean | undefined
   /** Its identity committed the error page of an earlier navigation, whose document it is. */
   committedOthersErrorPage?: boolean | undefined
@@ -450,6 +476,12 @@ export interface NavigationEntry extends Kit.NavigationNode {
   } | undefined
   /** The navigation it overlapped, either way round: Firefox can label one's document request as the other's. */
   overlaps?: NavigationEntry | undefined
+  /**
+   * The replaced load whose document Firefox committed under this command's identity before the response to the
+   * command's own request. The command stays open for its own document, and is superseded by that load if Firefox
+   * then drops its request.
+   */
+  displacedBy?: PageNavigation.Id | undefined
 }
 
 export interface HeldChallenge {
@@ -461,6 +493,11 @@ export interface HeldChallenge {
    * it, matching `entry.answering`.
    */
   pendingContinue: boolean
+  /**
+   * Firefox asked for the hop's credentials and Strider hasn't declined: it is waiting for an answer, or sends the
+   * hop again with the ones given, so no document of this hop can commit.
+   */
+  asked?: boolean | undefined
 }
 
 export interface PendingAnswer {
@@ -481,6 +518,11 @@ export interface RequestEntry {
   readonly bidi: Network.Request
   redirects: number
   hop: NetworkRequest.HopId
+  /**
+   * The last hop whose response went on to Firefox: as it started, or, held by a route, as the route let it go. A
+   * redirect's next hop, or one sent again with credentials, has had none until its own does.
+   */
+  respondedHop?: NetworkRequest.HopId | undefined
   /** When the browser started the current hop, by its wall clock, in milliseconds since the epoch. */
   wallTime: number
   readonly context: ContextEntry | undefined

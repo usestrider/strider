@@ -896,6 +896,15 @@ about session history. Rejected: telling a waiting command's start by its URL al
 start as an earlier load's, since a command whose identity does commit with none would wait out its deadline; reading
 the earlier document's `load` as proof of a drop; and retries, timers, or longer deadlines.
 
+The replaced load's document can also commit under the identity once the command's navigation has started. A
+document can't commit before its response starts, so a commit at the replaced load's URL is that load's where the
+command never went there or its request, which an `http(s)` URL takes, has no response yet, and the command stays
+open for its own. A 401 or 407 that credentials may still answer is not that response, nor is one a route still holds.
+Several loads can have replaced one another, so each navigation keeps the one it took over from until it commits.
+Rejected: taking the commit as the command's, which ends it on the page it replaced; superseding the command there,
+since Firefox goes on to load it; waiting for a new start to show that, since Firefox can commit the command's document
+under the same identity with none; and remembering only the last load replaced.
+
 A failed BiDi navigation with its `navigate` or `reload` command unanswered ends when Firefox has finished it, not
 at its document request's `network.fetchError`: at its error page's commit under its own identity, at
 `navigationFailed`, or at the command's reply. Firefox still loads the error page after the fetch error, so a
@@ -1167,6 +1176,14 @@ under `privacy.resistFingerprinting` or `privacy.fingerprintingProtection`'s can
 with `InvalidInput` rather than return an altered image. Rejected: refusing a clip that crosses the edge, which the
 other browsers capture; leaving Firefox's smaller image; painting the rest in the page's background color, a guess
 wherever the background is an image or a gradient; and composing the image in Node, which needs a codec.
+
+Chromium reads a negative `x` in a capture's clip, measured from the left end of what the page scrolls to, as no
+position at all, and gives whatever the page is scrolled to, at a scale of 1. No parameter gets around it. So for a clip
+that starts left of the page, Strider captures the background alone, from far above the page, and the part on the page,
+and joins them on a canvas in its isolated world. What lies left of the page, a fixed element's part included, is the
+background color, as Chromium paints past the other edges. A clip wholly there is the background capture, with no
+canvas. Rejected: refusing such a clip, which an element hanging a pixel off the left would meet, and leaving
+Chromium's image, which is wrong with no error.
 
 Rejected: Playwright's clip, which without `fullPage` is measured from the viewport's corner, cut to the viewport, and
 refused when wholly outside it. The same numbers then capture another part of the page after a scroll, and an area out

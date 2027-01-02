@@ -417,6 +417,7 @@ export const commit = (
     origin: snapshot.origin,
     name: snapshot.name,
     reportedBy: snapshot.reportedBy,
+    shownAt: received,
     unreachableUrl: snapshot.unreachableUrl,
     generation: 0,
     readiness: undefined,
