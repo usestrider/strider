@@ -48,6 +48,7 @@ import { tooling } from "./tooling.ts"
 import { toolkit } from "./toolkit.ts"
 import { webauthn } from "./webauthn.ts"
 import { webSocketHandshake } from "./webSocketHandshake.ts"
+import { routeRestore } from "./routeRestore.ts"
 import { webSocketRestore } from "./webSocketRestore.ts"
 
 // This file's Firefox writes the crash reports of a content process it kills, kept when a test fails
@@ -105,6 +106,7 @@ stalledReadProbes("Firefox", backend)
 styleTags("Firefox", backend)
 
 webSocketHandshake("Firefox", backend)
+routeRestore("Firefox", backend)
 webSocketRestore("Firefox", backend)
 bindings("Firefox", backend)
 clientCertificates("Firefox", backend)
