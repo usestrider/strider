@@ -11474,6 +11474,157 @@ describe("CDP click cleanup", () => {
     ).pipe(Effect.scoped))
 })
 
+describe("CDP script calls into a page being left", () => {
+  /** A page with a cross-site iframe and that iframe's worker, each with a realm on a session of its own. */
+  const leaving = Effect.fnUntraced(function*(traversal: boolean, responded = false) {
+    const sent: Array<string> = []
+    const recording = (key: string) =>
+      ({
+        ...session,
+        key: key as Protocol.SessionKey,
+        send: (command: { method: string }) =>
+          Effect.sync(() => {
+            if (command.method === "Runtime.callFunctionOn") sent.push(key)
+            return { result: { type: "undefined" } }
+          })
+      }) as unknown as ProtocolClient.Session
+    const { state, page, target } = yield* withPage()
+    Object.assign(target, { page })
+    const main = state.frames.get("T1")!
+    const show = (frame: State.FrameEntry, loaderId: string) =>
+      Tree.commit(
+        state,
+        frame,
+        { loaderId, url: "about:blank", origin: "null" },
+        () => ({ _tag: "InitialBlank" }),
+        undefined,
+        "test"
+      )
+    show(main, "top")
+    const realmOn = (key: string, kind: State.TargetKind, frame: State.FrameEntry | undefined, by = target) => {
+      const child: State.TargetEntry = {
+        ...target,
+        kind,
+        targetId: key,
+        session: recording(key),
+        page,
+        frame: kind === "iframe" ? frame : undefined,
+        attachedBy: by,
+        scripts: new Map()
+      }
+      if (frame !== undefined && kind === "iframe") frame.owner = child
+      const realm = Tree.addRealm(state, {
+        uniqueId: key,
+        contextId: 1,
+        target: child,
+        frame: kind === "iframe" ? frame : undefined,
+        world: CdpInput.utilityWorld,
+        origin: "null"
+      })
+      if (kind === "iframe") frame!.document!.realms.add(realm)
+      return { target: child, realm }
+    }
+    const child = Tree.addFrame(state, "child", main, target)
+    show(child, "child")
+    const iframe = realmOn("iframe", "iframe", child)
+    const worker = realmOn("worker", "worker", undefined, iframe.target)
+    const url = "https://example.test/next"
+    const navigation = Tree.startNavigation(state, main, "next", url, "crossDocument", false, 0)
+    Object.assign(navigation, { traversal })
+    // Held by the navigation's response before any clear, or without one by the clear of the page's contexts
+    if (responded) {
+      navigation.responded = true
+      page.swapping = true
+    } else {
+      Evaluation.register(Kit.handlers<State.Event>())
+        .apply("Runtime.executionContextsCleared", {}, { state, target, received: 1 })
+    }
+    yield* state.buffer.flush
+    const call = (realm: State.RealmEntry) =>
+      Evaluation.evaluate(state, realm.id, {
+        functionDeclaration: "() => {}",
+        arguments: [],
+        awaitPromise: true,
+        result: "value",
+        userActivation: false
+      }).pipe(Effect.exit, Effect.forkChild)
+    const commit = Effect.suspend(() => {
+      Tree.commit(
+        state,
+        main,
+        { loaderId: "next", url, origin: url },
+        () => ({ _tag: "Navigation", navigation: navigation.id }),
+        navigation,
+        "test"
+      )
+      return state.buffer.flush
+    })
+    return { state, page, main, iframe, worker, navigation, sent, call, commit, realmOn, show }
+  })
+
+  const assertGone = <A, E>(exit: Exit.Exit<A, E>) => {
+    const error = Option.getOrThrow(Exit.findErrorOption(exit)) as Adapter.AdapterError
+    assert.strictEqual(error.reason._tag, "Gone")
+  }
+
+  for (
+    const [when, responded] of [
+      ["the page's contexts are cleared", false],
+      ["the next document has responded", true]
+    ] as const
+  ) {
+    for (const [what, pick] of [["iframe", "iframe"], ["iframe's worker", "worker"]] as const) {
+      it.effect(`holds a call into an ${what} once ${when}, until ${pick === "worker" ? "the worker ends" : "the commit ends it"}`, () =>
+        withProtocolScheduler((drain) =>
+          Effect.gen(function*() {
+            const harness = yield* leaving(!responded, responded)
+            const calling = yield* harness.call(harness[pick].realm)
+            yield* drain
+            assert.isUndefined(calling.pollUnsafe())
+            assert.deepStrictEqual(harness.sent, [])
+            yield* harness.commit
+            // The worker's own end follows the commit
+            if (pick === "worker") {
+              yield* drain
+              assert.isUndefined(calling.pollUnsafe())
+              Tree.removeRealm(harness.state, harness.worker.realm, new Target.RealmDestroyed({}))
+              yield* harness.state.buffer.flush
+            }
+            assertGone(yield* Fiber.join(calling))
+            assert.deepStrictEqual(harness.sent, [])
+          })
+        ).pipe(Effect.scoped))
+    }
+  }
+
+  for (const traversal of [true, false]) {
+    it.effect(`sends a held call when a ${traversal ? "traversal" : "navigation"} ends without a commit`, () =>
+      withProtocolScheduler((drain) =>
+        Effect.gen(function*() {
+          const { state, iframe, navigation, sent, call } = yield* leaving(traversal)
+          const calling = yield* call(iframe.realm)
+          yield* drain
+          assert.deepStrictEqual(sent, [])
+          Tree.endNavigation(state, navigation, { _tag: "Canceled", reason: "beforeunload" }, "test", 2)
+          yield* state.buffer.flush
+          assert.isTrue(Exit.isSuccess(yield* Fiber.join(calling)))
+          assert.deepStrictEqual(sent, ["iframe"])
+        })
+      ).pipe(Effect.scoped))
+  }
+
+  it.effect("sends a call into a frame the incoming document added", () =>
+    Effect.gen(function*() {
+      const { state, page, main, sent, call, realmOn, show } = yield* leaving(true)
+      const added = Tree.attachFrame(state, "added", main, page.target)
+      show(added, "added")
+      const { realm } = realmOn("added", "iframe", added)
+      yield* state.buffer.flush
+      assert.isTrue(Exit.isSuccess(yield* Fiber.join(yield* call(realm))))
+      assert.deepStrictEqual(sent, ["added"])
+    }).pipe(Effect.scoped))
+})
+
 // ── A redirect's headers ──
 
 const origin = "http://127.0.0.1:8000"
@@ -26580,6 +26731,231 @@ describe("CDP frames of a page the back/forward cache restores", () => {
   /** Makes the session lose an event, so that it is synced again from the tree. */
   const resync = (h: Effect.Success<ReturnType<typeof harness>>) =>
     h.emit("Page.frameNavigated", {}).pipe(Effect.andThen(h.settle))
+
+  it.live("ends a held iframe call when its realm ends during a page resync", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        yield* h.attachIframe("child", "T1")
+        yield* h.settle
+        yield* h.emit("Runtime.executionContextCreated", context(7, "child"), "child")
+        yield* h.leaveAndReturn
+        yield* h.settle
+        const realm = h.facts.find((fact) => fact._tag === "RealmAdded")!.realm
+        // Lose an event on the page. Its tree is still outstanding when the iframe clears its own contexts.
+        h.trees.held = true
+        yield* h.emit("Page.frameNavigated", {})
+        const read = yield* h.pendingRead
+        const call = yield* h.adapter.evaluate(realm, {
+          functionDeclaration: "() => 1",
+          arguments: [],
+          awaitPromise: true,
+          result: "value",
+          userActivation: false
+        }).pipe(Effect.exit, Effect.forkChild({ startImmediately: true }))
+        yield* h.settle
+        assert.isUndefined(call.pollUnsafe())
+        yield* h.emit("Runtime.executionContextsCleared", {}, "child")
+        yield* h.settle
+        assert.isTrue(h.facts.some((fact) => fact._tag === "RealmRemoved" && fact.realm === realm))
+        const ended = call.pollUnsafe()
+        yield* h.browser.receive({ id: read, sessionId: "P", result: { frameTree: tree() } })
+        yield* h.settle
+        const error = Option.getOrThrow(Exit.findErrorOption(yield* Fiber.join(call)))
+        assert.strictEqual(error.reason._tag, "Gone")
+        assert.isFalse(h.sent.some((command) => command.method === "Runtime.callFunctionOn"))
+        assert.isDefined(ended, "the call still waits for the page's tree after its realm ended")
+      })
+    ))
+
+  /** An iframe's realm on its own session, and a navigation of the page to another document. */
+  const navigatingFrom = Effect.fnUntraced(function*(h: Effect.Success<ReturnType<typeof harness>>, status = 204) {
+    yield* h.attachIframe("child", "T1")
+    yield* h.settle
+    yield* h.emit("Runtime.executionContextCreated", context(7, "child"), "child")
+    yield* h.settle
+    const realm = h.facts.find((fact) => fact._tag === "RealmAdded")!.realm
+    const url = "https://next.test/"
+    yield* h.emit("Page.frameStartedNavigating", {
+      frameId: "T1",
+      loaderId: "next",
+      url,
+      navigationType: "differentDocument"
+    })
+    const request = (redirected: boolean) =>
+      h.emit("Network.requestWillBeSent", {
+        requestId: "next",
+        loaderId: "next",
+        documentURL: url,
+        frameId: "T1",
+        type: "Document",
+        timestamp: 1,
+        wallTime: 1,
+        initiator: { type: "other" },
+        redirectHasExtraInfo: false,
+        request: { url, method: "GET", headers: {}, initialPriority: "High", referrerPolicy: "no-referrer" },
+        ...(redirected ? { redirectResponse: response(302) } : {})
+      })
+    const response = (status: number) => ({
+      url,
+      status,
+      statusText: "",
+      headers: {},
+      mimeType: "text/html",
+      charset: "",
+      connectionReused: false,
+      connectionId: 1,
+      encodedDataLength: 0,
+      securityState: "secure"
+    })
+    yield* request(false)
+    const call = h.adapter.evaluate(realm, {
+      functionDeclaration: "() => 1",
+      arguments: [],
+      awaitPromise: true,
+      result: "value",
+      userActivation: false
+    }).pipe(Effect.forkChild({ startImmediately: true }))
+    const sent = () => h.sent.some((command) => command.method === "Runtime.callFunctionOn")
+    const respond = h.emit("Network.responseReceived", {
+      requestId: "next",
+      loaderId: "next",
+      frameId: "T1",
+      type: "Document",
+      timestamp: 2,
+      hasExtraInfo: false,
+      response: response(status)
+    })
+    const fail = h.emit("Network.loadingFailed", {
+      requestId: "next",
+      type: "Document",
+      timestamp: 3,
+      errorText: "net::ERR_ABORTED",
+      canceled: status === 200
+    })
+    return { call, sent, request, respond, fail }
+  })
+
+  it.live("holds an iframe call from the next document's response until the navigation ends without a commit", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const { call, sent, respond, fail } = yield* navigatingFrom(h)
+        yield* respond
+        yield* h.settle
+        yield* call
+        yield* h.settle
+        assert.isFalse(sent())
+        yield* fail
+        yield* h.emit("Page.frameStoppedLoading", { frameId: "T1" })
+        yield* h.settle
+        assert.isTrue(sent())
+      })
+    ))
+
+  it.live("releases an iframe call after resync loses the end of a 204 navigation", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const { call, sent, respond } = yield* navigatingFrom(h)
+        yield* respond
+        yield* h.settle
+        yield* call
+        yield* h.settle
+        assert.isFalse(sent())
+        // Lose the 204's loadingFailed. The page still shows its original document when the tree is read.
+        h.trees.held = true
+        yield* h.emit("Network.loadingFailed", {})
+        yield* h.answerTree
+        yield* h.emit("Page.frameStoppedLoading", { frameId: "T1" })
+        yield* h.settle
+        assert.isTrue(sent())
+      })
+    ))
+
+  it.live("sends an iframe call after a download when its announcement was lost", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const { call, sent, respond, fail } = yield* navigatingFrom(h, 200)
+        yield* respond
+        yield* fail
+        yield* h.emit("Page.frameStoppedLoading", { frameId: "T1" })
+        // Chromium reports the download on the browser session after the page has stopped loading.
+        yield* h.settle
+        yield* h.browser.receive({ method: "Browser.downloadWillBegin", params: {} })
+        yield* h.settle
+        yield* call
+        yield* h.settle
+        assert.isTrue(sent())
+      })
+    ))
+
+  it.live("sends an iframe call once another navigation has replaced the one that had a response", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const { call, sent, respond } = yield* navigatingFrom(h, 200)
+        yield* respond
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "T1",
+          loaderId: "second",
+          url: "https://second.test/",
+          navigationType: "differentDocument"
+        })
+        yield* h.settle
+        yield* call
+        yield* h.settle
+        assert.isTrue(sent())
+      })
+    ))
+
+  for (const answered of ["no response", "only a redirect"] as const) {
+    it.live(`sends an iframe call while the page's navigation has had ${answered}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          const { call, sent, request } = yield* navigatingFrom(h)
+          if (answered === "only a redirect") yield* request(true)
+          yield* h.settle
+          yield* call
+          yield* h.settle
+          assert.isTrue(sent())
+        })
+      ))
+  }
+
+  for (const leaving of [false, true]) {
+    const during = leaving ? "with a navigation in flight and events queued" : "with no clear received"
+    it.live(`sends an iframe call during a page resync ${during}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          yield* h.attachIframe("child", "T1")
+          yield* h.settle
+          yield* h.emit("Runtime.executionContextCreated", context(7, "child"), "child")
+          yield* h.settle
+          const realm = h.facts.find((fact) => fact._tag === "RealmAdded")!.realm
+          if (leaving) {
+            yield* h.emit("Page.frameStartedNavigating", {
+              frameId: "T1",
+              loaderId: "next",
+              url: "https://next.test/",
+              navigationType: "differentDocument"
+            })
+            yield* h.settle
+          }
+          h.trees.held = true
+          yield* h.emit("Page.frameNavigated", {})
+          const read = yield* h.pendingRead
+          // Held behind the resync
+          if (leaving) yield* h.emit("Page.lifecycleEvent", { frameId: "T1", loaderId: "next", name: "init" })
+          yield* h.adapter.evaluate(realm, {
+            functionDeclaration: "() => 1",
+            arguments: [],
+            awaitPromise: true,
+            result: "value",
+            userActivation: false
+          }).pipe(Effect.forkChild({ startImmediately: true }))
+          yield* h.settle
+          assert.isTrue(h.sent.some((command) => command.method === "Runtime.callFunctionOn"))
+          yield* h.browser.receive({ id: read, sessionId: "P", result: { frameTree: tree() } })
+        })
+      ))
+  }
 
   it.live("folds the page's events after a resync during a traversal", () =>
     run((h) =>
