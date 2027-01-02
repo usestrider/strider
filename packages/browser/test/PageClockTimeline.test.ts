@@ -13,6 +13,7 @@ import * as Deadline from "../src/Deadline.ts"
 import type * as Adapter from "../src/internal/adapter.ts"
 import * as BrowserClock from "../src/internal/browserClock.ts"
 import * as Clock from "../src/internal/clock.ts"
+import type * as Model from "../src/internal/model.ts"
 import type * as Runtime from "../src/internal/runtime.ts"
 
 /** A timeline over no pages, on an adapter whose declarations take a turn of the scheduler to register. */
@@ -42,6 +43,7 @@ const timeline = (holdSecond: Effect.Effect<void> = Effect.void) => {
       {
         runtime,
         scope: { _tag: "Browser" } as unknown as Adapter.DeclarationScope,
+        context: {} as Model.ContextEntry,
         pages: () => [],
         name: "Page.clock",
         conflicting: () => Option.none()

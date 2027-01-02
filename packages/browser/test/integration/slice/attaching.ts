@@ -255,8 +255,7 @@ export const attaching = (
           window.ask = () => new Promise((resolve) => {
             worker.onmessage = (event) => resolve(event.data)
             worker.postMessage(0)
-          })
-          ask()</script>`
+          })</script>`
         // Firefox runs no clock in workers
         const workers = name !== "Firefox"
 
@@ -264,19 +263,22 @@ export const attaching = (
          * Installs a clock on a page while an earlier document of it is cached, and restores that one: the year it and
          * its worker are in.
          */
-        const restoredYears = Effect.fnUntraced(function*(tab: Page.Page, again: Effect.Effect<unknown, unknown>) {
-          const { origin } = yield* site
-          yield* tab.goto(fixtureUrl(origin, workerPage), { waitUntil: "load" })
-          yield* tab.goto(fixtureUrl(origin, "<h1>Next</h1>"), { waitUntil: "load" })
-          yield* tab.clock.install({ mode: "fixed", at: "2000-01-01T00:00:00Z" }, { workers })
-          yield* again
-          assert.strictEqual(Option.getOrThrow(yield* tab.back())._tag, "Restored")
-          const year = yield* tab.evaluateInMainWorld(() => new Date().getUTCFullYear())
-          const inWorker = workers
-            ? yield* tab.evaluateInMainWorld(() => (Reflect.get(window, "ask") as () => Promise<number>)())
-            : year
-          return [year, inWorker]
-        })
+        const restoredYears = Effect.fnUntraced(
+          function*(tab: Page.Page, again: Effect.Effect<unknown, unknown, Scope.Scope>) {
+            const { origin } = yield* site
+            yield* tab.goto(fixtureUrl(origin, workerPage), { waitUntil: "load" })
+            const ask = tab.evaluateInMainWorld(() => (Reflect.get(window, "ask") as () => Promise<number>)())
+            // The worker runs before its page is cached: Chromium can leave one that was still starting unanswering
+            yield* ask
+            yield* tab.goto(fixtureUrl(origin, "<h1>Next</h1>"), { waitUntil: "load" })
+            yield* tab.clock.install({ mode: "fixed", at: "2000-01-01T00:00:00Z" }, { workers })
+            yield* again
+            assert.strictEqual(Option.getOrThrow(yield* tab.back())._tag, "Restored")
+            const year = yield* tab.evaluateInMainWorld(() => new Date().getUTCFullYear())
+            const inWorker = workers ? yield* ask : year
+            return [year, inWorker]
+          }
+        )
 
         // Each in a browser of its own, since control of the default context outlasts the case that took it
         it.effect(

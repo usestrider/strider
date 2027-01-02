@@ -109,6 +109,7 @@ const setup = () => {
   const clock = Clock.make({
     runtime,
     scope: { _tag: "Browser" },
+    context: {} as Model.ContextEntry,
     pages: () => [page],
     name: "clock",
     conflicting: Option.none
