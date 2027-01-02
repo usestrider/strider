@@ -278,6 +278,7 @@ const attached = (
   switch (kind) {
     case "page": {
       const context = contextFor(state, info.browserContextId)
+      state.openTabs.set(key, context)
       const target = newTarget(state, kind, info, session, undefined, undefined)
       const reserved = state.reservedIds.get(info.targetId)
       state.reservedIds.delete(info.targetId)
@@ -2805,8 +2806,11 @@ export const register = (handlers: Kit.Handlers<Event>) =>
       const size = askedSize(params.windowFeatures)
       if (size !== undefined) (target.page.windowOpens ??= []).push(size)
     })
-    // The session's own end, delivered by `ended`, carries everything
-    .on(Target.detachedFromTarget, () => {})
+    // The session's own end, delivered by `ended`, carries everything. A tab's own session can have ended before, as
+    // on a crash: this says the tab is gone
+    .on(Target.detachedFromTarget, (params, { state }) => {
+      state.openTabs.delete(params.sessionId as string as Protocol.SessionKey)
+    })
     // Discovery names what the browser already has before the reply to `Target.setDiscoverTargets`. A worker's
     // `parentFrameId` is the frame that started it, which may be no target, so its `parentId` comes first
     .on(Target.targetCreated, ({ targetInfo }, { state }) => {

@@ -34,6 +34,7 @@ import * as Operation from "../operation.ts"
 import * as ProtocolClient from "../protocolClient.ts"
 import * as Video from "../video.ts"
 import * as VideoOptions from "../videoOptions.ts"
+import { attachSide } from "./declare.ts"
 import * as Evaluation from "./evaluation.ts"
 import * as LeftOfPage from "./leftOfPage.ts"
 import {
@@ -247,6 +248,64 @@ const sendHolding = Effect.fnUntraced(function*<A>(
   return settled
 })
 
+/**
+ * Chromium copies a capture's image only once a frame it asks for has been presented
+ * (`RenderWidgetHostImpl::GetSnapshotFromBrowser`), and a tab behind another presents none, so the capture of a still
+ * page can be left unanswered until something else redraws it. A screencast has Chromium take a hidden page's frames,
+ * so a page whose context has another tab, a crashed one too, is captured while one runs, a pixel in size. It runs on
+ * a second session: on the page's own, Chromium would refuse it beside a screencast of the caller's, and stopping it
+ * would stop theirs. It can go once Chromium's default capture no longer waits for presentation.
+ *
+ * Starts the screencast, where the page needs one, and returns what stops it. Both commands are written and not
+ * awaited, since an open dialog can hold their replies: the capture's own reply decides its result.
+ */
+const holdFrames = Effect.fnUntraced(function*(
+  state: State,
+  page: PageEntry,
+  restore: <X, E, Y>(effect: Effect.Effect<X, E, Y>) => Effect.Effect<X, E, Y>
+) {
+  const target = page.target
+  // Chromium's tabs, not the pages Strider can drive: a crashed tab stays in front of this one until it is closed
+  const shared = [...state.openTabs].some(([session, context]) =>
+    session !== target.session.key && context === page.context
+  )
+  // A connection already tearing down runs no more fibers
+  const closed = () => state.cleanupScope.state._tag === "Closed"
+  if (!shared || closed()) return Effect.void
+  let attaching = target.captureSession
+  if (attaching === undefined) {
+    // The connection's fiber attaches, so a caller that stops waiting leaves the session for the next capture
+    const attached = target.captureSession = Deferred.makeUnsafe<ProtocolClient.Session | undefined>()
+    state.buffer.start(
+      attachSide(state, target).pipe(
+        Effect.flatMap((session) => Deferred.succeed(attached, session)),
+        Effect.ignore,
+        Effect.ensuring(Deferred.succeed(attached, undefined))
+      )
+    )
+    attaching = attached
+  }
+  const side = yield* restore(Deferred.await(attaching))
+  if (side === undefined) {
+    target.captureSession = undefined
+    return Effect.void
+  }
+  const write = <M extends string, P>(command: Protocol.Command<M, P, void>) =>
+    Effect.suspend(() => {
+      if (closed()) return Effect.void
+      const written = Deferred.makeUnsafe<void>()
+      state.buffer.start(
+        side.sendOrdered([command], () => Deferred.doneUnsafe(written, Exit.void)).pipe(
+          Effect.ignore,
+          Effect.ensuring(Deferred.done(written, Exit.void))
+        )
+      )
+      return Deferred.await(written)
+    })
+  yield* write(Page.startScreencast({ format: "jpeg", quality: 1, maxWidth: 1, maxHeight: 1 }))
+  return write(Page.stopScreencast())
+})
+
 export const screenshot = Effect.fnUntraced(
   function*(state: State, id: L1Target.NavigableId, options: Adapter.ScreenshotOptions) {
     const page = yield* pageOf(state, id)
@@ -273,6 +332,7 @@ export const screenshot = Effect.fnUntraced(
     // leave a replaced document's capture unanswered and captures the replacement with it outstanding.
     const lock = page.captureLock ??= Semaphore.makeUnsafe(1)
     let overridden = false
+    let stopHolding: Effect.Effect<void> = Effect.void
     const reset = Effect.suspend(() =>
       overridden ? Emulation.setDefaultBackgroundColorOverride({}).pipe(on, Effect.ignore) : Effect.void
     )
@@ -280,12 +340,17 @@ export const screenshot = Effect.fnUntraced(
       Effect.gen(function*() {
         yield* restore(lock.take(1))
         let released = false
-        // Done once the background is reset and the permit released, whoever released it
+        // Done once the screencast is stopped, the background reset and the permit released, whoever released it
         const freed = yield* Deferred.make<void>()
         const release = Effect.suspend(() => {
           if (released) return Effect.void
           released = true
-          return reset.pipe(Effect.andThen(lock.release(1)), Effect.ensuring(Deferred.done(freed, Exit.void)))
+          // Stopped before the next capture can start its own, which Chromium would refuse
+          return stopHolding.pipe(
+            Effect.andThen(reset),
+            Effect.andThen(lock.release(1)),
+            Effect.ensuring(Deferred.done(freed, Exit.void))
+          )
         }).pipe(Operation.detached)
         let registration: CaptureGuard | undefined
         const unregister = Effect.sync(() => {
@@ -409,6 +474,7 @@ export const screenshot = Effect.fnUntraced(
             }
             return fitsViewport
           }))
+          stopHolding = yield* holdFrames(state, page, restore)
           // Registered before the command is written, so a replacement between the two isn't missed
           const replaced = yield* Deferred.make<void>()
           yield* state.control.run(Effect.sync(() => {

@@ -455,6 +455,11 @@ export interface TargetEntry {
    */
   bodyMirror?: ProtocolClient.Session | undefined
   /**
+   * A second session to a page, done once attached, or with `undefined` where the attach failed: what captures of it
+   * behind another page run their screencast on (`holdFrames` in `capture.ts`).
+   */
+  captureSession?: Deferred.Deferred<ProtocolClient.Session | undefined> | undefined
+  /**
    * The body mirror's attach, done once it has been attached and its `Network.enable` written, or the attach failed.
    * Release waits on it, so a mirror whose declaring fiber was interrupted is still detached.
    */
@@ -1757,6 +1762,12 @@ export interface State extends Kit.Ending {
    * crashed session's end took out of `targetsById`.
    */
   readonly crashedTargets: Map<string, PageEntry>
+  /**
+   * The context of each tab Chromium has, by the page's own session, from its attach until Chromium reports that session
+   * detached. It outlasts the page where Strider ends that first, as for a crashed renderer, whose tab stays in its
+   * window, in front of the tabs behind it, until it is closed.
+   */
+  readonly openTabs: Map<Protocol.SessionKey, ContextEntry>
   readonly frames: Map<string, FrameEntry>
   readonly navigables: Map<L1Target.NavigableId, FrameEntry>
   readonly documents: Map<L1Target.DocumentId, DocumentEntry>
@@ -2035,6 +2046,7 @@ export const make = (options: {
     pages: new Map(),
     endedPages: new Map(),
     crashedTargets: new Map(),
+    openTabs: new Map(),
     frames: new Map(),
     navigables: new Map(),
     documents: new Map(),

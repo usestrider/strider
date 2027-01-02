@@ -10317,6 +10317,56 @@ describe("CDP popup attachment", () => {
       }).pipe(Effect.scoped)
     ))
 
+  it.effect("counts a crashed tab until Chromium detaches it when capturing the page behind it", () =>
+    withProtocolScheduler((drain) =>
+      Effect.gen(function*() {
+        const { adapter, attach, browser, commands, withheld } = yield* popupHarness("attached", {})
+        const behind = yield* attach("S1", "T1", false)
+        yield* attach("S2", "T2", false)
+        yield* browser.receive({ method: "Inspector.targetCrashed", sessionId: "S2", params: {} })
+        yield* drain
+        for (const method of ["Target.attachToTarget", "Page.getLayoutMetrics", "Page.captureScreenshot"]) {
+          withheld.add(method)
+        }
+        const capture = Effect.gen(function*() {
+          const from = commands.length
+          const sent = (method: string) => commands.slice(from).find((command) => command.method === method)
+          const pending = yield* Effect.forkScoped(adapter.screenshot(behind, {
+            format: "png",
+            quality: Option.none(),
+            clip: Option.none(),
+            fullPage: false,
+            scale: "device",
+            clipScale: 1,
+            omitBackground: false
+          }))
+          yield* drain
+          yield* replyMetrics(browser, sent("Page.getLayoutMetrics")!)
+          yield* drain
+          const attaching = sent("Target.attachToTarget")
+          if (attaching !== undefined) {
+            yield* browser.receive({
+              method: "Target.attachedToTarget",
+              params: {
+                sessionId: "side",
+                targetInfo: { targetId: "T1", type: "page", title: "", url: "", attached: true },
+                waitingForDebugger: false
+              }
+            })
+            yield* browser.receive({ id: attaching.id, result: { sessionId: "side" } })
+            yield* drain
+          }
+          yield* replyCapture(browser, sent("Page.captureScreenshot")!)
+          yield* Fiber.join(pending)
+          return commands.slice(from).map((command) => command.method)
+        })
+        assert.include(yield* capture, "Page.startScreencast")
+        yield* browser.receive({ method: "Target.detachedFromTarget", params: { sessionId: "S2", targetId: "T2" } })
+        yield* drain
+        assert.notInclude(yield* capture, "Page.startScreencast")
+      }).pipe(Effect.scoped)
+    ))
+
   it.effect("keeps the context's viewport for a tab in the opener's own window after a matching blocked open", () =>
     Effect.gen(function*() {
       const { adapter, attach, browser, viewports } = yield* popupHarness("launched", {

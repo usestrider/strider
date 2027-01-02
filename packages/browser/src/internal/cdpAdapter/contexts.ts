@@ -368,6 +368,9 @@ export const removeUserContext = Effect.fnUntraced(function*(state: State, id: U
       for (const [targetId, page] of state.crashedTargets) {
         if (page.context === context) state.crashedTargets.delete(targetId)
       }
+      for (const [session, tab] of state.openTabs) {
+        if (tab === context) state.openTabs.delete(session)
+      }
       state.contexts.delete(id)
       state.contextsByCdp.delete(browserContextId)
       yield* state.buffer.run(() => state.buffer.emit({ _tag: "UserContextRemoved", context: id }))

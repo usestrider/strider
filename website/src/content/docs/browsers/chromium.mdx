@@ -103,7 +103,7 @@ create and close than windows. A popup's opener keeps rendering behind it, so ac
 Pages can tell focus is emulated, so a test of real focus or visibility makes its context with `focus: "system"`.
 Chromium renders nothing for a page behind another in its window, so under system focus each page Strider opens gets
 its own window. A popup, though, still goes in front of its opener, which stops rendering, and actions on the opener
-time out. Call [`activate`](/docs/api/browser/Page#Page.activate) on the opener before going back to it:
+time out, though a screenshot of it is still taken. Call [`activate`](/docs/api/browser/Page#Page.activate) on the opener before going back to it:
 
 ```ts
 import { Browser, Expect, Popup } from "@usestrider/browser"
