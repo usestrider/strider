@@ -894,16 +894,13 @@ That document's `load` alone doesn't prove it, since Firefox can commit and load
 page is then asked whether a start is coming, and asked twice, since a reload first asks Firefox's parent process
 about session history.
 
-A command's start taken by its URL alone is a guess, since Firefox's events can be read after the command was sent
-though they happened before it. Where Strider launched the browser, a start stamped no earlier than the command was
-written is the command's, and its commit ends the command. An earlier stamp, or a browser connected to, whose clock
-may differ, leaves the guess: the command's reply, or a second start at that URL, which Firefox makes only for a
-command, settles it, and the outcome of a commit waits until then. The stamp only skips that wait, so a clock that
-steps back costs time, not a wrong page. The committed document is reported at once and keeps the command's id as its
-creator. Rejected: waiting for the reply on every command, which on Linux adds about 40 ms to each `goto` and
-`reload`; holding the commit itself, which the events after it depend on; giving the guessed load an id of its own,
-which would leave the usual, correct match's document created by another navigation; and waiting before a command is
-sent.
+A load that started before a command was written is never that command's, by Firefox's stamp on its start: events can
+be read after the command was sent though they happened before it. Only a launched browser's clock is this machine's,
+so a connected one's is bounded by the smallest receipt time minus stamp seen, and a reply naming a load with an
+identity of its own ends the command as that load does, so a clock that misleads costs time, not a wrong page.
+Rejected: taking the first start at the URL and moving the command later, by when the earlier load's requests and
+outcome are already recorded as the command's; and waiting for the reply on every command, which on Linux adds about
+40 ms to each `goto` and `reload`.
 
 Rejected: telling a waiting command's start by its URL alone; reading every commit with no
 start as an earlier load's, since a command whose identity does commit with none would wait out its deadline; reading
