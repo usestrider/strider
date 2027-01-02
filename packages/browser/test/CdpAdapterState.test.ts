@@ -27159,6 +27159,41 @@ describe("CDP frames of a page the back/forward cache restores", () => {
         ))
     }
 
+    it.live("doesn't warn on forward about the previous site's pagehide worker", () =>
+      timed((h, pass) =>
+        Effect.gen(function*() {
+          // Chromium can commit the next site before the old page's pagehide starts a slow-loading worker.
+          // Both documents have the same target and frame ids. Only the first page creates a worker.
+          const next = "https://other.test/"
+          const frame = frameInfo("T1", "L2", next)
+          yield* h.emit("Page.frameStartedNavigating", {
+            frameId: "T1",
+            loaderId: "L2",
+            url: next,
+            navigationType: "differentDocument"
+          })
+          yield* h.emit("Page.frameNavigated", { frame, type: "Navigation" })
+          const worker = { ...info, title: "", url: "", parentId: "T1" }
+          yield* h.announce(worker)
+          yield* restorePage(h)
+          h.trees.current = { frame }
+          yield* h.emit("Page.frameStartedNavigating", {
+            frameId: "T1",
+            loaderId: "forward",
+            url: next,
+            navigationType: "historyDifferentDocument"
+          })
+          yield* h.emit("Runtime.executionContextsCleared", {})
+          const forward = context(3, "T1")
+          forward.context.origin = new URL(next).origin
+          yield* h.emit("Runtime.executionContextCreated", forward)
+          yield* h.emit("Page.frameNavigated", { frame, type: "BackForwardCacheRestore" })
+          yield* pass(5_000)
+          assert.deepStrictEqual(h.ended().slice(-2), ["Restored", "Restored"])
+          assert.deepStrictEqual(h.warnings, [])
+        })
+      ))
+
     it.live("is warned about once, however often its page is restored", () =>
       timed((h, pass) =>
         Effect.gen(function*() {
