@@ -712,6 +712,11 @@ export interface DocumentEntry {
   readonly frame: FrameEntry
   /** The session that last committed the document here, or adopted it from its frame tree. */
   reportedBy: TargetEntry | undefined
+  /**
+   * When the commit, or the frame tree that showed the document, was received. A resync's tree is read ahead of what
+   * was held while it was outstanding, which can have been received before it and be about an earlier document.
+   */
+  shownAt: number | undefined
   loaderId: string | undefined
   url: string
   /** The origin and the frame's name as the document committed. A page can rename its window with no event. */
@@ -1686,7 +1691,8 @@ export interface State extends Kit.Ending {
   readonly targetsById: Map<string, TargetEntry>
   /**
    * The page loader and parent target of each direct dedicated worker, until Chromium destroys the target. The loader
-   * is unknown for one found running that has yet to show it belongs to the current document (`placeWorker`).
+   * is unknown for one found running, and for one whose attach was received before the document the page shows when
+   * it is handled, until it shows which document it belongs to (`placeWorker`).
    */
   readonly workerOwners: Map<
     Target.TargetID,

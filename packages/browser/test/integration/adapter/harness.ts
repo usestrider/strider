@@ -142,6 +142,11 @@ const routes: Record<string, Route> = {
     response.writeHead(200, { "content-type": "text/javascript; charset=utf-8" })
     response.end(new URL(request.url ?? "/", "http://site").searchParams.get("js") ?? "")
   },
+  // A script that takes 300 ms to arrive, which holds the load of a page that runs it
+  "/slow.js": (_request, response) => {
+    response.writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" })
+    setTimeout(() => response.end(), 300).unref()
+  },
   // An error page: a commit with a status of 404
   "/missing": (_request, response) => html(response, `<title>missing</title><p>No such page</p>`, 404),
   // An error status with an empty body, the `status` parameter's

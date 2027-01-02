@@ -1969,7 +1969,7 @@ export interface Page extends ReadonlyPage {
    * and one removed no longer does. Restored by a history traversal of Strider's, it catches up before that returns,
    * though the traversal can return first while a dialog is open or as the page is left again. After the page calls
    * `history.back()`, Chromium catches up soon after the restore, and on Firefox and stock WebKit the routes apply
-   * from the start, except in Firefox's iframes (below).
+   * from the start, except for what Firefox's iframes request in `pageshow` (below).
    *
    * **Gotchas**
    *
@@ -2007,8 +2007,7 @@ export interface Page extends ReadonlyPage {
    * open, the page has caught up.
    *
    * On Firefox, a restored page's iframes can miss the page's routes, kept or added: what they request in `pageshow`
-   * goes to the network, and after the page calls `history.back()`, so does what they request later. A route on the
-   * context takes these requests.
+   * goes to the network. A route on the context takes these requests.
    *
    * A request sent from a `pagehide` handler, such as an analytics beacon, can go past the routes. In every browser
    * they miss the ones sent as the page closes. On Chromium, such requests from a cross-site iframe can bypass routes
@@ -2072,10 +2071,10 @@ export interface Page extends ReadonlyPage {
    * A page restored from the back/forward cache catches up: a route added while it was cached takes its new sockets,
    * and one removed no longer does. Restored by a history traversal of Strider's, it catches up before that returns,
    * though the traversal can return first while a dialog is open, and the page catches up once the dialog is handled.
-   * After a restore the page starts itself, such as by `history.back()`, it happens soon after, except on Firefox and
-   * WebKit, where such a restore goes unnoticed and the page doesn't catch up. The restored page's own `pageshow` runs
-   * first, so a route added meanwhile doesn't take a socket it opens there. A socket still waiting for a handler is
-   * offered again, and one already decided fails, with `error` and `close` 1006.
+   * After a restore the page starts itself, such as by `history.back()`, it happens soon after, except on WebKit, where
+   * such a restore goes unnoticed and the page doesn't catch up. The restored page's own `pageshow` runs first, so a
+   * route added meanwhile doesn't take a socket it opens there. A socket still waiting for a handler is offered again,
+   * and one already decided fails, with `error` and `close` 1006.
    *
    * **Gotchas**
    *
@@ -2122,9 +2121,9 @@ export interface Page extends ReadonlyPage {
    * sockets, and one removed no longer does. Restored by a history traversal of Strider's, it catches up before that
    * returns, though the traversal can return first while a dialog is open, and the page catches up once the dialog is
    * handled. After a restore the page starts itself, such as by `history.back()`, it happens soon after, except on
-   * Firefox and WebKit, where such a restore goes unnoticed and the page doesn't catch up. Sockets open as the page was
-   * left are reported no further. The restored page's own `pageshow` runs first: an observation added meanwhile misses
-   * a socket it opens there, and so does a kept one on Firefox.
+   * WebKit, where such a restore goes unnoticed and the page doesn't catch up. Sockets open as the page was left are
+   * reported no further. The restored page's own `pageshow` runs first: an observation added meanwhile misses a socket
+   * it opens there, and so does a kept one on Firefox.
    *
    * **Gotchas**
    *
@@ -2223,17 +2222,16 @@ export interface Page extends ReadonlyPage {
    * A page restored from the back/forward cache catches up: a binding added while it was cached appears in it, and one
    * removed meanwhile is deleted. `page.back()` and `page.forward()` return once that is done, though they can return
    * before it while a dialog is open. After a restore the page starts itself, such as by `history.back()`, it happens
-   * soon after, except on Firefox and WebKit, where such a restore goes unnoticed and the page doesn't catch up. The
-   * restored page's own `pageshow` runs first, so a binding added meanwhile isn't there yet.
+   * soon after, except on WebKit, where such a restore goes unnoticed and the page doesn't catch up. The restored
+   * page's own `pageshow` runs first, so a binding added meanwhile isn't there yet.
    *
    * **Gotchas**
    *
-   * A call reaches the handler even if its document goes away right after, as one made just before the page
-   * navigates or its iframe is removed does. There is then no document to answer, so its promise doesn't settle. A
-   * document kept in the back/forward cache gets the answer once its page is restored, whether the handler answered
-   * before or after, except after a restore that goes unnoticed (above). Answers are kept for up to 64 departed
-   * documents of a binding. Some
-   * calls made from a `pagehide` handler are still lost, as the browser doesn't deliver them:
+   * A call reaches the handler even if its document goes away right after, as one made just before the page navigates
+   * or its iframe is removed does. There is then no document to answer, so its promise doesn't settle. A document kept
+   * in the back/forward cache gets the answer once its page is restored, whether the handler answered before or after,
+   * except after a restore that goes unnoticed (above). Answers are kept for up to 64 departed documents of a binding.
+   * Some calls made from a `pagehide` handler are still lost, as the browser doesn't deliver them:
    *
    * - when the page closes, all of them on Firefox and WebKit, and those of its iframes on Chromium
    * - when the page navigates, all of them on Chromium

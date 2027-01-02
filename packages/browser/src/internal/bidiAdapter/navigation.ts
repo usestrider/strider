@@ -497,8 +497,33 @@ const askPage = (state: State, navigable: NavigableEntry) =>
     Effect.tap(() => Effect.suspend(() => state.root().drainObserved))
   )
 
-/** Ends an interrupted navigation now: superseded by the one that started after it, or else failed. */
-const endInterrupted = (state: State, navigation: NavigationEntry, evidence: string) =>
+/**
+ * Whether the tab can be leaving its document, once a new main realm waits. Firefox gives a window a new realm and
+ * keeps its document only while the tab is in its first `about:blank`, as after a download: there the document is left
+ * only once its main realm has ended. Any other tab's new realm is another document's, though the old realm's end can
+ * be reported after the new one has answered, so it isn't waited for. A tab connected to elsewhere than at
+ * `about:blank` has a history that wasn't seen.
+ */
+const mainLeft = (navigable: NavigableEntry) =>
+  navigable.past.size > 0 || navigable.document?.url.split("#")[0] !== "about:blank" ||
+  !Array.from(navigable.document.realms).some((each) => each.world._tag === "Main" && !each.ended)
+
+/**
+ * Ends an interrupted navigation: superseded by the one that started after it, or else failed. A restore the page
+ * started may be what overtook it, and the page answers an evaluation before the restored realm says so, so a restore
+ * check under way for the navigation is waited for first (`watchForRestore`), whether or not the old main realm has
+ * been reported ended. In the first `about:blank`, with its main realm alive, nothing is waited for: a window given a
+ * new realm, as after a download, keeps its document (`mainLeft`).
+ */
+const endInterrupted = (state: State, navigation: NavigationEntry, evidence: string): void => {
+  const { navigable } = navigation
+  const restoring = navigable.restoring
+  if (
+    restoring?.navigation === navigation.id && mainLeft(navigable) &&
+    restoring.afterAnswer?.(() => {
+      if (!navigable.removed && !navigation.ended) endInterrupted(state, navigation, evidence)
+    }) === true
+  ) return
   endNavigation(
     state,
     navigation,
@@ -507,6 +532,7 @@ const endInterrupted = (state: State, navigation: NavigationEntry, evidence: str
       : { _tag: "Failed", error: navigation.interrupted?.error ?? "navigation failed", errorDocument: Option.none() },
     evidence
   )
+}
 
 /**
  * Ends a navigation whose document request Firefox dropped, once no command of its own is unanswered: nothing more
@@ -852,6 +878,10 @@ const started = (
     supersedeUnstarted(state, navigable, expected, navigation.id, "bidi:browsingContext.navigationStarted")
   }
   navigation.starts.set(params.navigation, params.timestamp)
+  // A traversal command watches its own
+  if (navigable.page === navigable && !closes && !navigation.traversal) {
+    watchForRestore(state, navigable, navigation.id)
+  }
   if (early !== undefined) {
     early.request.navigation = navigation
     navigation.documentHop = early.request.hop
@@ -1239,11 +1269,194 @@ const pending = (navigable: NavigableEntry, id: PageNavigation.Id) =>
   [...navigable.commandNavigations.values()].some((expected) => expected.id === id) ||
   [...navigable.navigations.values()].some((navigation) => navigation.id === id && !navigation.ended)
 
+type Restoration = NonNullable<NavigableEntry["restoring"]>
+
+type AddFrames = (held: ReadonlyArray<HeldEvent>, ended: ReadonlySet<string>) => void
+
+/**
+ * Commits the document a navigation restored from the back/forward cache, which `realm` says is at `url`, and ends the
+ * navigation as `Restored`. Runs in `restoreWithFrames`, which gives `addFrames`.
+ */
+const commitRestored = (
+  state: State,
+  navigable: NavigableEntry,
+  restoration: Restoration,
+  entry: NavigationEntry,
+  realm: RealmEntry,
+  url: string,
+  evidence: string,
+  addFrames: AddFrames,
+  /** What was held, where the caller had to take it before this. */
+  taken?: Array<HeldEvent>,
+  /** Waiting realms the window no longer lists (`commit`). */
+  stale?: ReadonlySet<RealmEntry>
+) => {
+  // A restored page that has changed its URL already, as the held history updates show, is looked for at the one the
+  // traversal was announced at first: the new one may be another document's
+  const from = ((taken ?? restoration.held).length === 0
+    ? undefined
+    : navigable.started.get(entry.url) ?? navigable.past.get(entry.url)) ?? navigable.past.get(url)
+  // Taken before the commit, which ends the restoration
+  const held = taken ?? restoration.held.splice(0)
+  const document = commit(
+    state,
+    navigable,
+    url,
+    realm.origin,
+    from === undefined
+      ? { _tag: "Navigation", navigation: entry.id }
+      : { _tag: "Restored", navigation: entry.id, from: from.id },
+    entry.bidi,
+    evidence,
+    true,
+    stale
+  )
+  // The restored document has had every URL the one it restores had: a traversal within it may return to one
+  for (const past of from?.urls ?? []) document.urls.add(past)
+  // It had loaded before it was cached, and Firefox reports none of that again. A later `document.open()` is told
+  // by a readiness event on a document already complete.
+  document.interactive = true
+  document.complete = true
+  addFrames(held, restoration.destroyed)
+  endNavigation(state, entry, { _tag: "Restored", document: document.id }, evidence)
+}
+
+/** The value of a string in a script's result. */
+const stringOf = (value: Script.RemoteValue | undefined) => value?.type === "string" ? value.value : undefined
+
+/**
+ * Watches a cross-document navigation the page's own frame started for being a restore from the back/forward cache,
+ * which the page does with `history.back()` and the like. Firefox reports a start and a new main realm, and no commit.
+ * So does a new page, until its commit, which comes before the new realm answers. What answers with a complete
+ * document and no commit was restored, where the tab can be leaving its document (`mainLeft`). It is asked in Strider's
+ * world: Firefox records promise stacks from a realm's first evaluation, so one in the page's own world would change
+ * what a loading page sees. The `about:blank` Firefox shows
+ * for a moment before many new pages answers so too, as does a new `about:blank` before its commit: one counts as
+ * restored only where the navigation was announced at it, after the page left an earlier document, and it is older than
+ * the navigation.
+ */
+const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNavigation.Id) => {
+  const released = Deferred.makeUnsafe<void>()
+  const evidence = "bidi:script.realmCreated answered with a complete document and no commit"
+  const inFlight = () =>
+    [...navigable.navigations.values()].find((entry) => entry.id === restoration.navigation && !entry.ended)
+  const valid = (realm: RealmEntry) =>
+    navigable.restoring === restoration && !navigable.removed && !realm.ended &&
+    navigable.pendingRealms.includes(realm) && inFlight() !== undefined
+  const ask = Effect.fnUntraced(function*(realm: RealmEntry) {
+    if (!valid(realm)) return
+    // Addressed to the context: Firefox 158 fails to find the realm by its id while its window is still coming
+    const result = yield* sendInRealm(
+      state,
+      realm,
+      Script.evaluate({
+        // The time the document was made is its own: a page clock replaces only the page's world's
+        expression: "[location.href, document.readyState, performance.timeOrigin]",
+        target: {
+          context: navigable.bidi as BrowsingContext.BrowsingContext,
+          sandbox: WorldNames.wire(state.worlds, "__strider_utility__")
+        },
+        awaitPromise: false
+      }),
+      () => valid(realm)
+    ).pipe(Effect.orElseSucceed(() => undefined))
+    if (result?.type !== "success" || result.result.type !== "array") return
+    const [href, readyState, timeOrigin] = result.result.value ?? []
+    const url = stringOf(href)
+    if (url === undefined || stringOf(readyState) !== "complete") return
+    // A new `about:blank`'s time can read a few milliseconds before the start, and a restored one's much more
+    const origin = timeOrigin?.type === "number" ? Number(timeOrigin.value) : undefined
+    // Strider's world doesn't name the main realm beside it, and Firefox can replace one it announced without
+    // reporting its end, as while a restored page's dialog is open: the window's realms, listed after the answer,
+    // are to hold both. One already waiting as they are asked for, and not among them, is an id the window had before
+    const waiting = [...navigable.pendingRealms]
+    const listed = yield* state.send(
+      Script.getRealms({ context: navigable.bidi as BrowsingContext.BrowsingContext })
+    ).pipe(Effect.orElseSucceed(() => undefined))
+    const live = new Set(listed?.realms.map((each) => each.realm))
+    if (!live.has(realm.bidi) || !live.has(result.realm)) return
+    const stale = new Set(waiting.filter((each) => !live.has(each.bidi)))
+    /** A main realm announced since, which the list is too old to judge: its own check is to commit. */
+    const newer = (each: RealmEntry) =>
+      each.world._tag === "Main" && !each.ended && !live.has(each.bidi) && !stale.has(each)
+    const restored = () => {
+      const entry = inFlight()
+      // Strider's world in the waiting window is what answered, rather than in the one being left
+      const answering = state.realms.get(result.realm)
+      if (answering === undefined || !navigable.pendingRealms.includes(answering)) return undefined
+      // A window given a new realm, as after a download, keeps its old one
+      if (!valid(realm) || entry === undefined || !mainLeft(navigable)) return undefined
+      if (navigable.pendingRealms.some(newer)) return undefined
+      if (url !== "about:blank") return entry
+      const older = navigable.past.size > 0 && origin !== undefined && origin < Math.min(...entry.starts.values()) - 50
+      return older && Kit.normalize(entry.url) === url ? entry : undefined
+    }
+    // The reply bypasses the fold worker: a commit received before it is folded first
+    yield* state.root().drainObserved
+    // In the first `about:blank`, the old realm's end is what tells a restore apart
+    yield* state.buffer.waitFor(() => !valid(realm) || mainLeft(navigable) ? true : undefined)
+    let found = false
+    yield* state.buffer.run(() => {
+      found = restored() !== undefined
+    })
+    if (!found) return
+    yield* restoreWithFrames(state, navigable, (addFrames) => {
+      let entry = restored()
+      if (entry === undefined) return
+      // Taken before the navigation it overtook ends
+      const held = restoration.held.splice(0)
+      // One going somewhere else: the page's traversal overtook it, and Firefox announces no start of its own
+      if (entry.fromCommand || entry.documentHop !== undefined) {
+        const traversal = state.ids.navigation()
+        restoration.navigation = traversal
+        entry = startNavigation(state, navigable, `restored:${traversal}`, url, "traversal", false, {
+          id: traversal,
+          initiatedAs: "traversal"
+        }, true)
+      }
+      commitRestored(state, navigable, restoration, entry, realm, url, evidence, addFrames, held, stale)
+    })
+  })
+  let asking = 0
+  const waiting: Array<() => void> = []
+  const answered = Effect.suspend(() => {
+    if (--asking > 0 || waiting.length === 0) return Effect.void
+    return state.buffer.run(() => {
+      for (const then of waiting.splice(0)) then()
+    })
+  })
+  const restoration: Restoration = {
+    navigation: id,
+    byPage: true,
+    held: [],
+    created: new Set(),
+    destroyed: new Set(),
+    release: () => {
+      RestoredEvents.release(state, restoration.held)
+      const workers = OwnerlessWorkers.heldFor(state, navigable)
+      if (workers.length > 0) state.buffer.later(OwnerlessWorkers.settle(state, navigable, workers))
+      Deferred.doneUnsafe(released, Effect.void)
+    },
+    // A page with an open dialog never answers, so the question goes with the record
+    arrived: (realm) => {
+      asking++
+      state.buffer.later(Effect.raceFirst(ask(realm), Deferred.await(released)).pipe(Effect.ensuring(answered)))
+    },
+    afterAnswer: (then) => {
+      if (asking === 0) return false
+      waiting.push(then)
+      return true
+    }
+  }
+  navigable.restoring = restoration
+}
+
 export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.NavigableId, delta: number) {
   const navigable = yield* navigableById(state, id)
   // An unannounced realm cannot distinguish overlapping traversals. Invalidated commands remain
   // in traversalCommands until their replies, so a third command cannot silently regain ownership.
-  const overlapping = navigable.restoring !== undefined || navigable.traversalCommands.size > 0
+  const overlapping = (navigable.restoring !== undefined && navigable.restoring.byPage !== true) ||
+    navigable.traversalCommands.size > 0
   const ambiguous = navigable.restorationAmbiguous || overlapping
   cancelRestoration(navigable)
   yield* settleCache(state, navigable)
@@ -1261,36 +1474,9 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
     entry: NavigationEntry,
     realm: RealmEntry,
     url: string,
-    addFrames: (held: ReadonlyArray<HeldEvent>, ended: ReadonlySet<string>) => void
-  ) => {
-    // A restored page that has changed its URL already, as the held history updates show, is looked for at the one the
-    // traversal was announced at first: the new one may be another document's
-    const from = (restoration.held.length === 0
-      ? undefined
-      : navigable.started.get(entry.url) ?? navigable.past.get(entry.url)) ?? navigable.past.get(url)
-    // Taken before the commit, which ends the restoration
-    const held = restoration.held.splice(0)
-    const document = commit(
-      state,
-      navigable,
-      url,
-      realm.origin,
-      from === undefined
-        ? { _tag: "Navigation", navigation: entry.id }
-        : { _tag: "Restored", navigation: entry.id, from: from.id },
-      entry.bidi,
-      evidence,
-      true
-    )
-    // The restored document has had every URL the one it restores had: a traversal within it may return to one
-    for (const past of from?.urls ?? []) document.urls.add(past)
-    // It had loaded before it was cached, and Firefox reports none of that again. A later `document.open()` is told
-    // by a readiness event on a document already complete.
-    document.interactive = true
-    document.complete = true
-    addFrames(held, restoration.destroyed)
-    endNavigation(state, entry, { _tag: "Restored", document: document.id }, evidence)
-  }
+    evidence: string,
+    addFrames: AddFrames
+  ) => commitRestored(state, navigable, restoration, entry, realm, url, evidence, addFrames)
   const pendingRealm = () => navigable.pendingRealms.find((pending) => !pending.ended && pending.world._tag === "Main")
   // History updates that may be the traversal's or the page's own, until something shows which
   const unclaimed: Array<HistoryUpdate> = []
@@ -1383,7 +1569,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       if (!valid(realm)) return
       const announced = [...navigable.navigations.values()].find((pending) => pending.id === navigation)
       if (announced !== undefined) {
-        if (!announced.ended) restore(announced, realm, href, addFrames)
+        if (!announced.ended) restore(announced, realm, href, evidence, addFrames)
         return
       }
       const index = navigable.expected.list.findIndex((expected) => expected.id === navigation)
@@ -1391,7 +1577,7 @@ export const traverse = Effect.fnUntraced(function*(state: State, id: L1Target.N
       disown()
       const [taken] = navigable.expected.list.splice(index, 1)
       const started = startNavigation(state, navigable, `restored:${navigation}`, href, "traversal", false, taken)
-      restore(started, realm, href, addFrames)
+      restore(started, realm, href, evidence, addFrames)
     })
   })
   // Install before sending: newer commands and events can invalidate this record while the reply

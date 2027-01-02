@@ -28,7 +28,7 @@ import * as Protocol from "../../../src/protocol/Protocol.ts"
 import { site } from "../adapter/harness.ts"
 import { fullySupports, supports } from "./capabilities.ts"
 import { framed } from "./framed.ts"
-import { leaveFromPage } from "./leaveFromPage.ts"
+import { backFromPage, leaveFromPage } from "./leaveFromPage.ts"
 import * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
@@ -964,7 +964,7 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             yield* Deferred.await(answered)
             // Each failure has found no document to reject
             yield* Deferred.await(reported).pipe(Effect.timeout("5 seconds"))
-            assert.strictEqual(Option.getOrThrow(yield* page.back())._tag, "Restored")
+            yield* backFromPage(page)
             yield* Deferred.succeed(after, undefined)
             const got = yield* inEach(() =>
               Promise.all(
@@ -1093,8 +1093,8 @@ export const bindings = (name: string, backend: Layer.Layer<Browser.Browser, unk
             yield* leaveFromPage(page, fixtureUrl(origin, "other"))
             yield* first.remove
             yield* context.exposeBinding("combine", numbers, ([a, b]) => Effect.succeed(a * b))
-            // A restore the page starts itself. Firefox 158 reports none that Strider can follow.
-            if (name === "Chromium") {
+            // A restore the page starts itself. Stock WebKit reports none that Strider can follow.
+            if (name !== "WebKit") {
               const restored = yield* PageNavigation.next(page, { url: "**" })
               yield* page.evaluateInMainWorld(() => history.back())
               assert.strictEqual((yield* restored)._tag, "Restored")
