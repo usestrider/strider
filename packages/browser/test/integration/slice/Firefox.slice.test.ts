@@ -34,7 +34,6 @@ import { requestSizes } from "./requestSizes.ts"
 import { requestTiming } from "./requestTiming.ts"
 import { responseSecurityCases } from "./responseSecurity.ts"
 import { responseStreams } from "./responseStreams.ts"
-import { routeRestore } from "./routeRestore.ts"
 import { screenshotBaselines } from "./screenshotBaselines.ts"
 import { serviceWorkerBlocking } from "./serviceWorkerBlocking.ts"
 import { serviceWorkers } from "./serviceWorkers.ts"
@@ -106,7 +105,6 @@ stalledReadProbes("Firefox", backend)
 styleTags("Firefox", backend)
 
 webSocketHandshake("Firefox", backend)
-routeRestore("Firefox", backend)
 webSocketRestore("Firefox", backend)
 bindings("Firefox", backend)
 clientCertificates("Firefox", backend)

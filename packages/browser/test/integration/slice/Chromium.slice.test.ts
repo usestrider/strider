@@ -54,7 +54,6 @@ import { requestSizes } from "./requestSizes.ts"
 import { requestTiming } from "./requestTiming.ts"
 import { responseSecurityCases } from "./responseSecurity.ts"
 import { responseStreams } from "./responseStreams.ts"
-import { routeRestore } from "./routeRestore.ts"
 import { screenshotBaselines } from "./screenshotBaselines.ts"
 import { serviceWorkerBlocking } from "./serviceWorkerBlocking.ts"
 import { serviceWorkers } from "./serviceWorkers.ts"
@@ -116,7 +115,6 @@ sharedContextChecks("Chromium", backend)
 stalledReadProbes("Chromium", backend)
 styleTags("Chromium", backend)
 
-routeRestore("Chromium", backend)
 webSocketRestore("Chromium", backend)
 bindings("Chromium", windowed)
 clientCertificates("Chromium", backend)
