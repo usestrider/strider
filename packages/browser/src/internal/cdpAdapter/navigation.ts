@@ -741,8 +741,8 @@ export const traverse = Effect.fnUntraced(function*(
 })
 
 /**
- * Waits until a restored document's frames and workers are listed, or until the document is left, its page ends, or a
- * dialog is open, which holds back the browser's answer.
+ * Waits until a restored document's frames and workers are listed and the page's interception is sent again, or until
+ * the document is left, its page ends, or a dialog is open, which holds back the browser's answer.
  */
 export const restored = (state: State, id: L1Target.DocumentId): Effect.Effect<void> =>
   Effect.suspend(() => {

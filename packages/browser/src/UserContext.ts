@@ -377,11 +377,11 @@ export interface UserContext extends ObservedUserContext {
    * the route is registered, and Strider tests each. A string pattern can pause fewer, though it can still pause some
    * it doesn't match, such as every URL under a `URLPattern` string's fixed start.
    *
-   * A page restored from the back/forward cache catches up: a route added while it was cached takes its requests, and
-   * one removed no longer does. Restored by a history traversal of Strider's, it catches up before that returns, though
-   * the traversal can return first while a dialog is open or as the page is left again. After a restore the page starts
-   * itself, such as by `history.back()`, Chromium catches up soon after, and on Firefox and stock WebKit the routes
-   * apply from the start.
+   * A page restored from the back/forward cache catches up: a route added while it was cached takes its requests,
+   * and one removed no longer does. Restored by a history traversal of Strider's, it catches up before that returns,
+   * though the traversal can return first while a dialog is open or as the page is left again. After the page calls
+   * `history.back()`, Chromium catches up soon after the restore, and on Firefox and stock WebKit the routes apply
+   * from the start.
    *
    * **Gotchas**
    *
@@ -413,9 +413,10 @@ export interface UserContext extends ObservedUserContext {
    * whose pattern matches the URL of a `<link rel=preload>` stops the preload from loading at all, and no
    * request, response, or failure is reported for it.
    *
-   * On Chromium, a restored page's own `pageshow` runs before it catches up: a request made there by the page or a
-   * same-site iframe can miss a route added meanwhile, unless the page has had some route in force ever since it was
-   * left.
+   * On Chromium, a page restored from the back/forward cache runs before it catches up: a request the page or a
+   * same-site iframe starts by then, as in `pageshow` or a timer soon after, can miss a route added meanwhile,
+   * unless the page has had some route in force ever since it was left. Once `page.back()` returns with no dialog
+   * open, the page has caught up.
    *
    * A request sent from a `pagehide` handler, such as an analytics beacon, can go past the routes. In every browser
    * they miss the ones sent as the page closes. On Chromium, such requests from a cross-site iframe can bypass routes

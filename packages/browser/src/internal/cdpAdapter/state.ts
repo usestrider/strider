@@ -706,7 +706,7 @@ export interface FrameEntry extends Kit.NavigableNode<FrameEntry> {
 }
 
 export interface DocumentEntry {
-  /** Set on a restored document, and done once its frames and workers are listed. */
+  /** Set on a restored document, and done once its frames and workers are listed and interception is sent again. */
   restored?: Deferred.Deferred<void> | undefined
   readonly id: L1Target.DocumentId
   readonly frame: FrameEntry

@@ -8,11 +8,13 @@
  * because its route's scope closed falls
  * through to the routes below instead, with nothing logged. A fulfilled response is an `HttpServerResponse`, and a change to a request is a function
  * of `HttpClientRequest`. The page's routes are asked before its context's, the most recent first.
- * A route is in force for requests that start after its declaration returns. On Chromium, a request already
- * underway without response interception may miss a later response route. Existing response pauses select
- * the current routes by precedence. On Chromium, a route added while a dialog is open, on a page with no route
- * yet, can miss the request the page's script starts as that dialog returns, such as a `fetch` right after
- * `alert`; requests that start later are routed.
+ * A route is in force for requests that start after its declaration returns. On Chromium, a request already underway
+ * without response interception may miss a later response route. Existing response pauses select the current routes
+ * by precedence. On Chromium, a route added while a dialog is open, on a page with no route yet, can miss the
+ * request the page's script starts as that dialog returns, such as a `fetch` right after `alert`; requests that
+ * start later are routed. On Chromium, a page restored from the back/forward cache can miss a route added while it
+ * was cached in the requests it starts before it catches up, as in `pageshow`, unless it has had some route in force
+ * ever since it was left.
  *
  * On Chromium, when an iframe from another site navigates to a `srcdoc`, `blob:`, or `about:blank` document of the
  * page's own site, the requests that document makes as it starts can miss the route; later ones are routed.
