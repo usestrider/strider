@@ -98,6 +98,9 @@ const harness = Effect.fnUntraced(
             ]
           })
           break
+        case "Target.getBrowserContexts":
+          yield* reply({ browserContextIds: ["context"] })
+          break
         case "Target.attachToTarget": {
           const target = String(command.params?.targetId)
           if (target === "sibling" && sibling === "closing") {
@@ -210,6 +213,47 @@ describe("CDP claim discovery", () => {
       })
       assert.strictEqual(yield* Fiber.join(result), h.id)
       assert.isTrue(h.published.has(h.id), "the page fact must reach L1 before lookup returns")
+    })))
+
+  it.live("returns a page only once the model has it, behind a held fact", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const h = yield* harness()
+      const fill = h.buffer.hold()
+      yield* h.buffer.run(() =>
+        h.buffer.emit({
+          _tag: "PageAdded",
+          page: h.id,
+          context: h.state.ids.userContext(),
+          kind: "tab",
+          origin: { _tag: "Created" },
+          url: Url.Url.make("https://same.example/")
+        })
+      )
+      const result = yield* h.claims.findPage({ browser: "browser", context: "context", tab: "subject" }).pipe(
+        Effect.forkChild
+      )
+      assert.isTrue(Option.isNone(yield* Fiber.await(result).pipe(Effect.timeoutOption("200 millis"))))
+      yield* h.buffer.run(() => fill(() => {}))
+      assert.strictEqual(yield* Fiber.join(result), h.id)
+      assert.isTrue(h.published.has(h.id))
+    })))
+
+  it.live("returns a context only once the model has it, behind a held fact", () =>
+    Effect.scoped(Effect.gen(function*() {
+      const h = yield* harness()
+      const id = h.state.ids.userContext()
+      const context = { id, isDefault: false }
+      Object.assign(h.state, {
+        defaultContext: id,
+        contexts: new Map([[id, context]]),
+        contextsByCdp: new Map([["context", context]])
+      })
+      const fill = h.buffer.hold()
+      yield* h.buffer.run(() => h.buffer.emit({ _tag: "UserContextAdded", context: id, isDefault: false }))
+      const result = yield* h.claims.findContext("context").pipe(Effect.forkChild)
+      assert.isTrue(Option.isNone(yield* Fiber.await(result).pipe(Effect.timeoutOption("200 millis"))))
+      yield* h.buffer.run(() => fill(() => {}))
+      assert.strictEqual(yield* Fiber.join(result), id)
     })))
 
   for (const sibling of ["closing", "empty"] as const) {
