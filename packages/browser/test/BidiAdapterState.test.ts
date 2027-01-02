@@ -21932,6 +21932,7 @@ const navigatedByPage = Effect.fnUntraced(function*(
   const listed = new Set(["S2"])
   /** The realm of Strider's world that answers, and what it says of its document. */
   const world2 = { realm: "S2", answer, origin, answered }
+  const traversed = yield* Deferred.make<void>()
   const listAnswered = yield* Deferred.make<void>()
   if (!holdsList) yield* Deferred.succeed(listAnswered, undefined)
   const asked: Array<string> = []
@@ -21942,6 +21943,10 @@ const navigatedByPage = Effect.fnUntraced(function*(
         // Listed as it is asked, however long the answer takes
         const realms = Array.from(listed, (realm) => ({ realm }))
         return Effect.as(Deferred.await(listAnswered), { realms })
+      }
+      if (command.method === "browsingContext.traverseHistory") return Effect.as(Deferred.await(traversed), {})
+      if (command.params.expression === "location.href") {
+        return Effect.succeed({ type: "success", realm: "R2", result: { type: "string", value: world2.answer[0] } })
       }
       if (command.method !== "script.evaluate") return Effect.never
       asked.push(command.method)
@@ -22017,6 +22022,7 @@ const navigatedByPage = Effect.fnUntraced(function*(
       event("network.fetchError", { ...documentRequest(id, url), errorText: "NS_BINDING_ABORTED" }),
     listed,
     world2,
+    traversed,
     answerList: Effect.andThen(Deferred.succeed(listAnswered, undefined), settle),
     realmCreated: (realm: string) =>
       Effect.andThen(
@@ -22168,6 +22174,28 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
       assert.strictEqual(world.page.document!.url, "http://first.example/")
       const before = world.outcomes().length
       yield* restore(world, "N3", "about:blank", 700, 205)
+      assert.deepStrictEqual(world.outcomes().slice(before), ["Restored"])
+    }))
+
+  it.effect("restores an about:blank after going back from a still loading page with no traversal start", () =>
+    Effect.gen(function*() {
+      const middle = "http://example.test/b"
+      const world = yield* navigatedByPage([middle, "complete"], 377)
+      yield* load(world, "N0", "about:blank", 332)
+      yield* load(world, "N1", middle, 377)
+      yield* world.start("N2", "http://example.test/slow", 585)
+      yield* world.commit("N2", "http://example.test/slow", 599)
+      // Leaving a streaming HTML response, Firefox 158 restores the middle page without navigationStarted.
+      const back = yield* Effect.forkChild(Navigation.traverse(world.state, world.page.id, -1))
+      yield* world.settle
+      yield* world.realmCreated("R2")
+      yield* Deferred.succeed(world.traversed, undefined)
+      yield* Fiber.join(back)
+      yield* world.settle
+      assert.strictEqual(world.page.document!.url, middle)
+      assert.strictEqual(world.outcomes().at(-1), "Restored")
+      const before = world.outcomes().length
+      yield* restore(world, "N3", "about:blank", 886, 332)
       assert.deepStrictEqual(world.outcomes().slice(before), ["Restored"])
     }))
 
