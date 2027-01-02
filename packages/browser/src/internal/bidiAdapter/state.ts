@@ -96,11 +96,19 @@ export interface NavigableEntry extends Kit.NavigableNode<NavigableEntry> {
    */
   readonly pendingRealms: Array<RealmEntry>
   /**
-   * The traversal eligible to observe a restoration, from command issuance until its own navigation ends or it is
-   * cancelled.
+   * The navigation eligible to observe a restoration, until it ends or the record is cancelled: a traversal command's,
+   * from its issuance, or a cross-document navigation the page's own frame started any other way (`byPage`).
    */
   restoring: {
-    readonly navigation: PageNavigation.Id
+    /** Of a page's own navigation, changed to the traversal's where the restore supersedes that navigation. */
+    navigation: PageNavigation.Id
+    /** Gives way to commands, and leaves nothing ambiguous as it ends: no traversal of Strider's is to be heard from. */
+    readonly byPage?: boolean | undefined
+    /**
+     * While a new realm is being asked whether its document was restored, keeps `then` to run after the answer, and
+     * returns true.
+     */
+    readonly afterAnswer?: ((then: () => void) => boolean) | undefined
     readonly arrived: (realm: RealmEntry) => void
     /** A successful traversal claims a held history update only if it was received before this reply. */
     readonly sameDocumentThrough?: number | undefined

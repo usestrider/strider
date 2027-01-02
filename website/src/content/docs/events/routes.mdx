@@ -70,14 +70,14 @@ const asTestAccount = Effect.fn("asTestAccount")(function*(page: Page.Page) {
   registered then: one added while it was cached takes its requests, and one removed no longer does. Restored by
   `page.back()` or `page.forward()`, it has caught up before the call returns, though the call can return first while
   a dialog is open or as the page is left again. After the page calls `history.back()`, Chromium catches up soon
-  after the restore, and on Firefox and stock WebKit the routes apply from the start, except in Firefox's iframes.
+  after the restore, and on Firefox and stock WebKit the routes apply from the start, except for what Firefox's
+  iframes request in `pageshow`.
 - On Chromium, a page restored from the back/forward cache runs before it catches up: a request the page or a
   same-site iframe starts by then, as in `pageshow` or a timer soon after, can miss a route added meanwhile, unless
   the page has had some route in force ever since it was left. Once `page.back()` returns with no dialog open, the
   page has caught up.
 - On Firefox, a restored page's iframes can miss the page's routes, kept or added: what they request in `pageshow`
-  goes to the network, and after the page calls `history.back()`, so does what they request later. A route on the
-  context (`page.context.route`) takes these requests.
+  goes to the network. A route on the context (`page.context.route`) takes these requests.
 - A handler runs in the request phase, before the request is sent, unless given a `phase`.
 - A fulfilled response can have any status from 100 to 599, an informational one such as 100 included. The page
   reads its `statusText`, or without one the status's standard phrase (`Unprocessable Content` for 422), or

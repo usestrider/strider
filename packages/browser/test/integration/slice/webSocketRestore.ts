@@ -8,20 +8,24 @@ import * as Option from "effect/Option"
 import * as Stream from "effect/Stream"
 import { site } from "../adapter/harness.ts"
 import { framed } from "./framed.ts"
-import { leaveFromPage } from "./leaveFromPage.ts"
+import { backFromPage, leaveFromPage } from "./leaveFromPage.ts"
 import * as SharedContext from "./sharedContext.ts"
 import { newPage } from "./sharedContext.ts"
 
 const fixtureUrl = (origin: string, html: string) => `${origin}/fixture?html=${encodeURIComponent(html)}`
 const consent = { implementation: "script", timing: "bestEffort" } as const
 
-/** Opens a socket at `path`, sends `ping`, and gives the first thing heard. */
+/**
+ * Opens a socket at `path`, sends `ping`, and gives the first thing heard, once the socket has closed. A routed socket
+ * still closing as its page is left can keep Chromium from restoring the page.
+ */
 const ask = (path: string) =>
   new Promise<string>((resolve) => {
     const socket = new WebSocket(`ws://${location.host}${path}`)
     socket.onopen = () => socket.send("ping")
-    socket.onmessage = (event) => (resolve(`got ${event.data}`), socket.close())
-    socket.onclose = (event) => resolve(`closed ${event.code}`)
+    let heard: string | undefined
+    socket.onmessage = (event) => (heard = `got ${event.data}`, socket.close())
+    socket.onclose = (event) => resolve(heard ?? `closed ${event.code}`)
     setTimeout(resolve, 2000, "no answer")
   })
 
@@ -170,7 +174,7 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
           yield* removed.remove
           yield* dropped.remove
           yield* page.route("**/added", fulfilling("added"))
-          yield* page.routeWebSocket("**/ws-added", answering("added"), consent)
+          const added = yield* page.routeWebSocket("**/ws-added", answering("added"), consent)
           yield* back(page)
           for (const [path, expected] of [["/added", "added, added"], ["/removed", "server, server"]]) {
             assert.deepStrictEqual(yield* inEach(askHttp, path!), [expected, expected, expected], path)
@@ -185,6 +189,21 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
             const got = yield* inEach(ask, path!)
             assert.deepStrictEqual(got, [expected, expected, expected], path)
           }
+          // Again, restored by the page's own `history.back()`
+          yield* leaveFromPage(page, fixtureUrl(origin, "other"))
+          yield* added.remove
+          yield* page.routeWebSocket("**/ws-later", answering("later"), consent)
+          yield* page.route("**/later", fulfilling("later"))
+          yield* backFromPage(page)
+          for (const [path, expected] of [["/ws-added", "got ping"], ["/ws-later", "got later"]]) {
+            const got = yield* inEach(ask, path!)
+            assert.deepStrictEqual(got, [expected, expected, expected], path)
+          }
+          // Chromium's HTTP routes catch up only some time after the restore
+          if (name === "Firefox") {
+            const expected = "later, later"
+            assert.deepStrictEqual(yield* inEach(askHttp, "/later"), [expected, expected, expected])
+          }
         }).pipe(Effect.scoped))
 
       for (const when of ["kept", "added"] as const) {
@@ -197,7 +216,7 @@ export const webSocketRestore = (name: string, backend: Layer.Layer<Browser.Brow
             if (when === "kept") yield* observe
             yield* leaveFromPage(page, fixtureUrl(origin, "other"))
             if (when === "added") yield* observe
-            yield* back(page)
+            yield* (when === "added" ? backFromPage(page) : back(page))
             const reports = yield* Effect.forEach(["top", "same", "cross"], (each) => reportOf(page, `/ws-${each}`))
             // Each document asks at a path of its own: an iframe's text, and `top` for the page, which has none
             yield* inEach(() =>
