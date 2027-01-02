@@ -26,6 +26,22 @@ const backend = Chromium.layer({ executablePath: chromium.executable }).pipe(Lay
 describe("Chromium capture behind another page", () => {
   layer(backend, { excludeTestServices: true })((it) => {
     it.effect(
+      "captures a page behind a tab whose renderer has crashed",
+      () =>
+        Effect.gen(function*() {
+          const context = yield* Browser.newContext()
+          const page = yield* context.newPage
+          yield* page.setContent("<p>Hello</p>")
+          const front = yield* context.newPage
+          yield* front.goto("chrome://crash").pipe(Effect.ignore, Effect.forkScoped)
+          assert.strictEqual((yield* front.closed.pipe(Deadline.within("5 seconds")))._tag, "PageCrashed")
+          yield* settle
+          for (let i = 0; i < 2; i++) yield* page.screenshot().pipe(Deadline.within("5 seconds"))
+        }),
+      timeout
+    )
+
+    it.effect(
       "captures a viewport, a full page and an element of a page behind another",
       () =>
         Effect.gen(function*() {
