@@ -9640,6 +9640,11 @@ describe("BidiAdapter state", () => {
     readonly again?: "unstarted" | "started"
     /** Firefox sends the same hop again after an authentication challenge */
     readonly retryAuth?: boolean
+    /**
+     * The command's request is challenged, and a route's intercept has Strider asked. Either the old page commits
+     * before the answer, which sends credentials, or the challenge is declined and its 401 page commits
+     */
+    readonly challenged?: "waiting" | "declined"
     /** The page before either load reports its load late, under the last command's identity */
     readonly delayedLoad?: boolean
     /** The last command's start is stamped before the commit preceding it, so it is dropped as too old */
@@ -9680,6 +9685,7 @@ describe("BidiAdapter state", () => {
     let commands = loadOf === "page" ? 1 : 0
     const { facts, page, state } = yield* withPage({
       "script.evaluate": { type: "success", realm: "R2", result: { type: "number", value: 0 } },
+      "network.continueWithAuth": {},
       [options.method]: Effect.suspend(() => {
         const call = commands++
         return Effect.andThen(
@@ -9689,9 +9695,9 @@ describe("BidiAdapter state", () => {
         )
       })
     })
-    const handlers = Evaluation.register(
+    const handlers = Obligations.register(Evaluation.register(
       Contexts.register(Network.register(Navigation.register(Kit.handlers<State.Event>())))
-    )
+    ))
     const event = (method: string, params: unknown) => handlers.apply(method, params, { state })
     const info = (navigation: string, millis: number, eventUrl: string) => ({
       context: "C1",
@@ -9820,6 +9826,39 @@ describe("BidiAdapter state", () => {
         event("network.beforeRequestSent", request("M", "second", 529, url))
         assert.isUndefined(state.requests.get("second")!.challenge)
       }
+      if (options.challenged !== undefined) {
+        state.intercepts.set("auth" as Adapter.RegistrationId, {
+          registration: "auth" as Adapter.RegistrationId,
+          bidi: "I" as Network.Intercept,
+          scope: { _tag: "Browser" },
+          globs: [],
+          phases: ["auth"]
+        })
+        const challenge = {
+          ...response,
+          status: 401,
+          statusText: "Unauthorized",
+          headers: [{ name: "WWW-Authenticate", value: sent("Basic realm=\"r\"") }],
+          authChallenges: [{ scheme: "Basic", realm: "r" }]
+        }
+        const second = request("M", "second", 529, url)
+        event("network.responseStarted", { ...second, response: challenge })
+        event("network.authRequired", { ...second, isBlocked: true, intercepts: ["I"], response: challenge })
+        if (options.challenged === "declined") {
+          const pause = Array.from(state.obligations.values()).find((open) => open._tag === "PausedRequest")!
+          yield* Obligations.resolve(state, pause.id, { _tag: "CancelAuth" })
+          event("browsingContext.navigationCommitted", info("M", 530, url))
+          if (options.reply !== "first") yield* reply
+          yield* state.buffer.flush
+          assert.deepStrictEqual(outcomes(reserved), [{
+            _tag: "Committed",
+            document: page.document!.id,
+            response: Option.some(state.requests.get("second")!.hop)
+          }])
+          assert.strictEqual(createdBy(page.document!.id), reserved)
+          return
+        }
+      }
       if (options.redirects === true) {
         const moved = { ...response, status: 302, headers: [{ name: "location", value: sent(options.stale) }] }
         event("network.responseStarted", { ...request("M", "second", 529, url), response: moved })
@@ -9836,6 +9875,7 @@ describe("BidiAdapter state", () => {
         event("browsingContext.load", info("M", 471, options.from!))
         assert.isFalse(page.document!.complete)
       }
+      if (options.challenged === "waiting") event("network.beforeRequestSent", request("M", "second", 531, url))
       if (options.requestAfter === true) requested()
       event("browsingContext.domContentLoaded", info("M", 527, options.stale))
       if (options.mislabels === "restarted") event("browsingContext.load", info("M", 527, options.stale))
@@ -10263,6 +10303,26 @@ describe("BidiAdapter state", () => {
 
   it.effect("waits for the third goto when the first page commits after two replacements", () =>
     interrupting({ ...gotos, again: "started", mislabels: "twice", reply: "between" }))
+
+  const sameUrl = { ...gotos, interrupted: arrived, stale: arrived } as const
+
+  it.effect("waits for the authenticated response when the replaced page commits before the challenge is answered", () =>
+    interrupting({ ...sameUrl, challenged: "waiting", mislabels: "twice", reply: "between" }))
+
+  it.effect("commits a goto on its own 401 page once the challenge is declined", () =>
+    interrupting({ ...sameUrl, challenged: "declined", mislabels: "twice", reply: "between" }))
+
+  it.effect("ignores a load stamped before the failed load after its error page commits", () =>
+    interrupting({
+      ...errorPages,
+      from: "http://previous.example/",
+      delayedLoad: true,
+      mislabels: "twice",
+      reply: "between"
+    }))
+
+  it.effect("records the first page as the first load's when two replacements leave the third goto unstarted", () =>
+    interrupting({ ...gotos, again: "started", drops: "unstarted", reply: "between" }))
 
   // The page's load A is replaced by goto B, and A's page commits under B. Then C replaces B as B's response arrives,
   // and B's page commits under C before C's response
