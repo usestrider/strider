@@ -6304,18 +6304,12 @@ register(function (self, n) {
                   [99, 99, none]
                 ])
                 check(yield* clip(1000, 1000, 20, 10), 20, 10, [[0, 0, none], [19, 9, none]])
-                // Chromium gives another part of the page where a clip starts left of it, so only the sizes are compared
                 const left = yield* clip(-50, 10, 100, 10)
                 const hanging = yield* page.screenshot({ area: { element: page.locator("#hanging") }, scale })
-                check(left, 100, 10, name === "Chromium" ? [] : [[49, 5, none], [50, 5, green]])
-                // WebKit draws what the page puts left of its origin, which Firefox can't capture
+                check(left, 100, 10, [[49, 5, none], [50, 5, green]])
+                // WebKit draws what the page puts left of its origin, which Chromium and Firefox can't capture
                 const offPage = name === "WebKit" ? blue : none
-                check(
-                  hanging,
-                  60,
-                  20,
-                  name === "Chromium" ? [] : [[29, 10, offPage], [30, 10, blue], [59, 10, blue]]
-                )
+                check(hanging, 60, 20, [[29, 10, offPage], [30, 10, blue], [59, 10, blue]])
               }))
             }
           }),
@@ -6347,6 +6341,141 @@ register(function (self, n) {
             ])
           }))
         }), timeout)
+
+      // Chromium drops a clip's position where it starts left of the page, so Strider draws such an image itself
+      if (name === "Chromium") {
+        it.effect(
+          "captures what is on the page of a clip or element that starts left of it",
+          () =>
+            Effect.gen(function*() {
+              const { origin } = yield* site
+              const yellow = [255, 255, 0, 255]
+              const blue = [0, 0, 255, 255]
+              const style = `<style>html { scrollbar-width: none; background: rgb(255,255,0) } body { margin: 0 }
+                #l { position: absolute; top: 700px; height: 20px; background: rgb(0,0,255) }
+                /* Fixed above the page, where no image may show it */
+                #f { position: fixed; left: -9999px; top: -9999px; width: 20000px; height: 9999px; background: lime }
+                </style><div id="f"></div><div style="height: 2000px"></div>`
+              const fixture = fixtureUrl(
+                origin,
+                `<!DOCTYPE html>${style}<div id="l" style="left: -30px; width: 60px"></div>`
+              )
+              /** One row of an image: `strip` pixels of the background left of the page, the box after them. */
+              const check = (image: Uint8Array, width: number, height: number, strip: number, label: string) => {
+                assert.deepStrictEqual(pngSize(image), { width, height }, label)
+                assert.deepStrictEqual(
+                  pngRegion(image, { x: 0, y: height / 2, width, height: 1 }),
+                  Array.from({ length: width }, (_, x) => x < strip ? yellow : blue),
+                  label
+                )
+              }
+              const open = (emulation: NonNullable<UserContext.Options["emulation"]>) =>
+                Effect.flatMap(Browser.newContext({ emulation }), (context) => context.newPage)
+              const viewport = { width: 500, height: 500, deviceScaleFactor: 1, mobile: false }
+              const area = cssRect({ x: -30, y: 700, width: 60, height: 20 })
+
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* open({ viewport })
+                const scrollPage = (x: number, y: number) =>
+                  page.evaluateInMainWorld(
+                    ([x, y]: readonly [number, number]) => window.scrollTo(x, y),
+                    [x, y] as const
+                  )
+                const clip = (x: number, width: number, scale?: number) =>
+                  page.screenshot({
+                    area: {
+                      clip: { ...cssRect({ x, y: 700, width, height: 20 }), ...(scale === undefined ? {} : { scale }) }
+                    }
+                  })
+                yield* page.goto(fixture, { waitUntil: "load" })
+                for (const top of [0, 690]) {
+                  yield* scrollPage(0, top)
+                  for (const scale of [1, 2]) {
+                    check(yield* clip(-30, 60, scale), 60 * scale, 20 * scale, 30 * scale, `clip ${top} ${scale}`)
+                  }
+                  const element = yield* page.screenshot({ area: { element: page.locator("#l") } })
+                  check(element, 60, 20, 30, `element ${top}`)
+                }
+                check(yield* clip(-0.5, 20), 20, 20, 1, "half a pixel left")
+                check(yield* clip(-100, 50), 50, 20, 50, "wholly left")
+
+                const jpeg = yield* page.screenshot({ area: { clip: area }, format: "jpeg", quality: 90 })
+                assert.deepStrictEqual(jpegSize(jpeg), { width: 60, height: 20 })
+                const colours = yield* page.evaluateInMainWorld(async (data: string) => {
+                  const image = await createImageBitmap(await (await fetch("data:image/jpeg;base64," + data)).blob())
+                  const context = new OffscreenCanvas(image.width, image.height).getContext("2d")!
+                  context.drawImage(image, 0, 0)
+                  return [5, 45].map((x) => Array.from(context.getImageData(x, 10, 1, 1).data))
+                }, Buffer.from(jpeg).toString("base64"))
+                // JPEG's loss moves each channel a little
+                for (const [at, colour] of [yellow, blue].entries()) {
+                  for (const [channel, value] of colour.entries()) {
+                    assert.isBelow(Math.abs(colours[at]![channel]! - value), 8)
+                  }
+                }
+
+                // Without a background of the page's own, so that the default one is what's omitted
+                yield* page.evaluateInMainWorld(() => {
+                  document.documentElement.style.background = "transparent"
+                })
+                const clear = yield* page.screenshot({ area: { clip: area }, omitBackground: true })
+                assert.deepStrictEqual(
+                  [5, 45].map((x) => pngRegion(clear, { x, y: 10, width: 1, height: 1 })[0]),
+                  [[0, 0, 0, 0], blue]
+                )
+
+                const huge = yield* Effect.flip(clip(-10, 70_000))
+                assert(Page.isPageError(huge))
+                assert.strictEqual(huge.reason._tag, "InvalidInput")
+
+                // Right to left, the page scrolls 500 pixels left of its origin, so that is where it starts
+                yield* page.goto(
+                  fixtureUrl(
+                    origin,
+                    `<!DOCTYPE html><html dir="rtl">${style}<div style="width: 1000px; height: 1px"></div>` +
+                      `<div id="l" style="left: -500px; width: 30px"></div>`
+                  ),
+                  { waitUntil: "load" }
+                )
+                for (const [x, y] of [[0, 0], [-500, 690]] as const) {
+                  yield* scrollPage(x, y)
+                  check(yield* clip(-530, 60), 60, 20, 30, `right to left ${x},${y}`)
+                }
+
+                // At device scale 1 the unscrolled left edge is exact even this far from the origin.
+                yield* page.goto(
+                  fixtureUrl(
+                    origin,
+                    `<!DOCTYPE html><html dir="rtl">${style}<div style="width: 5000500px; height: 1px"></div>` +
+                      `<div id="l" style="left: -5000000px; width: 30px"></div>`
+                  ),
+                  { waitUntil: "load" }
+                )
+                check(yield* clip(-5000030, 60), 60, 20, 30, "wide right-to-left page")
+              }))
+
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* open({ viewport: { ...viewport, deviceScaleFactor: 1.5 } })
+                yield* page.goto(fixture, { waitUntil: "load" })
+                // 15.375 image pixels are left of the page, so 16 columns are
+                check(
+                  yield* page.screenshot({ area: { clip: cssRect({ x: -10.25, y: 700, width: 40, height: 20 }) } }),
+                  60,
+                  30,
+                  16,
+                  "fractional"
+                )
+              }))
+
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* open({ viewport, javaScript: "disabled" })
+                yield* page.goto(fixture, { waitUntil: "load" })
+                check(yield* page.screenshot({ area: { clip: area } }), 60, 20, 30, "without JavaScript")
+              }))
+            }),
+          timeout
+        )
+      }
 
       // Firefox alone has Strider complete an image past the document's edge, so these are its rules
       if (name === "Firefox") {
