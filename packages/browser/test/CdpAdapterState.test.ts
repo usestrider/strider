@@ -26576,6 +26576,182 @@ describe("CDP frames of a page the back/forward cache restores", () => {
       ))
   }
 
+  /** The commit of the iframe's new document on its new session, which is what lists the iframe. */
+  const commitsMoved = (h: Harness) =>
+    h.emit("Page.frameNavigated", { frame: { ...frameInfo("child", "L2", next), parentId: "T1" } }, "child")
+  const startsMoved = (h: Harness, loaderId = "L2", destination = next) =>
+    h.emit("Page.frameStartedNavigating", {
+      frameId: "child",
+      loaderId,
+      url: destination,
+      navigationType: "differentDocument"
+    })
+
+  for (
+    const [reply, before, named] of [
+      ["before the tree's reply, which names the old document", true, true],
+      ["before the tree's reply, which leaves the iframe out", true, false],
+      ["after the tree's reply, which names the old document", false, true]
+    ] as const
+  ) {
+    it.live(`reports one load where an iframe moves to another site as it is restored and commits ${reply}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.trees.held = true
+          h.trees.current = named ? tree({ frame: frameInfo("child", "cached") }) : tree()
+          yield* h.leaveAndReturn
+          yield* startsMoved(h)
+          yield* h.restore
+          yield* h.settle
+          yield* movedTo(h)
+          yield* h.settle
+          if (!before) yield* h.answerTree
+          yield* commitsMoved(h)
+          yield* h.settle
+          if (before) yield* h.answerTree
+          assert.deepStrictEqual(loads(h.facts), [["Committed"]])
+          assert.deepStrictEqual(h.frames(), [next])
+        })
+      ))
+  }
+
+  for (
+    const [change, method, params] of [
+      ["changed its URL", "Page.navigatedWithinDocument", {
+        frameId: "child",
+        url: `${url}pushed`,
+        navigationType: "historyApi"
+      }],
+      ["reopened its document", "Page.documentOpened", { frame: frameInfo("child", "cached") }]
+    ] as const
+  ) {
+    it.live(`leaves an iframe's new document on another site alone where its restored one ${change} first`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.trees.held = true
+          h.trees.current = tree({ frame: frameInfo("child", "cached") })
+          yield* h.leaveAndReturn
+          yield* h.emit(method, params)
+          yield* startsMoved(h)
+          yield* h.restore
+          yield* h.settle
+          yield* movedTo(h)
+          yield* h.settle
+          yield* commitsMoved(h)
+          yield* h.settle
+          yield* h.answerTree
+          assert.deepStrictEqual(loads(h.facts), [["Committed"]])
+          assert.deepStrictEqual(h.frames(), [next])
+          assert.isFalse(h.facts.some((fact) => fact._tag === "DocumentOpened"))
+        })
+      ))
+  }
+
+  it.live("reports each load once of an iframe that moves to another site and back before the tree arrives", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const back = `${url}back`
+        h.trees.held = true
+        h.trees.current = tree({ frame: frameInfo("child", "cached") })
+        yield* h.leaveAndReturn
+        yield* startsMoved(h)
+        yield* h.restore
+        yield* h.settle
+        yield* movedTo(h)
+        yield* h.settle
+        yield* commitsMoved(h)
+        yield* h.emit("Page.frameStartedNavigating", {
+          frameId: "child",
+          loaderId: "L3",
+          url: back,
+          navigationType: "differentDocument"
+        }, "child")
+        yield* h.emit("Page.frameDetached", { frameId: "child", reason: "swap" }, "child")
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "child", targetId: "child" })
+        yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "L3", back), parentId: "T1" },
+          type: "Navigation"
+        })
+        yield* h.settle
+        yield* h.answerTree
+        assert.deepStrictEqual(loads(h.facts), [["Committed"]])
+        assert.deepStrictEqual(loads(h.facts, back), [["Committed"]])
+        assert.deepStrictEqual(h.frames(), [back])
+      })
+    ))
+
+  it.live("evaluates in the page's session once an iframe that moved out as it was restored is back", () =>
+    run((h) =>
+      Effect.gen(function*() {
+        const back = `${url}back`
+        h.trees.held = true
+        h.trees.current = tree()
+        // The new session lists the iframe before the page's commit, which keeps it as the incoming document's
+        h.attaching.held = ["child Page.getFrameTree"]
+        yield* h.leaveAndReturn
+        yield* movedTo(h)
+        yield* h.settle
+        yield* h.restore
+        yield* h.settle
+        // Its own read of its frames, answered after the commit
+        yield* h.browser.receive({
+          id: yield* h.pendingRead,
+          sessionId: "child",
+          result: { frameTree: node("child", next) }
+        })
+        yield* h.settle
+        yield* h.emit("Target.detachedFromTarget", { sessionId: "child", targetId: "child" })
+        yield* h.emit("Page.frameAttached", { frameId: "child", parentFrameId: "T1" })
+        yield* h.emit("Page.frameNavigated", {
+          frame: { ...frameInfo("child", "L3", back), parentId: "T1" },
+          type: "Navigation"
+        })
+        yield* h.settle
+        yield* h.answerTree
+        const document = h.facts.flatMap((fact) =>
+          fact._tag === "DocumentCommitted" && fact.url === back ? [fact.document] : []
+        )[0]!
+        const since = h.sent.length
+        yield* h.adapter.realm(document, { _tag: "Isolated", name: "utility" }).pipe(Effect.exit, Effect.forkChild)
+        yield* h.settle
+        assert.deepStrictEqual(
+          h.sent.slice(since).flatMap((each) => each.method === "Page.createIsolatedWorld" ? [each.sessionId] : []),
+          ["P"]
+        )
+      })
+    ))
+
+  for (
+    const [which, named] of [["leaves the iframe out", false], ["names the old document", true]] as const
+  ) {
+    it.live(`keeps an iframe that moved to another site ahead of its page's commit, where the tree ${which}`, () =>
+      run((h) =>
+        Effect.gen(function*() {
+          h.trees.held = true
+          h.trees.current = named ? tree({ frame: frameInfo("child", "cached") }) : tree()
+          h.attaching.held = ["child Page.getFrameTree"]
+          yield* h.leaveAndReturn
+          yield* movedTo(h)
+          yield* h.settle
+          yield* h.browser.receive({
+            id: yield* h.pendingRead,
+            sessionId: "child",
+            result: { frameTree: node("child", child) }
+          })
+          yield* h.settle
+          yield* commitsMoved(h)
+          yield* h.restore
+          yield* h.settle
+          yield* h.answerTree
+          assert.deepStrictEqual(h.frames(), [next])
+          const added = h.facts.flatMap((fact) => fact._tag === "FrameAdded" ? [fact.frame] : [])
+          assert.strictEqual(added.length, 1)
+          assert.isFalse(h.facts.some((fact) => fact._tag === "NavigableRemoved" && fact.navigable === added[0]))
+        })
+      ))
+  }
+
   it.live("reports one load where a restored frame's commit comes ahead of its page's", () =>
     run((h) =>
       Effect.gen(function*() {

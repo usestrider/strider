@@ -8650,6 +8650,93 @@ document.getElementById("form").addEventListener("submit", (event) => {
 
       if (name === "Chromium") {
         // Firefox throws at a restored iframe's move to another site in pageshow, and the rule checked is the CDP adapter's
+        it.effect(
+          "reaches an iframe that moves to another site as its busy page is restored",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const next = fixtureUrl(crossSite, "<p>next</p>")
+              const back = fixtureUrl(origin, "<p>back</p>")
+              const leaves = (script: string) =>
+                fixtureUrl(origin, `<script>onpageshow = (event) => { if (event.persisted) { ${script} } }</script>`)
+              // One changes its URL before it leaves, and the other comes straight back
+              const staying = leaves(
+                `history.pushState(null, "", "#pushed"); location.replace(${JSON.stringify(next)})`
+              )
+              const returning = leaves(
+                `location.replace(${
+                  JSON.stringify(fixtureUrl(crossSite, `<script>location.replace(${JSON.stringify(back)})</script>`))
+                })`
+              )
+              // Busy, the page answers with its frames only once they have moved
+              const busy = `<script>onpageshow = (event) => {
+              if (event.persisted) setTimeout(() => { const end = performance.now() + 400; while (performance.now() < end); })
+            }</script>`
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(
+                  fixtureUrl(origin, `<iframe src="${staying}"></iframe><iframe src="${returning}"></iframe>${busy}`),
+                  { waitUntil: "load" }
+                )
+                yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+                yield* page.back({ waitUntil: "load" })
+                // Their URLs first: an evaluation in a document the iframe is about to leave ends with its process
+                const tree = yield* page.frames.waitFor((tree) =>
+                  tree.children.map((child) => child.url).sort().join() === [back, next].sort().join()
+                )
+                const texts = yield* Effect.forEach(
+                  tree.children,
+                  (child) =>
+                    Effect.flatMap(
+                      page.frameById(child.id),
+                      (frame) => frame.evaluate(() => document.querySelector("p")?.textContent)
+                    )
+                )
+                assert.deepStrictEqual([...texts].sort(), ["back", "next"])
+              }))
+            }),
+          timeout
+        )
+
+        it.effect(
+          "lists an iframe that moves to another site while its sibling blocks as their page is restored",
+          () =>
+            Effect.gen(function*() {
+              const { crossSite, origin } = yield* site
+              const next = fixtureUrl(crossSite, "<p>next</p>")
+              const moving = fixtureUrl(
+                origin,
+                `<script>onpageshow = (event) => { if (event.persisted) location.replace(${
+                  JSON.stringify(next)
+                }) }</script>`
+              )
+              // It shares the page's renderer, so the page is reported as restored only after the other has moved
+              const blocking = fixtureUrl(
+                origin,
+                `<script>onpageshow = (event) => {
+                if (event.persisted) { const end = performance.now() + 400; while (performance.now() < end); }
+              }</script>`
+              )
+              yield* Effect.scoped(Effect.gen(function*() {
+                const page = yield* SharedContext.newPage
+                yield* page.goto(
+                  fixtureUrl(origin, `<iframe src="${moving}"></iframe><iframe src="${blocking}"></iframe>`),
+                  { waitUntil: "load" }
+                )
+                yield* page.goto(fixtureUrl(origin, "away"), { waitUntil: "load" })
+                yield* page.back({ waitUntil: "load" })
+                const tree = yield* page.frames.waitFor((tree) =>
+                  tree.children.map((child) => child.url).sort().join() === [blocking, next].sort().join()
+                )
+                const frame = yield* page.frameById(
+                  tree.children.find((child) => child.url === next)!.id
+                )
+                assert.strictEqual(yield* frame.evaluate(() => document.querySelector("p")?.textContent), "next")
+              }))
+            }),
+          timeout
+        )
+
         for (
           const [where, move] of [
             ["a nested same-site iframe logs and throws before it reloads", "reload"],
