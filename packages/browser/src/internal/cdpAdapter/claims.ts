@@ -12,6 +12,7 @@ import * as Protocol from "../../protocol/Protocol.ts"
 import type * as Adapter from "../adapter.ts"
 import * as Kit from "../adapterKit.ts"
 import { sideSessionClosed } from "./declare.ts"
+import * as Responses from "./responses.ts"
 import { contextOf, pageNow, pageOf, type State } from "./state.ts"
 import { contextFor } from "./tree.ts"
 
@@ -181,6 +182,8 @@ export const make = (
       const page = yield* state.buffer.waitFor(() =>
         Array.from(state.pages.values()).find((page) => page.targetId === info.targetId && !page.ended)
       )
+      // A response held for its `ExtraInfo` keeps its `PageAdded` from the model
+      yield* Responses.waitDelivered(state, "Target.getTargets")
       return page.id
     }),
     findContext: Effect.fnUntraced(function*(id) {
@@ -188,6 +191,7 @@ export const make = (
       if (!contexts.browserContextIds.some((context) => context === id)) return undefined
       const context = contextFor(state, id)
       yield* state.buffer.flush
+      yield* Responses.waitDelivered(state, "Target.getBrowserContexts")
       return context.isDefault ? undefined : context.id
     })
   }
