@@ -898,7 +898,7 @@ the earlier document's `load` as proof of a drop; and retries, timers, or longer
 
 The replaced load's document can also commit under the identity once the command's navigation has started. A document
 can't commit before its response starts, so a commit at the replaced load's URL is that load's where the command never
-went there or its request has no response yet, and the command stays open for its own. Rejected: taking the commit as
+went there or its request, which an `http(s)` URL takes, has no response yet, and the command stays open for its own. Rejected: taking the commit as
 the command's, which ends it on the page it replaced; superseding the command there, since Firefox goes on to load it;
 and waiting for a new start to show that, since Firefox can commit the command's document under the same identity
 with none.

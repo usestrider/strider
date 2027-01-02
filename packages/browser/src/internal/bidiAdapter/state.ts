@@ -435,7 +435,7 @@ export interface NavigationEntry extends Kit.NavigationNode {
    * commit was an earlier load's.
    */
   commitOnly?: boolean | undefined
-  /** Firefox committed a document for it. */
+  /** Firefox committed its own document, not an earlier load's under its identity. */
   documentCommitted?: boolean | undefined
   /** Its identity committed the error page of an earlier navigation, whose document it is. */
   committedOthersErrorPage?: boolean | undefined

@@ -481,7 +481,7 @@ Adapter responsibilities:
     It can also come after the command's navigation has started and sent its document request, under its identity.
     A document can't commit before its response starts, so such a commit is the replaced load's where that load has
     committed no document, the URL is one of its own, and either the command never went there or the current hop of
-    its request has no response yet. The command stays open for its own commit, which can be under the same identity,
+    its request has no response yet, or, for an `http(s)` URL, which takes a request, there is no request yet. The command stays open for its own commit, which can be under the same identity,
     with no start, or under another that starts again. If Firefox then drops the command's request, the replaced load
     supersedes it, as where Firefox drops the request before that commit. The earlier document's readiness can be
     stamped no later than the command's start, and still counts for it.

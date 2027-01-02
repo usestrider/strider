@@ -208,9 +208,13 @@ const readiness = (
   state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
 }
 
-/** Whether a navigation's document request is out with no response to its current hop yet. */
-const unanswered = (state: State, { documentHop }: NavigationEntry) => {
-  const request = documentHop === undefined ? undefined : state.hops.get(documentHop)
+/**
+ * Whether a navigation can't have a document at `url` yet: no response to the current hop of its document request,
+ * or, for an `http(s)` URL, which takes a request, no request at all.
+ */
+const unanswered = (state: State, { documentHop }: NavigationEntry, url: string) => {
+  if (documentHop === undefined) return /^https?:/i.test(url)
+  const request = state.hops.get(documentHop)
   return request !== undefined && request.respondedHop !== documentHop
 }
 
@@ -235,7 +239,6 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   const dropped = navigable.droppedStarts.delete(bidi)
   // The replaced load commits one document
   const replacedLoad = navigable.replaced?.documentCommitted === true ? undefined : navigable.replaced
-  if (known !== undefined) known.documentCommitted = true
   // Firefox 158 registers a command's identity before its load starts, so a commit under an identity with no start
   // received can be an earlier load's. With such a load to account for, it takes neither the identity nor the command
   // waiting for it
@@ -276,7 +279,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     !isError && known?.fromCommand === true && !known.ended && replaced?.ended === true &&
     replaced.destinations.has(target) &&
     (known.documentDropped !== undefined ||
-      replaced.documentCommitted !== true && (!known.destinations.has(target) || unanswered(state, known)))
+      replaced.documentCommitted !== true && (!known.destinations.has(target) || unanswered(state, known, url)))
   ) {
     replaced.documentCommitted = true
     const document = commit(
@@ -378,6 +381,8 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
   if (known === undefined && !unstarted && !bound && !dropped && params.navigation !== null) {
     navigation.commitOnly = true
   }
+  // Only a document of its own: one committed above under its identity was an earlier load's
+  navigation.documentCommitted = true
   document.committedAt = params.timestamp
   if (navigable.page !== navigable) {
     const frames = navigable.page.restoring?.frames
