@@ -9648,6 +9648,16 @@ describe("BidiAdapter state", () => {
      * under a third identity
      */
     readonly reloads?: "M" | "N"
+    /**
+     * The interrupted load commits once the last command's request is out and before its response, under that
+     * command's identity. Firefox then starts the command's load again under another identity, with no request, or
+     * commits it under the same one
+     */
+    readonly mislabels?: "restarted" | "twice"
+    /** The last command's request is aborted after that commit */
+    readonly abortsAfter?: boolean
+    /** The last command's own request redirects to the interrupted load's URL, and that is what it commits */
+    readonly redirects?: boolean
     /** Where the last command resumes: before the old commit is read, before its own start, or after its load */
     readonly reply: "first" | "between" | "last"
   }) {
@@ -9686,6 +9696,7 @@ describe("BidiAdapter state", () => {
       request: { request: id, url: eventUrl, method: "GET", headers: [], destination: "document", bodySize: 0 }
     })
     const response = { url, status: 200, statusText: "OK", protocol: "HTTP/1.1", headers: [], fromCache: false }
+    const sent = (to: string) => ({ type: "string", value: to })
     let realm = "R1"
     const replaceRealm = (next: string) => {
       event("script.realmDestroyed", { realm })
@@ -9771,6 +9782,72 @@ describe("BidiAdapter state", () => {
       assert.notStrictEqual(page.document!.id, old)
       assert.strictEqual(createdBy(old), interrupted)
       assert.strictEqual(outcomes(interrupted).length, 1)
+      return
+    }
+    if (options.mislabels !== undefined) {
+      event("browsingContext.navigationStarted", info("M", 527, url))
+      event("network.beforeRequestSent", request("M", "second", 528, url))
+      if (options.redirects === true) {
+        const moved = { ...response, status: 302, headers: [{ name: "location", value: sent(options.stale) }] }
+        event("network.responseStarted", { ...request("M", "second", 529, url), response: moved })
+        event("network.responseCompleted", { ...request("M", "second", 529, url), response: moved })
+        const hop = { ...request("M", "second", 529, options.stale), redirectCount: 1 }
+        const arrival = { ...response, url: options.stale }
+        event("network.beforeRequestSent", hop)
+        event("network.responseStarted", { ...hop, response: arrival })
+        event("network.responseCompleted", { ...hop, response: arrival })
+      }
+      event("browsingContext.navigationCommitted", info("M", 530, options.stale))
+      const old = page.document!.id
+      event("browsingContext.domContentLoaded", info("M", 527, options.stale))
+      if (options.mislabels === "restarted") event("browsingContext.load", info("M", 527, options.stale))
+      if (options.reply === "between") yield* reply
+      if (options.redirects === true) {
+        if (options.reply === "last") yield* reply
+        yield* state.buffer.flush
+        assert.deepStrictEqual(outcomes(reserved), [{
+          _tag: "Committed",
+          document: old,
+          response: Option.some(state.requests.get("second")!.hop)
+        }])
+        assert.strictEqual(createdBy(old), reserved)
+        return
+      }
+      if (options.abortsAfter === true) {
+        event("network.fetchError", { ...request("M", "second", 531, url), errorText: "NS_BINDING_ABORTED" })
+      } else {
+        const second = request("M", "second", 533, url)
+        if (options.mislabels === "restarted") event("browsingContext.navigationStarted", info("T", 533, url))
+        const identity = options.mislabels === "restarted" ? "T" : "M"
+        event("network.responseStarted", { ...second, response })
+        event("network.responseCompleted", { ...second, response })
+        replaceRealm("R3")
+        event("browsingContext.navigationCommitted", info(identity, 546, url))
+        event("browsingContext.domContentLoaded", info(identity, 547, url))
+        event("browsingContext.load", info(identity, 548, url))
+      }
+      if (options.reply === "last") yield* reply
+      for (let turn = 0; turn < 10; turn++) yield* state.buffer.flush
+      assert.deepStrictEqual(outcomes(reserved), [
+        options.abortsAfter === true
+          ? { _tag: "Superseded", by: interrupted }
+          : {
+            _tag: "Committed",
+            document: page.document!.id,
+            response: Option.some(state.requests.get("second")!.hop)
+          }
+      ])
+      assert.strictEqual(page.document!.id === old, options.abortsAfter === true)
+      assert.strictEqual(createdBy(old), interrupted)
+      assert.deepStrictEqual(
+        outcomes(interrupted).map((outcome) => outcome._tag),
+        [options.fetchError === undefined ? "Superseded" : "Failed"]
+      )
+      if (options.mislabels === "restarted") {
+        assert.isTrue(
+          facts.some((fact) => fact._tag === "DocumentReadiness" && fact.document === old && fact.readiness === "complete")
+        )
+      }
       return
     }
     if (options.drops !== undefined) {
@@ -10084,6 +10161,37 @@ describe("BidiAdapter state", () => {
           }))
       }
     }
+  }
+
+  // Recorded from Firefox 158: the old document commits under the command's identity with the command's request still
+  // open and unanswered
+  for (const reply of ["between", "last"] as const) {
+    const when = { between: "read after that commit", last: "read after its load" }[reply]
+    const movedReload = { ...reloads, interrupted: slowPage, stale: slowPage, from: arrived } as const
+    const sameGoto = { ...gotos, interrupted: arrived, stale: arrived } as const
+    for (const mislabels of ["restarted", "twice"] as const) {
+      const then = mislabels === "restarted" ? "the load starts again" : "its identity commits twice"
+      for (const loadOf of ["command", "page"] as const) {
+        for (const [name, options] of [["goto", gotos], ["reload", movedReload]] as const) {
+          it.effect(`commits a ${name}'s own document when a ${loadOf}'s load commits before its response and ${then}, the reply ${when}`, () =>
+            interrupting({ ...options, loadOf, mislabels, reply }))
+        }
+        for (const [name, options] of [["goto", sameGoto], ["reload", reloads]] as const) {
+          it.effect(`commits a ${name}'s own document when a ${loadOf}'s load of the same URL commits before its response and ${then}, the reply ${when}`, () =>
+            interrupting({ ...options, loadOf, mislabels, reply }))
+        }
+        it.effect(`commits a goto's own document when a ${loadOf}'s load commits its error page before its response and ${then}, the reply ${when}`, () =>
+          interrupting({ ...errorPages, loadOf, mislabels, reply }))
+      }
+    }
+    for (const loadOf of ["command", "page"] as const) {
+      for (const [name, options] of [["goto", gotos], ["reload", movedReload]] as const) {
+        it.effect(`supersedes a ${name} whose request is aborted after a ${loadOf}'s load commits, the reply ${when}`, () =>
+          interrupting({ ...options, loadOf, mislabels: "restarted", abortsAfter: true, reply }))
+      }
+    }
+    it.effect(`keeps the document a goto redirects to where an interrupted load was going, the reply ${when}`, () =>
+      interrupting({ ...gotos, mislabels: "twice", redirects: true, reply }))
   }
 
   it.effect("commits a reload's own document when the page's interrupted load commits under its identity", () =>
