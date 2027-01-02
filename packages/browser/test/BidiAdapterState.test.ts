@@ -21459,26 +21459,39 @@ describe("BiDi requests of a removed navigable", () => {
 const navigatedByPage = Effect.fnUntraced(function*(
   answer: readonly [href: string, state: string],
   /** When the window's document was made, as Strider's world reads it; the navigations start at 1000. */
-  origin = 10
+  origin = 10,
+  /** Whether the tab has left a document, rather than still being in its first about:blank. */
+  left = true,
+  /** Whether the old page holds its answer to whether anything replaced a navigation, until `answerPage`. */
+  holdsAnswer = false
 ) {
   const answered = yield* Deferred.make<void>()
+  const pageAnswered = yield* Deferred.make<void>()
+  if (!holdsAnswer) yield* Deferred.succeed(pageAnswered, undefined)
   const asked: Array<string> = []
   const root = {
     key: undefined,
-    send: (command: { method: string; params: { target?: { sandbox?: string } } }) => {
+    send: (command: { method: string; params: { expression?: string; target?: { sandbox?: string } } }) => {
       if (command.method !== "script.evaluate") return Effect.never
       asked.push(command.method)
-      if (command.params.target?.sandbox !== undefined) {
-        return Effect.succeed({ type: "success", realm: "S2", result: { type: "number", value: origin } })
+      const number = { type: "number", value: origin }
+      // The realm of Strider's world in the new window, where that is the world asked
+      const realm = command.params.target?.sandbox === undefined ? "R2" : "S2"
+      if (command.params.expression === "0") {
+        return Effect.as(Deferred.await(pageAnswered), { type: "success", realm: "S1", result: number })
+      }
+      if (command.params.expression === "performance.timeOrigin") {
+        return Effect.succeed({ type: "success", realm, result: number })
       }
       return Effect.as(Deferred.await(answered), {
         type: "success",
-        realm: "R2",
+        realm,
         result: {
           type: "array",
           value: [
             { type: "string", value: answer[0] },
-            { type: "string", value: answer[1] }
+            { type: "string", value: answer[1] },
+            number
           ]
         }
       })
@@ -21492,6 +21505,7 @@ const navigatedByPage = Effect.fnUntraced(function*(
   } as unknown as ProtocolClient.Session
   const world = yield* withPage({}, {}, root)
   const { facts, page, state } = world
+  if (left) page.past.set("http://past.example/", { id: world.document.id, urls: new Set() })
   const handlers = Network.register(
     Contexts.register(Evaluation.register(Navigation.register(Kit.handlers<State.Event>())))
   )
@@ -21524,7 +21538,18 @@ const navigatedByPage = Effect.fnUntraced(function*(
     drop: (id: string, url: string) =>
       event("network.fetchError", { ...documentRequest(id, url), errorText: "NS_BINDING_ABORTED" }),
     realmCreated: (realm: string) =>
-      event("script.realmCreated", { realm, context: page.bidi, type: "window", origin: "null" }),
+      Effect.andThen(
+        event("script.realmCreated", { realm, context: page.bidi, type: "window", origin: "null" }),
+        // Firefox announces the realm of Strider's world as it makes it
+        event("script.realmCreated", {
+          realm: "S2",
+          context: page.bidi,
+          type: "window",
+          origin: "null",
+          sandbox: WorldNames.wire(state.worlds, "__strider_utility__")
+        })
+      ),
+    answerPage: Effect.andThen(Deferred.succeed(pageAnswered, undefined), settle),
     realmDestroyed: (realm: string) => event("script.realmDestroyed", { realm }),
     release: Effect.andThen(Deferred.succeed(answered, undefined), settle),
     outcomes: () => facts.flatMap((fact) => fact._tag === "NavigationEnded" ? [fact.outcome._tag] : [])
@@ -21545,8 +21570,7 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
     }))
 
   const blank = Effect.fnUntraced(function*(announced: string, origin: number, left: boolean) {
-    const world = yield* navigatedByPage(["about:blank", "complete"], origin)
-    if (left) world.page.past.set("http://past.example/", { id: world.document.id, urls: new Set() })
+    const world = yield* navigatedByPage(["about:blank", "complete"], origin, left)
     yield* world.start("N1", announced)
     yield* world.realmDestroyed("R1")
     yield* world.realmCreated("R2")
@@ -21576,13 +21600,14 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
       }))
   }
 
-  it.effect("restores a document whose old realm ends after the new one has answered", () =>
+  it.effect("restores a document without waiting for the old realm's end in a tab with history", () =>
     Effect.gen(function*() {
       const world = yield* navigatedByPage(["http://past.example/", "complete"])
       yield* world.start("N1", "http://past.example/")
       yield* world.realmCreated("R2")
       yield* world.release
-      assert.deepStrictEqual(world.outcomes(), [])
+      assert.deepStrictEqual(world.outcomes(), ["Restored"])
+      assert.strictEqual(world.page.document!.url, "http://past.example/")
       yield* world.realmDestroyed("R1")
       assert.deepStrictEqual(world.outcomes(), ["Restored"])
     }))
@@ -21618,8 +21643,8 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
 
   // The page, dropping its request, is asked whether anything replaced the navigation, and answers before the
   // restored realm says what it is
-  const dropped = Effect.fnUntraced(function*(realms: "replaced" | "kept" | "added") {
-    const world = yield* navigatedByPage(["http://past.example/", "complete"])
+  const dropped = Effect.fnUntraced(function*(realms: "replaced" | "kept" | "added", left = true) {
+    const world = yield* navigatedByPage(["http://past.example/", "complete"], 10, left)
     const url = "http://next.example/"
     yield* world.start("N1", url)
     yield* world.request("N1", url)
@@ -21638,22 +21663,38 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
       assert.strictEqual(world.page.document!.url, "http://past.example/")
     }))
 
+  it.effect("waits for the restored realm where the old page answers before its realm is seen to end", () =>
+    Effect.gen(function*() {
+      const world = yield* navigatedByPage(["http://past.example/", "complete"], 10, true, true)
+      const url = "http://next.example/"
+      yield* world.start("N1", url)
+      yield* world.request("N1", url)
+      yield* world.drop("N1", url)
+      yield* world.realmCreated("R2")
+      yield* world.answerPage
+      yield* world.realmDestroyed("R1")
+      assert.deepStrictEqual(world.outcomes(), [])
+      yield* world.release
+      assert.deepStrictEqual(world.outcomes(), ["Superseded", "Restored"])
+      assert.strictEqual(world.page.document!.url, "http://past.example/")
+    }))
+
   for (
-    const [name, realms] of [
-      ["with no new realm", "kept"],
-      ["without waiting for a new realm given to a window that keeps its old one", "added"]
+    const [name, realms, left] of [
+      ["with no new realm", "kept", true],
+      ["without waiting for a new realm given to a tab in its first about:blank", "added", false]
     ] as const
   ) {
     it.effect(`fails a navigation whose request was dropped ${name}`, () =>
       Effect.gen(function*() {
-        const world = yield* dropped(realms)
+        const world = yield* dropped(realms, left)
         assert.deepStrictEqual(world.outcomes(), ["Failed"])
       }))
   }
 
   it.effect("does not take a window's new realm after a download for a restore", () =>
     Effect.gen(function*() {
-      const world = yield* navigatedByPage(["about:blank", "complete"])
+      const world = yield* navigatedByPage(["about:blank", "complete"], 10, false)
       yield* world.start("N1", "http://past.example/file")
       yield* world.realmCreated("R2")
       yield* world.release
