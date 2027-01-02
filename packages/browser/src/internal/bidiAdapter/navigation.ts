@@ -194,30 +194,34 @@ const readiness = (
     }
     if (bidi !== null && document.navigation !== undefined && document.navigation !== bidi) return
   }
-  if (readiness === "interactive" && document.complete) {
+  const reopened = readiness === "interactive" && document.complete
+  if (reopened) {
     // Loaded again after it was complete: `document.open()` replaced its tree (probe 17)
     document.generation++
     document.complete = false
     document.interactive = false
-    state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation: document.generation })
   }
   if (readiness === "interactive") document.interactive = true
-  if (readiness === "complete") {
-    document.complete = true
+  if (readiness === "complete") document.complete = true
+  const generation = document.generation
+  const report = () => {
+    if (reopened) state.buffer.emit({ _tag: "DocumentOpened", document: document.id, generation })
     // A reload past the cache holds it until its document has loaded, with every frame the page created as it did
-    releaseCacheHold(state, document.navigable, (hold) => hold.document === document.id)
+    if (readiness === "complete") releaseCacheHold(state, document.navigable, (hold) => hold.document === document.id)
+    state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
+  }
+  // The document's commit is reported, but the navigation that committed it hasn't ended while its command's match
+  // is a guess
+  const guessed = [...new Set(navigable!.navigations.values())].find((entry) =>
+    entry.guess?.outcome?._tag === "Committed" && entry.guess.outcome.document === document.id
+  )
+  if (readiness === "complete") {
     const stale = navigable!.stale
     if (stale?.document === document.id) state.buffer.later(askDropped(state, navigable!, stale))
-    if (readiness === "complete") {
-      for (const navigation of new Set(navigable!.navigations.values())) {
-        const guess = navigation.guess
-        if (guess?.outcome?._tag === "Committed" && guess.outcome.document === document.id) {
-          state.buffer.later(askGuessed(state, navigation, guess))
-        }
-      }
-    }
+    if (guessed !== undefined) state.buffer.later(askGuessed(state, guessed, guessed.guess!))
   }
-  state.buffer.emit({ _tag: "DocumentReadiness", document: document.id, readiness })
+  if (guessed === undefined) report()
+  else guessed.guess!.readiness.push(report)
 }
 
 /**

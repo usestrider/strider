@@ -433,6 +433,8 @@ export interface Guess {
   readonly expected: Kit.Expected
   /** The outcome of its commit, held until the match is settled. */
   outcome?: Adapter.NavigationOutcome | undefined
+  /** The committed document's readiness, reported after that outcome, as whoever hears of both expects. */
+  readonly readiness: Array<() => void>
 }
 
 export interface NavigationEntry extends Kit.NavigationNode {

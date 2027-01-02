@@ -22553,6 +22553,12 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
         })
       )
     })
+    const sinceCommit = () => {
+      const tags = facts.map((fact) => fact._tag)
+      return tags.slice(tags.lastIndexOf("DocumentCommitted")).filter((tag) =>
+        /^(DocumentCommitted|DocumentReadiness|NavigationEnded)$/.test(tag)
+      )
+    }
     const started = () =>
       facts.filter((fact) => fact._tag === "NavigationStarted").map((fact): string => fact.navigation)
     const ends = (navigation: string) =>
@@ -22582,6 +22588,7 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       settle,
       ownDocument,
       earlier,
+      sinceCommit,
       started,
       ends,
       state,
@@ -22710,6 +22717,19 @@ describe("BidiAdapter state: a navigate command's start taken by URL alone", () 
       yield* t.settle
       // The command didn't move to the start, which would give the first load an id of its own
       assert.strictEqual(t.started().length, 2)
+    }))
+
+  it.effect("reports a guessed navigation's end before its document's load", () =>
+    Effect.gen(function*() {
+      const t = yield* sendCommand("navigate")
+      yield* t.send
+      t.start("A", 10)
+      t.request("A", 11)
+      t.respond("A", 12)
+      t.commit("A", 15)
+      t.ready("domContentLoaded", "A", 16)
+      yield* t.reply("A")
+      assert.deepStrictEqual(t.sinceCommit(), ["DocumentCommitted", "NavigationEnded", "DocumentReadiness"])
     }))
 
   it.effect("ends a committed navigation as committed when its command is interrupted before the reply", () =>

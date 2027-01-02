@@ -288,9 +288,10 @@ export const removeRealm = (state: State, realm: RealmEntry, reason: L1Target.Cl
 
 /** The match stands: the navigation is the command's, and ends with its held outcome if it committed. */
 export const confirmGuess = (state: State, navigation: NavigationEntry, evidence: string) => {
-  const outcome = navigation.guess?.outcome
+  const guess = navigation.guess
   navigation.guess = undefined
-  if (outcome !== undefined) endNavigation(state, navigation, outcome, evidence)
+  if (guess?.outcome !== undefined) endNavigation(state, navigation, guess.outcome, evidence)
+  for (const report of guess?.readiness ?? []) report()
 }
 
 /**
@@ -315,6 +316,7 @@ export const handOver = (state: State, from: NavigationEntry, bidi: string, evid
   })
   navigable.commandNavigations.set(bidi, { ...guess.expected, announced: true })
   if (guess.outcome !== undefined) endNavigation(state, from, guess.outcome, evidence)
+  for (const report of guess.readiness) report()
 }
 
 export const endNavigation = (
@@ -958,7 +960,7 @@ export const startNavigation = (
   // Taken by URL alone, while the reply that says which navigation is the command's is still to come
   if (
     !sameDocument && claimed !== undefined && navigable.navigationCommands.has(claimed.id)
-  ) navigation.guess = { expected: claimed }
+  ) navigation.guess = { expected: claimed, readiness: [] }
   if (!sameDocument && navigable.page !== navigable) navigable.page.restoring?.frames?.started(navigation)
   // It takes the document request Firefox sent before starting it, under another navigation's identity
   const held = expected === null || expected === undefined ? undefined : navigable.heldCommands.get(expected.id)
