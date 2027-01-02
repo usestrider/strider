@@ -22199,6 +22199,47 @@ describe("BidiAdapter state: a restore the page starts itself", () => {
       assert.deepStrictEqual(world.outcomes().slice(before), ["Restored"])
     }))
 
+  for (
+    const [name, url, origin, outcome] of [
+      ["restores an about:blank forward to one made before", "about:blank", 332, ["Restored"]],
+      ["waits for the commit of a new about:blank made as soon as it can be", "about:blank", 640, []]
+    ] as ReadonlyArray<readonly [string, string, number, Array<"Restored">]>
+  ) {
+    it.effect(`after a restore with no traversal start, ${name}`, () =>
+      Effect.gen(function*() {
+        const middle = "http://example.test/b"
+        const world = yield* navigatedByPage([middle, "complete"], 377)
+        yield* load(world, "N0", middle, 300)
+        yield* load(world, "N1", "about:blank", 332)
+        yield* world.start("N2", "http://example.test/slow", 585)
+        yield* world.commit("N2", "http://example.test/slow", 599)
+        const back = yield* Effect.forkChild(Navigation.traverse(world.state, world.page.id, -2))
+        yield* world.settle
+        yield* world.realmCreated("R2")
+        yield* Deferred.succeed(world.traversed, undefined)
+        yield* Fiber.join(back)
+        yield* world.settle
+        assert.strictEqual(world.page.document!.url, middle)
+        assert.strictEqual(world.page.document!.loadStart, 599)
+        const before = world.outcomes().length
+        yield* restore(world, "N3", url, 642, origin)
+        assert.deepStrictEqual(world.outcomes().slice(before), outcome)
+      }))
+  }
+
+  it.effect("restores an about:blank made before an error page with no start of its own replaced a document", () =>
+    Effect.gen(function*() {
+      const world = yield* navigatedByPage(["about:blank", "complete"])
+      yield* load(world, "N0", "about:blank", 332)
+      yield* load(world, "N1", "http://example.test/b", 377)
+      // No start and no command to attribute it to, so the commit of the document it replaces stands in
+      yield* world.commit("E1", "about:neterror?e=connectionFailure&u=http%3A//example.test/c", 599)
+      assert.include(world.page.document!.url, "about:neterror")
+      const before = world.outcomes().length
+      yield* restore(world, "N2", "about:blank", 886, 332)
+      assert.deepStrictEqual(world.outcomes().slice(before), ["Restored"])
+    }))
+
   it.effect("waits for the commit of an about:blank where the current document's load has no known start", () =>
     Effect.gen(function*() {
       const world = yield* navigatedByPage(["about:blank", "complete"], 10)

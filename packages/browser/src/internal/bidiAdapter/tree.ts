@@ -604,6 +604,7 @@ export const commit = (
     hadMainRealm: false,
     interactive: false,
     complete: false,
+    loadStart: old?.committedAt ?? old?.loadStart,
     left: Deferred.makeUnsafe<void>()
   }
   state.documents.set(document.id, document)

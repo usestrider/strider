@@ -108,6 +108,36 @@ export const pageTraversal = <R>(
   }
 
   it.effect(
+    "follows history.back() to an about:blank from a page restored while the page left was still loading",
+    () =>
+      Effect.scoped(Effect.gen(function*() {
+        const { origin } = yield* site
+        const page = yield* newPage
+        const middle = fixtureUrl(origin, "<p>middle</p>")
+        const pending = `${origin}/pending-page`
+        yield* page.goto(fixtureUrl(origin, "<p>first</p>"), { waitUntil: "load" })
+        yield* page.goto("about:blank")
+        yield* leaveFromPage(page, middle)
+        // The page leaves itself, as a page a command leaves may be loaded again (`leaveFromPage.ts`)
+        yield* page.evaluateInMainWorld((to) => {
+          setTimeout(() => {
+            location.href = to
+          })
+        }, pending)
+        yield* page.url.waitFor((url) => url === pending)
+        // Firefox announces no start of this restore
+        yield* page.back()
+        assert.strictEqual(yield* page.url, middle)
+
+        const ended = yield* PageNavigation.next(page, { url: "**" })
+        yield* page.evaluateInMainWorld(() => history.back())
+        assert.strictEqual((yield* ended)._tag, "Restored")
+        assert.strictEqual(yield* page.url, "about:blank")
+      })),
+    timeout
+  )
+
+  it.effect(
     "commits a new about:blank a page's inline script sets location.href to",
     () =>
       Effect.scoped(Effect.gen(function*() {

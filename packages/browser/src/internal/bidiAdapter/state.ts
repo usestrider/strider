@@ -311,8 +311,9 @@ export interface DocumentEntry {
   /**
    * A time by which any `about:blank` the page can be restored to from this document had been made, and before any it
    * makes on leaving it (`watchForRestore`): when the load that brought the document in started, or, for one already
-   * there when Strider connected, when it was first asked about. Absent where neither is known: a first
-   * `about:blank`, and a commit or restore with no start received.
+   * there when Strider connected, when it was first asked about. A commit or restore with no start received takes
+   * the commit of the document it replaced, or that one's own `loadStart` where it has no commit time. Absent where
+   * none is known, as for a first `about:blank`.
    */
   loadStart?: number | undefined
   readonly realms: Set<RealmEntry>

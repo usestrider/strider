@@ -234,7 +234,7 @@ const replacedAt = (load: NavigationEntry | undefined, url: string) => {
 /** Bounds an earlier load's document, committed under `bidi`, by that load's own start, where it had one. */
 const boundByStart = (document: DocumentEntry, bidi: string, startedAt: number | undefined) => {
   if (startedAt !== undefined) document.navigationStarts = new Map([[bidi, startedAt]])
-  document.loadStart = startedAt
+  document.loadStart = startedAt ?? document.loadStart
 }
 
 /**
@@ -359,7 +359,8 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
       "bidi:browsingContext.navigationCommitted"
     )
     document.committedAt = params.timestamp
-    document.loadStart = replacedLoad?.id === earlier ? replacedLoad.startedAt : rejected?.startedAt
+    document.loadStart = (replacedLoad?.id === earlier ? replacedLoad.startedAt : rejected?.startedAt) ??
+      document.loadStart
     if (rejected?.id === earlier) navigable.failedNavigation = undefined
     if (waitingIds(navigable).size > 0) {
       navigable.stale = { bidi, by: earlier, document: document.id, dropped: false }
@@ -426,7 +427,7 @@ const committed = (state: State, navigable: NavigableEntry, params: BrowsingCont
     }
   }
   document.navigationStarts = new Map(navigation.starts)
-  document.loadStart = navigation.starts.get(bidi)
+  document.loadStart = navigation.starts.get(bidi) ?? document.loadStart
   endNavigation(
     state,
     navigation,
@@ -1350,7 +1351,10 @@ const commitRestored = (
   taken?: Array<HeldEvent>,
   /** Waiting realms the window no longer lists (`commit`). */
   stale?: ReadonlySet<RealmEntry>,
-  /** When the load that brought the restored document back started: a load it overtook's, where it did. */
+  /**
+   * When the load that brought the restored document back started: a load it overtook's, where it did. Where there was
+   * no start, as going back from a page still loading, the document keeps what `commit` gave it from the one replaced.
+   */
   loadStart = entry.startedAt
 ) => {
   // A restored page that has changed its URL already, as the held history updates show, is looked for at the one the
@@ -1379,7 +1383,7 @@ const commitRestored = (
   // by a readiness event on a document already complete.
   document.interactive = true
   document.complete = true
-  document.loadStart = loadStart
+  document.loadStart = loadStart ?? document.loadStart
   addFrames(held, restoration.destroyed)
   endNavigation(state, entry, { _tag: "Restored", document: document.id }, evidence)
 }
@@ -1396,8 +1400,8 @@ const stringOf = (value: Script.RemoteValue | undefined) => value?.type === "str
  * what a loading page sees. The `about:blank` Firefox shows
  * for a moment before many new pages answers so too, as does a new `about:blank` before its commit: one counts as
  * restored only where the navigation was announced at it, and it was made before the load of the document being left
- * started (`DocumentEntry.loadStart`). A new one is made after that document has committed, so the order tells the two
- * apart however little time passes.
+ * started (`DocumentEntry.loadStart`, where the commit of the document before stands in for a start never received). A
+ * new one is made after that document has committed, so the order tells the two apart however little time passes.
  */
 const watchForRestore = (state: State, navigable: NavigableEntry, id: PageNavigation.Id) => {
   const released = Deferred.makeUnsafe<void>()
