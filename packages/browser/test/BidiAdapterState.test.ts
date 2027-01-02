@@ -22994,7 +22994,7 @@ describe("BidiAdapter state: which load a navigate command takes", () => {
         if (reply === "after") yield* t.reply("R")
         yield* t.settle
         assert.strictEqual(t.page.document!.id, document)
-        const earlier = t.started().slice(1).find((each) => each !== t.id())!
+        const earlier = t.started().slice(1).find((each) => each !== t.id())! as PageNavigation.Id
         assert.deepStrictEqual(t.ends(t.id()), [{ _tag: "Superseded", by: earlier }])
         assert.strictEqual(t.earlier()[0]?._tag, "Committed")
       }))
